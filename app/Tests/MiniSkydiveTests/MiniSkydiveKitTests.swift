@@ -164,6 +164,19 @@ struct MiniSkydiveKitTests {
         #expect(abs(projected[1].y - 478.0) < 0.01)
     }
 
+    @Test("Backend disconnect closes active tasks and reports whether anything was stopped")
+    func disconnectStopsActiveTasks() {
+        var tasks = [
+            TaskRecord(id: "1", title: "Active run", state: "active"),
+            TaskRecord(id: "2", title: "Finished run", state: "done"),
+        ]
+        #expect(TaskRecovery.stopActiveTasksAfterDisconnect(&tasks) == true)
+        #expect(tasks[0].state == "stopped")
+        #expect(tasks[0].isActive == false)
+        #expect(tasks[1].state == "done")
+        #expect(TaskRecovery.stopActiveTasksAfterDisconnect(&tasks) == false)
+    }
+
     @Test("InkPalette resolves ink, coral, brown, and hex colors accurately without sky fallback")
     func inkPaletteColors() {
         let ink = InkPalette.color("ink").usingColorSpace(.sRGB)!

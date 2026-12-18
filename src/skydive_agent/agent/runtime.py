@@ -43,6 +43,27 @@ _FAST_OUTPUT = (
     "Emit exactly one GUI command, or stream the full sequence of screen overlay lines followed by done, "
     'or reply with `say "..."` + `done` (never output `noop` to a direct user request). No thinking or prose.'
 )
+_FAILURE_DETAIL_LIMIT = 120
+
+
+def _clean_failure_detail(raw: Any, limit: int = _FAILURE_DETAIL_LIMIT) -> str:
+    text = " ".join(str(raw or "").split()).strip()
+    text = text.rstrip("。.!！?？;；")
+    if len(text) > limit:
+        text = text[: max(1, limit - 1)].rstrip() + "…"
+    return text
+
+
+def format_task_failure_message(status: str, detail: str | None = None) -> str:
+    """Build a concise user-visible notice when a task stops abnormally (not user cancel)."""
+    reason = _clean_failure_detail(detail)
+    if status == "max_steps":
+        return f"任务未能完成，已停止：{reason or '已达到最大步数限制'}。"
+    if status == "paused":
+        return f"任务未能完成，已停止：{reason or '任务受阻或需要你的进一步输入'}。"
+    if status == "error":
+        return f"任务执行失败，已停止：{reason or '发生未知错误'}。"
+    return ""
 
 
 class SkyDiveRuntime:
@@ -716,6 +737,52 @@ class SkyDiveRuntime:
         change_ratio: float = 0.0,
         early_partial: bool = False,
     ) -> dict[str, Any]:
+        """Guarantee every failure path (including pre-loop setup errors) reports to the user and resets state."""
+        acted_any = (not proactive_watch) and (not early_partial)
+        try:
+            return await self._run_goal_inner(
+                goal,
+                source=source,
+                proactive_watch=proactive_watch,
+                watch_frame=watch_frame,
+                change_ratio=change_ratio,
+                early_partial=early_partial,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            message = format_task_failure_message("error", str(exc))
+            await self._emit("error", stage="runtime", message=message, goal=goal, step=0)
+            if acted_any:
+                await self._emit("assistant.reply", step=0, source="system", status="error", goal=goal, text=message)
+                await self._emit("task.completed", status="error", goal=goal, total_steps=0, message=message)
+            return {
+                "status": "error",
+                "goal": goal,
+                "error": str(exc),
+                "message": message,
+                "history_file": str(self.history.history_path),
+                "steps": [],
+                "context": self.memory.stats(),
+            }
+        finally:
+            self._state = "idle"
+            self._current_goal = None
+            queued = self._pending_partial_text
+            if early_partial and queued and not self._cancel_event.is_set():
+                self._pending_partial_text = None
+                asyncio.create_task(self.submit_partial_speech(queued, wait=False))
+
+    async def _run_goal_inner(
+        self,
+        goal: str,
+        *,
+        source: str,
+        proactive_watch: bool = False,
+        watch_frame: ScreenFrame | None = None,
+        change_ratio: float = 0.0,
+        early_partial: bool = False,
+    ) -> dict[str, Any]:
         # Short utterances often reach final ASR without an intermediate partial.
         # Use the same clear grammar without needing a frame or model request.
         instant_clear = None if proactive_watch or early_partial else match_instant_clear(goal)
@@ -794,6 +861,8 @@ class SkyDiveRuntime:
         from_reflect = False
         post_think_frames: list[ScreenFrame] = []
         final_status = "max_steps"
+        failure_reason: str | None = None
+        reflection_parse_error: str | None = None
         acted_any = (not proactive_watch) and (not early_partial)
 
         def _detect_cycle(sigs: list[str]) -> int:
@@ -1367,6 +1436,7 @@ class SkyDiveRuntime:
                     recent_signatures.clear()
                     consecutive_waits = 0
                     from_reflect = True
+                    reflection_parse_error = report.parse_error
                     if report.evicted_before_call:
                         st = self.memory.stats()
                         self.history.log_eviction(st["evicted_turns"], st["kept_turns"], st["estimated_tokens"])
@@ -1454,6 +1524,7 @@ class SkyDiveRuntime:
                                 bash_result=bash_res,
                                 tool_index=tool_rounds,
                             )
+                        reflection_parse_error = report.parse_error
                         if report.evicted_before_call:
                             st = self.memory.stats()
                             self.history.log_eviction(st["evicted_turns"], st["kept_turns"], st["estimated_tokens"])
@@ -1533,8 +1604,15 @@ class SkyDiveRuntime:
                     break
                 if not decision.should_continue:
                     final_status = "paused"
+                    if reflection_parse_error:
+                        failure_reason = "规划模型返回的结果无法解析"
+                    else:
+                        failure_reason = _clean_failure_detail(decision.next_action_plan) or None
                     break
                 active_plan = decision.next_action_plan
+
+            if final_status == "max_steps" and failure_reason is None:
+                failure_reason = f"已达到最大步数限制（{self.cfg.agent.max_steps_per_task} 步）"
 
             # Once model output stops, proactively rollover if >= idle watermark & warm-prefill KV cache!
             if final_status != "stopped":
@@ -1544,6 +1622,11 @@ class SkyDiveRuntime:
                         self.history.log_eviction(st["evicted_turns"], st["kept_turns"], st["estimated_tokens"])
                 self._schedule_background_prefill()
 
+            failure_message = (
+                format_task_failure_message(final_status, failure_reason)
+                if final_status in ("paused", "max_steps")
+                else ""
+            )
             result = {
                 "status": final_status,
                 "goal": goal,
@@ -1552,19 +1635,49 @@ class SkyDiveRuntime:
                 "last_reflection": self._last_reflection.model_dump() if self._last_reflection else None,
                 "context": self.memory.stats(),
             }
+            if failure_message:
+                result["message"] = failure_message
+                if acted_any:
+                    await self._emit(
+                        "assistant.reply",
+                        step=step,
+                        source="system",
+                        status=final_status,
+                        goal=goal,
+                        text=failure_message,
+                    )
             if acted_any:
-                await self._emit("task.completed", status=final_status, goal=goal, total_steps=step)
+                completed_data: dict[str, Any] = {"status": final_status, "goal": goal, "total_steps": step}
+                if failure_message:
+                    completed_data["message"] = failure_message
+                await self._emit("task.completed", **completed_data)
             return result
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            await self._emit("error", message=str(exc), goal=goal, step=step)
+            failure_message = format_task_failure_message("error", str(exc))
+            await self._emit("error", stage="runtime", message=failure_message, goal=goal, step=step)
             if acted_any:
-                await self._emit("task.completed", status="error", goal=goal, total_steps=step)
+                await self._emit(
+                    "assistant.reply",
+                    step=step,
+                    source="system",
+                    status="error",
+                    goal=goal,
+                    text=failure_message,
+                )
+                await self._emit(
+                    "task.completed",
+                    status="error",
+                    goal=goal,
+                    total_steps=step,
+                    message=failure_message,
+                )
             return {
                 "status": "error",
                 "goal": goal,
                 "error": str(exc),
+                "message": failure_message,
                 "history_file": str(self.history.history_path),
                 "steps": all_steps,
                 "context": self.memory.stats(),

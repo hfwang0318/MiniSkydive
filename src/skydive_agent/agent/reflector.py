@@ -44,6 +44,7 @@ class ReflectionReport:
     usage: dict[str, Any]
     messages_sent: int
     evicted_before_call: bool
+    parse_error: str | None = None
 
 
 class PostActionReflector:
@@ -202,9 +203,11 @@ class PostActionReflector:
             raise
         memory.record_usage(res.usage)
 
+        parse_error: str | None = None
         try:
             decision = parse_reflection_json(res.content)
         except Exception as exc:
+            parse_error = str(exc)
             decision = ReflectionDecision(
                 task_completed=False,
                 should_continue=False,
@@ -223,4 +226,5 @@ class PostActionReflector:
             usage=res.usage,
             messages_sent=len(messages),
             evicted_before_call=evicted,
+            parse_error=parse_error,
         )

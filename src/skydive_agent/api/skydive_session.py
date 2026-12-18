@@ -680,6 +680,10 @@ class SkydiveAppSession:
                     if self.runtime._state != "running" and self._asr_in_flight == 0:
                         await self.set_label("Listening" if self.live_on else "Idle")
                     return
+                message = str(ev.data.get("message") or "").strip()
+                if status in ("paused", "max_steps") and message:
+                    self.append_task_note(message)
+                    await self.emit("say", text=message)
                 await self._close_active_tasks("done" if status == "completed" else "stopped")
                 await self.set_label("Listening" if self.live_on else "Idle")
             elif ev.type == "task.stopped":
@@ -688,14 +692,16 @@ class SkydiveAppSession:
                     await self.set_label("Listening" if self.live_on else "Paused")
             elif ev.type == "error":
                 stage = str(ev.data.get("stage", "runtime"))
-                msg = str(ev.data.get("message") or "Unknown error")[:200]
+                msg = str(ev.data.get("message") or "Unknown error")[:240]
                 print(f"[ERROR] {stage}: {msg}", flush=True)
+                if msg:
+                    self.append_task_note(msg)
                 await self.emit("error", code=stage, message=msg)
                 if ev.data.get("goal") is not None or self.runtime.is_idle:
                     await self._close_active_tasks("stopped")
                     await self.set_label("Listening" if self.live_on else "Idle")
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[EVENT WARN] {ev.type}: {exc}", flush=True)
 
     async def _start_task(self, text: str, *, source: str) -> None:
         goal = text.strip()

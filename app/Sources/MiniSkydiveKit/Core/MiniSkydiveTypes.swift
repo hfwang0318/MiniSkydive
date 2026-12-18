@@ -83,6 +83,20 @@ public struct TaskRecord: Identifiable, Equatable, Sendable {
     public var isActive: Bool { state == "active" }
 }
 
+public enum TaskRecovery {
+    /// Close any active task records after the backend connection drops; returns true if at least one was stopped.
+    @discardableResult
+    public static func stopActiveTasksAfterDisconnect(_ tasks: inout [TaskRecord]) -> Bool {
+        var stopped = false
+        for idx in tasks.indices where tasks[idx].isActive {
+            tasks[idx].state = "stopped"
+            tasks[idx].updatedAt = Date()
+            stopped = true
+        }
+        return stopped
+    }
+}
+
 public struct LiveBubble: Equatable, Sendable {
     public let id: UUID
     public let text: String

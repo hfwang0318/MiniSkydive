@@ -370,6 +370,31 @@ final class MiniSkydiveViewModel: ObservableObject {
             DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
         }
     }
+
+    /// Backend disconnect/restart kills the remote session, so local active tasks must close visibly instead of spinning forever.
+    private func closeTasksAfterDisconnect() {
+        var hadActiveTask = activeTask != nil
+        if TaskRecovery.stopActiveTasksAfterDisconnect(&tasks) {
+            hadActiveTask = true
+        }
+        activeTask = nil
+        if phase == .working {
+            phase = liveEnabled ? .listening : .idle
+            phaseLabel = liveEnabled ? "Listening" : "Idle"
+            phaseDetail = nil
+        }
+        if hadActiveTask {
+            presentBubble(
+                LiveBubble(
+                    text: "与后端的连接已断开，当前任务已停止。",
+                    isTranscript: false,
+                    isFinal: true,
+                    usesScreenCaption: false
+                ),
+                autoDismissAfter: 12.0
+            )
+        }
+    }
 }
 
 // MARK: - SkydiveSessionDelegate
@@ -377,10 +402,13 @@ final class MiniSkydiveViewModel: ObservableObject {
 extension MiniSkydiveViewModel: SkydiveSessionDelegate {
     nonisolated func sessionDidChangeConnection(_ status: ConnectionStatus, detail: String?) {
         Task { @MainActor in
+            let wasConnected = self.connection == .connected
             self.connection = status
             self.connectionNote = (status == .connected) ? nil : detail
             if status == .connected {
                 await self.syncConfigFromBackend()
+            } else if status == .unreachable && wasConnected {
+                self.closeTasksAfterDisconnect()
             }
         }
     }
