@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">MiniSkydive</string>
+    <string name="accessibility_service_label">MiniSkydive 实时语音控屏</string>
+    <string name="accessibility_service_description">允许 MiniSkydive 在您说话或下达指令时实时查看当前屏幕并执行点击、滑动与输入操作（仅在您主动开启悬浮助手时运行）。</string>
+</resources>

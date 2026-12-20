@@ -1,5 +1,6 @@
 #!/bin/bash
-# Build a distributable macOS .dmg installer for MiniSkydive (app + embedded backend + Applications link).
+# Build a self-contained, zero-download macOS All-in-One .dmg installer for MiniSkydive
+# (native Swift app + relocatable standalone Python 3.12 + pre-installed runtime wheels + Silero VAD).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -14,30 +15,38 @@ DMG_NAME="${SKYDIVE_DMG_NAME:-MiniSkydive-macOS-${ARCH}.dmg}"
 DMG_PATH="$OUT_DIR/$DMG_NAME"
 
 # Only use an explicit Apple Developer ID if provided via SKYDIVE_SIGN_ID;
-# otherwise use universal Apple Silicon ad-hoc signing (`-`) so the DMG runs on ANY user's Mac
-# (never embed a machine-local self-signed dev certificate into a public DMG).
+# otherwise use universal Apple Silicon ad-hoc signing (`-`) so the DMG runs on ANY user's Mac.
 SIGN_ID="${SKYDIVE_SIGN_ID:-}"
 
-echo "==> Step 1/4: Building Release app bundle"
+PBS_TAG="${SKYDIVE_PBS_TAG:-20261215}"
+PBS_PYVER="${SKYDIVE_PBS_PYVER:-3.12.16}"
+if [ "$ARCH" = "arm64" ]; then
+  PBS_TRIPLE="aarch64-apple-darwin"
+else
+  PBS_TRIPLE="x86_64-apple-darwin"
+fi
+PBS_TARBALL="cpython-${PBS_PYVER}+${PBS_TAG}-${PBS_TRIPLE}-install_only_stripped.tar.gz"
+PBS_URL="https://github.com/astral-sh/python-build-standalone/releases/download/${PBS_TAG}/cpython-${PBS_PYVER}%2B${PBS_TAG}-${PBS_TRIPLE}-install_only_stripped.tar.gz"
+CACHE_DIR="${SKYDIVE_BUILD_CACHE:-$HOME/.cache/miniskydive-build}"
+CACHED_PBS="$CACHE_DIR/$PBS_TARBALL"
+
+echo "==> Step 1/5: Building Release app bundle"
 "$SCRIPT_DIR/bundle.sh"
 
-mkdir -p "$OUT_DIR"
+mkdir -p "$OUT_DIR" "$CACHE_DIR"
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/miniskydive-dmg.XXXXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
 
 DMG_ROOT="$STAGE/dmg"
 mkdir -p "$DMG_ROOT"
 
-echo "==> Step 2/4: Staging $APP_NAME with embedded Python backend"
+echo "==> Step 2/5: Staging $APP_NAME with self-contained relocatable Python 3.12 runtime"
 DEST_APP="$DMG_ROOT/$APP_NAME"
 cp -R "$APP_DIR/build/MiniSkydive.app" "$DEST_APP"
 
 BACKEND_DIR="$DEST_APP/Contents/Resources/backend"
 mkdir -p "$BACKEND_DIR" "$BACKEND_DIR/models"
-cp "$ROOT/pyproject.toml" "$BACKEND_DIR/pyproject.toml"
 cp "$ROOT/config.toml" "$BACKEND_DIR/config.toml"
-rsync -a --exclude '__pycache__' --exclude '*.pyc' --exclude '*.pyo' --exclude '*.egg-info' --exclude '.DS_Store' \
-  "$ROOT/src" "$BACKEND_DIR/"
 
 # Bundle lightweight Silero VAD ONNX (~1.8 MB) directly so local VAD works offline out of the box
 if [ -x "$ROOT/.venv/bin/python" ]; then
@@ -47,106 +56,119 @@ if [ -x "$ROOT/.venv/bin/python" ]; then
   fi
 fi
 
-cat > "$BACKEND_DIR/setup_runtime.sh" <<'SETUP'
-#!/bin/bash
-# First-launch bootstrap for standalone MiniSkydive.app installed from DMG.
-set -euo pipefail
-BACKEND_DIR="$(cd "$(dirname "$0")" && pwd)"
-SUPPORT_DIR="${1:-$HOME/Library/Application Support/Skydive-Agent}"
-VENV_DIR="$SUPPORT_DIR/venv"
-READY_STAMP="$VENV_DIR/.miniskydive_ready"
-
-mkdir -p "$SUPPORT_DIR" "$SUPPORT_DIR/models"
-if [ -f "$BACKEND_DIR/models/silero_vad.onnx" ] && [ ! -f "$SUPPORT_DIR/models/silero_vad.onnx" ]; then
-  cp "$BACKEND_DIR/models/silero_vad.onnx" "$SUPPORT_DIR/models/silero_vad.onnx"
-fi
-
-verify_venv() {
-  [ -x "$VENV_DIR/bin/python" ] && "$VENV_DIR/bin/python" -c "
-import skydive_agent, sherpa_onnx, onnxruntime, Quartz
-from skydive_agent.audio.vad import _locate_silero_onnx
-assert _locate_silero_onnx().is_file()
-" >/dev/null 2>&1
-}
-
-if [ -f "$READY_STAMP" ] && verify_venv; then
-  exit 0
-fi
-
-# Stage read-only bundle backend into a writable temp dir so pip/uv never writes inside .app
-TMP_BUILD="$(mktemp -d "${TMPDIR:-/tmp}/skydive-pkg.XXXXXXXX")"
-trap 'rm -rf "$TMP_BUILD"' EXIT
-cp -R "$BACKEND_DIR/pyproject.toml" "$BACKEND_DIR/src" "$TMP_BUILD/"
-
-export PATH="/opt/homebrew/bin:/usr/local/bin:/Library/Frameworks/Python.framework/Versions/3.13/bin:/Library/Frameworks/Python.framework/Versions/3.12/bin:/Library/Frameworks/Python.framework/Versions/3.11/bin:$HOME/miniconda3/bin:$HOME/anaconda3/bin:/opt/anaconda3/bin:$HOME/miniforge3/bin:$HOME/.pyenv/shims:$SUPPORT_DIR/bin:$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
-
-find_python311() {
-  for cand in python3.12 python3.13 python3.11 python3; do
-    while IFS= read -r bin; do
-      [ -x "$bin" ] || continue
-      if "$bin" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
-        echo "$bin"
-        return 0
-      fi
-    done < <(which -a "$cand" 2>/dev/null || true)
+# Bundle SenseVoice-Small int8 offline weights BY DEFAULT (`SKYDIVE_BUNDLE_SENSEVOICE=1`)
+# so any clean Mac detects & transcribes speech offline in ~20ms with ZERO HuggingFace download or hang!
+SENSEVOICE_CACHE="$HOME/Library/Application Support/Skydive-Agent/models/sensevoice"
+BUILD_SV_CACHE="$CACHE_DIR/sensevoice"
+if [ "${SKYDIVE_BUNDLE_SENSEVOICE:-1}" = "1" ]; then
+  mkdir -p "$BACKEND_DIR/models/sensevoice" "$BUILD_SV_CACHE"
+  for fname in tokens.txt model.int8.onnx; do
+    if [ -s "$SENSEVOICE_CACHE/$fname" ]; then
+      cp "$SENSEVOICE_CACHE/$fname" "$BACKEND_DIR/models/sensevoice/$fname"
+    elif [ -s "$BUILD_SV_CACHE/$fname" ]; then
+      cp "$BUILD_SV_CACHE/$fname" "$BACKEND_DIR/models/sensevoice/$fname"
+    else
+      echo "    Fetching SenseVoice-Small ($fname) into build cache..."
+      curl -fL --retry 3 -o "$BUILD_SV_CACHE/$fname.part" \
+        "https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/$fname" \
+        || curl -fL --retry 3 -o "$BUILD_SV_CACHE/$fname.part" \
+        "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main/$fname"
+      mv "$BUILD_SV_CACHE/$fname.part" "$BUILD_SV_CACHE/$fname"
+      cp "$BUILD_SV_CACHE/$fname" "$BACKEND_DIR/models/sensevoice/$fname"
+    fi
   done
-  return 1
-}
+fi
 
-echo "[MiniSkydive] Bootstrapping local Python runtime into $VENV_DIR ..."
+# Fetch relocatable python-build-standalone tarball once (cached in ~/.cache/miniskydive-build)
+if [ ! -s "$CACHED_PBS" ]; then
+  echo "    Downloading relocatable Python ($PBS_TARBALL)..."
+  curl -fL --retry 3 -o "$CACHED_PBS.part" "$PBS_URL"
+  mv "$CACHED_PBS.part" "$CACHED_PBS"
+fi
+
+tar -xzf "$CACHED_PBS" -C "$BACKEND_DIR"
+EMBED_PY="$BACKEND_DIR/python/bin/python3"
+
+# Build & install clean non-editable skydive_agent + runtime wheels into bundled site-packages
+PKG_SRC="$STAGE/pkg_src"
+mkdir -p "$PKG_SRC"
+cp "$ROOT/pyproject.toml" "$ROOT/README.md" "$ROOT/LICENSE" "$PKG_SRC/"
+rsync -a --exclude '__pycache__' --exclude '*.pyc' --exclude '*.pyo' --exclude '*.egg-info' --exclude '.DS_Store' \
+  "$ROOT/src" "$PKG_SRC/"
+
 PYPI_FALLBACK="https://pypi.tuna.tsinghua.edu.cn/simple"
+"$EMBED_PY" -m pip install --quiet --disable-pip-version-check "$PKG_SRC" \
+  || "$EMBED_PY" -m pip install --quiet --disable-pip-version-check -i "$PYPI_FALLBACK" "$PKG_SRC"
 
-if ! command -v uv >/dev/null 2>&1 && ! find_python311 >/dev/null 2>&1; then
-  echo "[MiniSkydive] No Python 3.11+ or uv found on system; installing local uv into $SUPPORT_DIR/bin ..."
-  mkdir -p "$SUPPORT_DIR/bin"
-  UV_INSTALL_DIR="$SUPPORT_DIR/bin" UV_NO_MODIFY_PATH=1 sh -c "$(curl -fsSL https://astral.sh/uv/install.sh)"
+if [ ! -f "$BACKEND_DIR/models/silero_vad.onnx" ]; then
+  "$EMBED_PY" -m pip install --quiet --no-deps silero-vad \
+    || "$EMBED_PY" -m pip install --quiet -i "$PYPI_FALLBACK" --no-deps silero-vad
+  SILERO_FOUND="$("$EMBED_PY" -c 'from skydive_agent.audio.vad import _locate_silero_onnx; print(_locate_silero_onnx())')"
+  cp "$SILERO_FOUND" "$BACKEND_DIR/models/silero_vad.onnx"
+  "$EMBED_PY" -m pip uninstall -y --quiet silero-vad || true
 fi
 
-if command -v uv >/dev/null 2>&1; then
-  rm -rf "$VENV_DIR"
-  uv venv --python 3.12 "$VENV_DIR" || uv venv "$VENV_DIR"
-  uv pip install --python "$VENV_DIR/bin/python" "$TMP_BUILD" \
-    || uv pip install --python "$VENV_DIR/bin/python" --index-url "$PYPI_FALLBACK" "$TMP_BUILD"
-  if [ ! -f "$SUPPORT_DIR/models/silero_vad.onnx" ]; then
-    uv pip install --python "$VENV_DIR/bin/python" --no-deps silero-vad \
-      || uv pip install --python "$VENV_DIR/bin/python" --index-url "$PYPI_FALLBACK" --no-deps silero-vad || true
-  fi
-else
-  PY_BIN="$(find_python311 || true)"
-  if [ -z "$PY_BIN" ]; then
-    echo "[MiniSkydive] ERROR: Python 3.11+ or uv is required on first launch." >&2
-    exit 1
-  fi
-  rm -rf "$VENV_DIR"
-  "$PY_BIN" -m venv "$VENV_DIR"
-  "$VENV_DIR/bin/pip" install --upgrade pip \
-    || "$VENV_DIR/bin/pip" install -i "$PYPI_FALLBACK" --upgrade pip
-  "$VENV_DIR/bin/pip" install "$TMP_BUILD" \
-    || "$VENV_DIR/bin/pip" install -i "$PYPI_FALLBACK" "$TMP_BUILD"
-  if [ ! -f "$SUPPORT_DIR/models/silero_vad.onnx" ]; then
-    "$VENV_DIR/bin/pip" install --no-deps silero-vad \
-      || "$VENV_DIR/bin/pip" install -i "$PYPI_FALLBACK" --no-deps silero-vad || true
-  fi
-fi
+# Strip build-only packages, headers, Tcl/Tk, tests, and non-relocatable CLI script wrappers
+"$EMBED_PY" -m pip uninstall -y --quiet pip setuptools wheel 2>/dev/null || true
+rm -rf \
+  "$BACKEND_DIR/python/include" \
+  "$BACKEND_DIR/python/share" \
+  "$BACKEND_DIR/python/lib/pkgconfig" \
+  "$BACKEND_DIR/python/lib/tcl"* \
+  "$BACKEND_DIR/python/lib/tk"* \
+  "$BACKEND_DIR/python/lib/itcl"* \
+  "$BACKEND_DIR/python/lib/thread"* \
+  "$BACKEND_DIR/python/lib/libtcl"* \
+  "$BACKEND_DIR/python/lib/libtk"* \
+  "$BACKEND_DIR/python/lib/python3.12/tkinter" \
+  "$BACKEND_DIR/python/lib/python3.12/idlelib" \
+  "$BACKEND_DIR/python/lib/python3.12/turtledemo" \
+  "$BACKEND_DIR/python/lib/python3.12/test" \
+  "$BACKEND_DIR/python/lib/python3.12/ensurepip" \
+  "$BACKEND_DIR/python/lib/python3.12/lib2to3" \
+  "$BACKEND_DIR/python/lib/python3.12/config-"*
 
-if verify_venv; then
-  date -u +"%Y-%m-%dT%H:%M:%SZ" > "$READY_STAMP"
-  echo "[MiniSkydive] Runtime ready."
-else
-  echo "[MiniSkydive] ERROR: Runtime verification failed after install." >&2
-  exit 1
-fi
-SETUP
-chmod +x "$BACKEND_DIR/setup_runtime.sh"
+# Keep ONLY python3.12 binary and relative symlinks python3 / python in bin/ (no hardcoded shebang scripts)
+find "$BACKEND_DIR/python/bin" -mindepth 1 -maxdepth 1 ! -name 'python*' -exec rm -f {} +
+find "$BACKEND_DIR/python" -name '__pycache__' -type d -prune -exec rm -rf {} +
+find "$BACKEND_DIR/python" -name '*.pyc' -delete
+find "$BACKEND_DIR/python" -name '*.a' -delete
 
-# Re-sign the staged .app cleanly after adding Contents/Resources/backend
+# Pre-compile deterministic relative .pyc bytecode BEFORE codesign so startup is instant
+# and runtime (-B / PYTHONDONTWRITEBYTECODE=1) never mutates the signed .app bundle!
+"$EMBED_PY" -m compileall -q -f -p / "$BACKEND_DIR/python/lib/python3.12" || true
+
+# Verify relocatability: ZERO Mach-O binary inside backend/python may link against /opt/homebrew, /usr/local, or /Users/*
+echo "==> Step 3/5: Auditing Mach-O relocatability & signing nested binaries"
+while IFS= read -r -d '' f; do
+  if file -b "$f" | grep -q "Mach-O"; then
+    BAD_LINKS="$(otool -L "$f" | tail -n +2 | awk '{print $1}' | grep -E '^(/opt/homebrew|/usr/local|/Users/|/Library/Frameworks/Python)' || true)"
+    if [ -n "$BAD_LINKS" ]; then
+      echo "[ERR] Non-relocatable dylib link in $f:" >&2
+      echo "$BAD_LINKS" >&2
+      exit 1
+    fi
+    if [ -n "$SIGN_ID" ]; then
+      codesign --force --options runtime --timestamp --entitlements "$APP_DIR/Resources/MiniSkydive.entitlements" --sign "$SIGN_ID" "$f"
+    else
+      codesign --force --entitlements "$APP_DIR/Resources/MiniSkydive.entitlements" --sign - "$f"
+    fi
+  fi
+done < <(find "$BACKEND_DIR/python" -type f -print0)
+
+# Sign the outer .app bundle cleanly and verify strict signature + Info.plist
 if [ -n "$SIGN_ID" ]; then
-  codesign --force --deep --options runtime --timestamp --entitlements "$APP_DIR/Resources/MiniSkydive.entitlements" --sign "$SIGN_ID" "$DEST_APP"
+  codesign --force --options runtime --timestamp --entitlements "$APP_DIR/Resources/MiniSkydive.entitlements" --sign "$SIGN_ID" "$DEST_APP"
 else
-  codesign --force --deep --entitlements "$APP_DIR/Resources/MiniSkydive.entitlements" --sign - "$DEST_APP"
+  codesign --force --entitlements "$APP_DIR/Resources/MiniSkydive.entitlements" --sign - "$DEST_APP"
 fi
-codesign --verify --strict "$DEST_APP"
+codesign --verify --deep --strict "$DEST_APP"
 plutil -lint "$DEST_APP/Contents/Info.plist" >/dev/null
+test -s "$BACKEND_DIR/models/silero_vad.onnx"
+if [ "${SKYDIVE_BUNDLE_SENSEVOICE:-1}" = "1" ]; then
+  test -s "$BACKEND_DIR/models/sensevoice/model.int8.onnx"
+  test -s "$BACKEND_DIR/models/sensevoice/tokens.txt"
+fi
 
 # Standard macOS DMG layout: App + Applications symlink + Quick Start note
 ln -s /Applications "$DMG_ROOT/Applications"
@@ -156,14 +178,17 @@ MiniSkydive — You Speak, I Act (macOS 14+)
 ===========================================
 
 1. Drag "MiniSkydive.app" into "Applications".
-2. Launch MiniSkydive from Applications (first launch automatically prepares
-   the local Python runtime inside ~/Library/Application Support/Skydive-Agent).
+2. Open MiniSkydive from Applications:
+   - Fully self-contained: Python 3.12, Silero VAD, and runtime libraries are
+     pre-bundled inside MiniSkydive.app (no Xcode, no Python install needed).
+   - If macOS Gatekeeper prompts on first launch, right-click MiniSkydive.app
+     and choose "Open".
 3. Grant macOS permissions when prompted:
    - Screen Recording
    - Accessibility
    - Microphone
-4. Click the Key icon on the Floating Bar (or open Settings -> API & Model)
-   to configure your Vision Reasoning LLM API Key and ASR API Key independently.
+4. Click "API" in the menu bar (or Settings -> API & Model) to configure your
+   OpenAI-compatible Vision LLM Base URL, Model, and API Key.
 
 Shortcuts:
   Ctrl+Space  Mute / resume 7x24 voice listening
@@ -180,7 +205,7 @@ if [ -f "$APP_DIR/Resources/AppIcon.icns" ]; then
   fi
 fi
 
-echo "==> Step 3/4: Creating compressed UDZO disk image -> $DMG_PATH"
+echo "==> Step 4/5: Creating compressed UDZO disk image -> $DMG_PATH"
 rm -f "$DMG_PATH"
 hdiutil create \
   -volname "$VOL_NAME" \
@@ -190,9 +215,9 @@ hdiutil create \
   -imagekey zlib-level=9 \
   "$DMG_PATH"
 
-echo "==> Step 4/4: Verifying disk image integrity"
+echo "==> Step 5/5: Verifying disk image integrity"
 hdiutil verify "$DMG_PATH"
 SIZE="$(du -h "$DMG_PATH" | awk '{print $1}')"
 SHA="$(shasum -a 256 "$DMG_PATH" | awk '{print $1}')"
-echo "==> DMG ready: $DMG_PATH ($SIZE)"
+echo "==> All-in-One DMG ready: $DMG_PATH ($SIZE)"
 echo "    SHA-256: $SHA"

@@ -266,6 +266,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
             "mode": driveMode ? "drive" : "dry-run",
             "modes": ["drive", "dry-run"],
             "displays": displays,
+            "capabilities": ["fresh_frame"],
         ])
     }
 
@@ -358,15 +359,24 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
             self?.notifyMain { $0.sessionDidReceiveError(code: "mic", message: msg) }
         }
 
-        screenCapture.onError = { msg in
-            NSLog("MiniSkydive ScreenCaptureKit fallback to backend Quartz capture (%@)", msg)
+        screenCapture.onError = { [weak self] msg in
+            guard let self else { return }
+            NSLog("MiniSkydive ScreenCaptureKit warning (%@)", msg)
+            if self.screenCapture.permissionDenied {
+                self.notifyMain { $0.sessionDidReceiveError(code: "screen", message: msg) }
+            }
         }
+    }
+
+    public func retryScreenCaptureIfNeeded() async {
+        guard !isStopped, !screenCapture.isCapturing else { return }
+        await screenCapture.start(includeOwnWindows: includeOwnWindows)
     }
 
     // MARK: - Protocol Encoding & Decoding
 
-    private func sendBinary(_ data: Data) {
-        webSocket?.send(.data(data)) { _ in }
+    private func sendBinary(_ data: Data, completion: (() -> Void)? = nil) {
+        webSocket?.send(.data(data)) { _ in completion?() }
     }
 
     private func sendJSON(type: String, data: [String: Any]) {
@@ -498,6 +508,30 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
                 notes: (d["notes"] as? [String]) ?? []
             )
             notifyMain { $0.sessionDidUpdateTask(record) }
+
+        case "media.frame.request":
+            let requestId = (d["request_id"] as? String) ?? ""
+            Task { [weak self] in
+                guard let self else { return }
+                guard let (data, meta) = await self.screenCapture.captureFreshFrame() else {
+                    self.sendJSON(type: "media.frame.result", data: ["request_id": requestId, "ok": false])
+                    return
+                }
+                let ts = max(0, CFAbsoluteTimeGetCurrent() - self.sessionStartTime)
+                let packet = MediaPacketCodec.encode(
+                    channel: .jpegFrame,
+                    timestamp: ts,
+                    sequence: meta.sequence,
+                    payload: data
+                )
+                self.sendBinary(packet) { [weak self] in
+                    self?.sendJSON(type: "media.frame.result", data: [
+                        "request_id": requestId,
+                        "ok": true,
+                        "seq": Int(meta.sequence),
+                    ])
+                }
+            }
 
         case "computer.commands":
             let cmdsRaw = d["cmds"] as? [[String: Any]] ?? []

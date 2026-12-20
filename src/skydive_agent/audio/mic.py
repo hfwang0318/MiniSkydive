@@ -60,7 +60,12 @@ async def iter_microphone_pcm16(*, sample_rate: int = 16000, chunk_ms: int = 30,
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise RuntimeError("Neither sounddevice nor ffmpeg available for mic capture")
-    src = ["-f", "avfoundation", "-i", f":{device if device is not None else 0}"] if sys.platform == "darwin" else ["-f", "alsa", "-i", str(device or "default")]
+    if sys.platform == "darwin":
+        src = ["-f", "avfoundation", "-i", f":{device if device is not None else 0}"]
+    elif sys.platform == "win32":
+        src = ["-f", "dshow", "-i", f"audio={device}" if device else "audio=default"]
+    else:
+        src = ["-f", "alsa", "-i", str(device or "default")]
     proc = await asyncio.create_subprocess_exec(
         ffmpeg, "-loglevel", "error", *src, "-ac", "1", "-ar", str(sample_rate), "-f", "s16le", "pipe:1",
         stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,

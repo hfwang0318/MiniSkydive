@@ -14,22 +14,33 @@ import asyncio
 import base64
 import copy
 import json
+import os
 import re
+import signal
 from contextlib import asynccontextmanager
 from typing import Any
 
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import JSONResponse, PlainTextResponse
+from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
 from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
+from ..actions.android_executor import list_android_devices
+from ..actions.executor import check_platform_permissions, normalize_device_target
 from ..agent.runtime import SkyDiveRuntime
-from ..config import AppConfig
+from ..config import AppConfig, sanitize_ascii_field
 from ..context.history_store import HistoryStore
+from .console_ui import CONSOLE_HTML
 from .skydive_session import SkydiveAppSession
 
 _SAFE_SID_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_UNICODE_DASH_RE = re.compile(r"[\u2010-\u2015\u2212\ufe58\ufe63\uff0d]")
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200d\ufeff]")
+
+
+def _clean_ascii_field(raw: str) -> str:
+    return sanitize_ascii_field(raw)
 
 
 def _sanitize_session_id(raw: str | None) -> str | None:
@@ -143,6 +154,11 @@ def _extract_session_id(conn: Request | WebSocket, body: dict[str, Any] | None =
     return None
 
 
+def _is_loopback_request(req: Request) -> bool:
+    host = (req.client.host if req.client else "") or ""
+    return host in ("127.0.0.1", "::1", "::ffff:127.0.0.1", "localhost", "testclient")
+
+
 def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None = None) -> Starlette:
     rt = runtime or SkyDiveRuntime(cfg)
     sessions = SessionManager(rt)
@@ -230,16 +246,16 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         for r in all_rts:
             if isinstance(llm_in.get("dialect"), str) and llm_in["dialect"].strip():
                 r.cfg.llm.dialect = llm_in["dialect"].strip()
-            if isinstance(llm_in.get("base_url"), str) and llm_in["base_url"].strip():
-                r.cfg.llm.base_url = llm_in["base_url"].strip().rstrip("/")
+            if isinstance(llm_in.get("base_url"), str) and _clean_ascii_field(llm_in["base_url"]):
+                r.cfg.llm.base_url = _clean_ascii_field(llm_in["base_url"]).rstrip("/")
                 if hasattr(r.llm, "_dedup_checked"):
                     r.llm._dedup_checked = False  # type: ignore[attr-defined]
                     r.llm._dedup_enabled = False  # type: ignore[attr-defined]
                     r.llm._uploaded_img_keys.clear()  # type: ignore[attr-defined]
-            if isinstance(llm_in.get("model"), str) and llm_in["model"].strip():
-                r.cfg.llm.model = llm_in["model"].strip()
+            if isinstance(llm_in.get("model"), str) and _clean_ascii_field(llm_in["model"]):
+                r.cfg.llm.model = _clean_ascii_field(llm_in["model"])
             if isinstance(llm_in.get("api_key"), str):
-                val = llm_in["api_key"].strip()
+                val = _clean_ascii_field(llm_in["api_key"])
                 r.cfg.llm.api_key_value = val
                 r.cfg.llm.api_key_cleared = val == ""
             if isinstance(asr_in.get("mode"), str) and asr_in["mode"].strip():
@@ -431,9 +447,123 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         finally:
             sessions.unregister_app_session(session.session_id)
 
+    async def console_page(_req: Request) -> HTMLResponse:
+        return HTMLResponse(CONSOLE_HTML)
+
+    async def get_device(req: Request) -> JSONResponse:
+        cfg_a = rt.cfg.agent
+        resolved = normalize_device_target(cfg_a.device_target)
+        want_adb = (resolved == "android") or (req.query_params.get("scan_adb") in ("1", "true", "yes"))
+        adb_devs = await asyncio.to_thread(list_android_devices, cfg_a.adb_path) if want_adb else []
+        perms = await asyncio.to_thread(
+            check_platform_permissions,
+            target=resolved,
+            adb_serial=cfg_a.adb_serial,
+            adb_path=cfg_a.adb_path,
+        )
+        return JSONResponse({
+            "configured_target": cfg_a.device_target,
+            "resolved_target": resolved,
+            "adb_serial": cfg_a.adb_serial,
+            "adb_devices": adb_devs,
+            "permissions": perms,
+        })
+
+    async def set_device(req: Request) -> JSONResponse:
+        try:
+            body = await req.json()
+        except Exception:
+            body = {}
+        if "device_target" in body and isinstance(body["device_target"], str):
+            val = body["device_target"].strip().lower()
+            if val == "phone":
+                val = "android"
+            if val in ("auto", "macos", "windows", "android"):
+                rt.cfg.agent.device_target = val
+        if "adb_serial" in body and isinstance(body["adb_serial"], str):
+            rt.cfg.agent.adb_serial = body["adb_serial"].strip()
+        if not rt._custom_executor:
+            rt.executor = rt._build_default_executor()
+        # Propagate updated target/serial to all live app/console sessions
+        for sess in list(sessions._app_sessions.values()):
+            sess.runtime.cfg.agent.device_target = rt.cfg.agent.device_target
+            sess.runtime.cfg.agent.adb_serial = rt.cfg.agent.adb_serial
+            sess._local_watch_prev_gray = None
+            if rt._resolved_target() == "android":
+                sess.latest_app_frame = None
+                sess._last_app_frame_at = 0.0
+        return await get_device(req)
+
+    async def device_screenshot(_req: Request) -> Response:
+        # Serve live JPEG from the active device target (Phone via ADB, Windows, or macOS)
+        for sess in list(sessions._app_sessions.values()):
+            if sess._resolved_target() != "android" and sess.latest_app_frame is not None:
+                return Response(sess.latest_app_frame.jpeg_bytes, media_type="image/jpeg")
+        try:
+            frame = await asyncio.to_thread(
+                rt._capture_native_screen,
+                max_edge=max(640, rt.cfg.agent.watch_max_edge),
+                jpeg_quality=58,
+                seq=0,
+            )
+            return Response(frame.jpeg_bytes, media_type="image/jpeg")
+        except Exception:
+            if rt.latest_frame is not None:
+                return Response(rt.latest_frame.jpeg_bytes, media_type="image/jpeg")
+            from PIL import Image
+            import io
+
+            im = Image.new("RGB", (640, 400), (18, 24, 38))
+            buf = io.BytesIO()
+            im.save(buf, format="JPEG", quality=60)
+            return Response(buf.getvalue(), media_type="image/jpeg")
+
+    async def shutdown_server(req: Request) -> JSONResponse:
+        if not _is_loopback_request(req):
+            return JSONResponse({"ok": False, "error": "loopback_only"}, status_code=403)
+        try:
+            body = await req.json()
+            if not isinstance(body, dict):
+                body = {}
+        except Exception:
+            body = {}
+        exclude_sid = str(body.get("exclude_session") or "").strip()
+        force = bool(body.get("force", False))
+        other_app = [sid for sid in sessions._app_sessions if sid != exclude_sid]
+        other_api = [sid for sid in sessions._sessions if sid != exclude_sid]
+        if (other_app or other_api) and not force:
+            return JSONResponse(
+                {
+                    "ok": False,
+                    "reason": "other_active_sessions",
+                    "active_app_sessions": len(other_app),
+                    "active_api_sessions": len(other_api),
+                },
+                status_code=409,
+            )
+
+        hook = getattr(app.state, "shutdown_hook", None)
+        if callable(hook):
+            hook()
+        else:
+            def _terminate() -> None:
+                try:
+                    signal.raise_signal(signal.SIGINT)
+                except Exception:
+                    os._exit(0)
+
+            asyncio.get_running_loop().call_later(0.08, _terminate)
+        return JSONResponse({"ok": True, "shutting_down": True})
+
     app = Starlette(
         routes=[
+            Route("/console", console_page, methods=["GET"]),
+            Route("/phone", console_page, methods=["GET"]),
             Route("/health", health, methods=["GET"]),
+            Route("/v1/shutdown", shutdown_server, methods=["POST"]),
+            Route("/v1/device", get_device, methods=["GET"]),
+            Route("/v1/device", set_device, methods=["POST"]),
+            Route("/v1/device/screenshot.jpg", device_screenshot, methods=["GET"]),
             Route("/v1/config", get_config, methods=["GET"]),
             Route("/v1/config", update_config, methods=["POST"]),
             Route("/v1/sessions", list_sessions, methods=["GET"]),

@@ -18,7 +18,14 @@ from typing import Any
 
 import httpx
 
-from .actions.executor import DryRunExecutor, MacOSExecutor, capture_macos_screen
+from .actions.executor import (
+    DryRunExecutor,
+    MacOSExecutor,
+    capture_macos_screen,
+    capture_platform_screen,
+    make_platform_executor,
+    normalize_device_target,
+)
 from .actions.parser import parse_action_line
 from .types import ScreenFrame
 
@@ -30,8 +37,9 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "computer_screenshot",
         "description": (
-            "Capture the current macOS screen as a JPEG image and return its exact pixel resolution (W x H). "
-            "Use the returned W x H pixel coordinates directly with `computer_action`."
+            "Capture the current screen (macOS desktop, Windows 10/11 desktop, or connected Android phone via ADB) "
+            "as a JPEG image and return its exact pixel resolution (W x H). Use the returned W x H pixel coordinates "
+            "directly with `computer_action`."
         ),
         "inputSchema": {
             "type": "object",
@@ -50,13 +58,22 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional absolute file path to also save the captured JPEG on disk.",
                 },
+                "target": {
+                    "type": "string",
+                    "description": "Optional target device override: 'auto' (default host OS), 'macos', 'windows', or 'android'/'phone'.",
+                },
+                "adb_serial": {
+                    "type": "string",
+                    "description": "Optional ADB device serial when `target` is 'android'/'phone'.",
+                },
             },
         },
     },
     {
         "name": "computer_action",
         "description": (
-            "Execute one or more macOS desktop GUI commands in pixel coordinates matching the latest screenshot. "
+            "Execute one or more GUI/touch commands on macOS, Windows 10/11, or Android Phone (ADB) in pixel coordinates "
+            "matching the latest screenshot. "
             "Supported lines: `click X Y [left|right|middle]`, `double_click X Y`, `right_click X Y`, `move X Y`, "
             "`drag X1 Y1 X2 Y2`, `stroke X1 Y1 X2 Y2 ...`, `circle CX CY R`, `ellipse CX CY RX RY [ANGLE]`, "
             "`mouse_down X Y`, `mouse_up X Y`, `scroll X Y DX DY`, `type \"text\"`, `press KEY`, `hotkey KEY+KEY`, "
@@ -89,8 +106,16 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "dry_run": {
                     "type": "boolean",
-                    "description": "If true, validate & simulate commands without touching the real mouse/keyboard.",
+                    "description": "If true, validate & simulate commands without touching the real mouse/keyboard/phone.",
                     "default": False,
+                },
+                "target": {
+                    "type": "string",
+                    "description": "Optional target device override: 'auto', 'macos', 'windows', or 'android'/'phone'.",
+                },
+                "adb_serial": {
+                    "type": "string",
+                    "description": "Optional ADB device serial when `target` is 'android'/'phone'.",
                 },
             },
             "required": ["commands"],
@@ -98,14 +123,16 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "computer_open",
-        "description": "Open a macOS application by name or open a URL in the default browser.",
+        "description": "Open an application by name/package or open a URL on macOS, Windows, or Android Phone.",
         "inputSchema": {
             "type": "object",
             "properties": {
-                "app": {"type": "string", "description": "macOS application name, e.g. 'Google Chrome', 'Visual Studio Code'."},
+                "app": {"type": "string", "description": "Application name or Android package, e.g. 'Google Chrome', '微信', 'Visual Studio Code'."},
                 "url": {"type": "string", "description": "HTTP(S) URL to open directly."},
                 "return_screenshot": {"type": "boolean", "default": True},
                 "settle_ms": {"type": "integer", "default": 400},
+                "target": {"type": "string", "description": "Optional target device override: 'auto', 'macos', 'windows', or 'android'/'phone'."},
+                "adb_serial": {"type": "string", "description": "Optional ADB device serial when `target` is 'android'/'phone'."},
             },
         },
     },
@@ -132,14 +159,67 @@ class SkydiveMCPServer:
 
     def __init__(self, *, dry_run: bool = False) -> None:
         self._dry_run = dry_run or os.environ.get("SKYDIVE_MCP_DRY_RUN", "").lower() in {"1", "true", "yes"}
-        self._executor = DryRunExecutor() if self._dry_run else MacOSExecutor(coord_space="pixel")
+        self._target = normalize_device_target(os.environ.get("SKYDIVE_TARGET", "auto"))
+        self._adb_serial = os.environ.get("SKYDIVE_ADB_SERIAL", "") or os.environ.get("ANDROID_SERIAL", "")
+        if self._dry_run:
+            self._executor = DryRunExecutor()
+        elif self._target == "macos":
+            self._executor = MacOSExecutor(coord_space="pixel")
+        else:
+            self._executor = make_platform_executor(
+                target=self._target,
+                dry_run=False,
+                coord_space="pixel",
+                adb_serial=self._adb_serial,
+            )
         self._latest_frame: ScreenFrame | None = None
+        self._latest_target: str = self._target
         self._seq = 0
+        self._executors: dict[tuple[str, str], Any] = {}
 
-    def _capture(self, max_edge: int = 1470, jpeg_quality: int = 65) -> ScreenFrame:
+    def _resolve_call_target(self, args: dict[str, Any]) -> tuple[str, str]:
+        raw_t = str(args.get("target") or "").strip()
+        target = normalize_device_target(raw_t) if raw_t else self._target
+        serial = str(args.get("adb_serial") or "").strip() or self._adb_serial
+        return target, serial
+
+    def _executor_for(self, target: str, serial: str):
+        if self._dry_run:
+            return DryRunExecutor()
+        if target == self._target and serial == self._adb_serial:
+            return self._executor
+        key = (target, serial)
+        ex = self._executors.get(key)
+        if ex is None:
+            ex = make_platform_executor(target=target, dry_run=False, coord_space="pixel", adb_serial=serial)
+            self._executors[key] = ex
+        return ex
+
+    def _capture(
+        self,
+        max_edge: int = 1470,
+        jpeg_quality: int = 65,
+        *,
+        target: str | None = None,
+        adb_serial: str | None = None,
+    ) -> ScreenFrame:
         self._seq += 1
-        frame = capture_macos_screen(max_edge=max(480, int(max_edge)), jpeg_quality=max(20, min(95, int(jpeg_quality))), seq=self._seq)
+        me = max(480, int(max_edge))
+        jq = max(20, min(95, int(jpeg_quality)))
+        eff_target = target or self._target
+        eff_serial = self._adb_serial if adb_serial is None else adb_serial
+        if eff_target == "macos":
+            frame = capture_macos_screen(max_edge=me, jpeg_quality=jq, seq=self._seq)
+        else:
+            frame = capture_platform_screen(
+                target=eff_target,
+                max_edge=me,
+                jpeg_quality=jq,
+                seq=self._seq,
+                adb_serial=eff_serial,
+            )
         self._latest_frame = frame
+        self._latest_target = eff_target
         return frame
 
     @staticmethod
@@ -156,9 +236,12 @@ class SkydiveMCPServer:
         args = arguments or {}
         try:
             if name == "computer_screenshot":
+                eff_target, eff_serial = self._resolve_call_target(args)
                 frame = self._capture(
                     max_edge=int(args.get("max_edge", 1470)),
                     jpeg_quality=int(args.get("jpeg_quality", 65)),
+                    target=eff_target,
+                    adb_serial=eff_serial,
                 )
                 note = ""
                 if save_path := str(args.get("save_path") or "").strip():
@@ -169,6 +252,7 @@ class SkydiveMCPServer:
                 return {"content": self._frame_content(frame, note), "isError": False}
 
             if name == "computer_action":
+                eff_target, eff_serial = self._resolve_call_target(args)
                 raw_cmds = args.get("commands")
                 lines: list[str] = []
                 if isinstance(raw_cmds, str):
@@ -186,10 +270,10 @@ class SkydiveMCPServer:
                     }
 
                 use_dry = bool(args.get("dry_run", False)) or self._dry_run
-                exe = DryRunExecutor() if use_dry else self._executor
-                if self._latest_frame is None and not use_dry:
+                exe = DryRunExecutor() if use_dry else self._executor_for(eff_target, eff_serial)
+                if (self._latest_frame is None or self._latest_target != eff_target) and not use_dry:
                     try:
-                        self._capture(max_edge=int(args.get("max_edge", 1470)))
+                        self._capture(max_edge=int(args.get("max_edge", 1470)), target=eff_target, adb_serial=eff_serial)
                     except Exception:
                         pass
 
@@ -207,7 +291,7 @@ class SkydiveMCPServer:
 
                 summary_text = "\n".join(results_summary)
                 if args.get("return_screenshot", True) and not use_dry:
-                    frame = self._capture(max_edge=int(args.get("max_edge", 1470)))
+                    frame = self._capture(max_edge=int(args.get("max_edge", 1470)), target=eff_target, adb_serial=eff_serial)
                     return {"content": self._frame_content(frame, summary_text), "isError": not all_ok}
                 return {"content": [{"type": "text", "text": summary_text}], "isError": not all_ok}
 
@@ -221,14 +305,16 @@ class SkydiveMCPServer:
                     cmds.append(f'open_url "{url}"')
                 if not cmds:
                     return {"content": [{"type": "text", "text": "Provide either `app` or `url`."}], "isError": True}
-                return await self.handle_tool_call(
-                    "computer_action",
-                    {
-                        "commands": cmds,
-                        "return_screenshot": bool(args.get("return_screenshot", True)),
-                        "settle_ms": int(args.get("settle_ms", 400)),
-                    },
-                )
+                fwd: dict[str, Any] = {
+                    "commands": cmds,
+                    "return_screenshot": bool(args.get("return_screenshot", True)),
+                    "settle_ms": int(args.get("settle_ms", 400)),
+                }
+                if args.get("target"):
+                    fwd["target"] = args["target"]
+                if args.get("adb_serial"):
+                    fwd["adb_serial"] = args["adb_serial"]
+                return await self.handle_tool_call("computer_action", fwd)
 
             if name == "computer_delegate":
                 base = str(args.get("brain_url") or "http://127.0.0.1:8790").rstrip("/")
@@ -283,7 +369,7 @@ class SkydiveMCPServer:
 async def _serve_stdio() -> None:
     server = SkydiveMCPServer()
     loop = asyncio.get_running_loop()
-    reader = asyncio.StreamReader()
+    reader = asyncio.StreamReader(limit=16 * 1024 * 1024)
     protocol = asyncio.StreamReaderProtocol(reader)
     await loop.connect_read_pipe(lambda: protocol, sys.stdin)
 

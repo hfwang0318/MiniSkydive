@@ -304,6 +304,9 @@ public final class OverlayController {
         guard let scr = screen else { return }
         let displaySize = scr.frame.size
 
+        // Auto-fade drawn marks smoothly on their own (default 10s, capped at 20s so ink never sticks forever)
+        let rawTTL = instruction.ttlMs ?? 10_000
+        let effectiveTTL = rawTTL > 0 ? min(rawTTL, 20_000) : 10_000
         if shape == "label" {
             if let text = instruction.text, !text.isEmpty,
                let pt = Self.projectLabelPoint(instruction: instruction, displaySize: displaySize) {
@@ -315,7 +318,7 @@ public final class OverlayController {
                     target: nil,
                     color: InkPalette.color(instruction.color),
                     fontSize: fontSize,
-                    ttlMs: instruction.ttlMs
+                    ttlMs: effectiveTTL > 0 ? effectiveTTL : nil
                 )
                 model.hasActiveInk = true
                 syncToolbarVisibility()
@@ -339,7 +342,7 @@ public final class OverlayController {
             width: strokeWidth,
             marker: isMarker,
             duration: duration,
-            ttlMs: instruction.ttlMs
+            ttlMs: effectiveTTL > 0 ? effectiveTTL : nil
         )
         canvasPanel?.orderFrontRegardless()
         inkCanvas?.enqueue(stroke, flight: 0.08)

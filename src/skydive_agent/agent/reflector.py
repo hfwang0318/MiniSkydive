@@ -15,7 +15,7 @@ from ..types import ActionResult, ReflectionDecision, ScreenFrame, format_ts
 _JSON_OBJ = re.compile(r"\{.*\}", re.S)
 
 
-def parse_reflection_json(raw: str) -> ReflectionDecision:
+def _extract_json_dict(raw: str) -> dict[str, Any]:
     text = raw.strip()
     if text.startswith("```"):
         text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.I).strip()
@@ -28,11 +28,33 @@ def parse_reflection_json(raw: str) -> ReflectionDecision:
         obj = json.loads(m.group(0))
     if not isinstance(obj, dict):
         raise ValueError("reflection JSON must be an object")
+    return obj
+
+
+def parse_reflection_json(raw: str) -> ReflectionDecision:
+    obj = _extract_json_dict(raw)
     if "need_continue" in obj and "should_continue" not in obj:
         obj["should_continue"] = obj.pop("need_continue")
     if "next_step" in obj and "next_action_plan" not in obj:
         obj["next_action_plan"] = obj.pop("next_step")
     return ReflectionDecision.model_validate(obj)
+
+
+@dataclass
+class ProactiveStateCleanup:
+    resolved_items: list[str]
+    remaining_active_watches: list[str]
+    should_keep_watching: bool
+    elapsed_ms: float = 0.0
+
+
+def parse_proactive_cleanup_json(raw: str) -> ProactiveStateCleanup:
+    obj = _extract_json_dict(raw)
+    as_list = lambda v: [str(x).strip() for x in v if str(x).strip()] if isinstance(v, list) else ([v.strip()] if isinstance(v, str) and v.strip() else [])
+    resolved = as_list(obj.get("resolved_items") or obj.get("completed_items"))
+    remaining = as_list(obj.get("remaining_active_watches") or obj.get("remaining_tasks") or obj.get("active_watches"))
+    keep = bool(obj["should_keep_watching"]) if "should_keep_watching" in obj else (True if remaining else not bool(obj.get("task_completed", True)))
+    return ProactiveStateCleanup(resolved_items=resolved, remaining_active_watches=remaining, should_keep_watching=keep)
 
 
 @dataclass
@@ -63,6 +85,7 @@ class PostActionReflector:
         loop_note: str = "",
         history_bounds: tuple[str, str] | None = None,
         session_index: str = "",
+        frame_warning: str = "",
     ) -> ReflectionReport:
         executed = "\n".join(
             f"- [{format_ts(r.finished_at)}] {r.command.raw} -> {'ok' if r.ok else 'error: ' + (r.error or 'unknown')}"
@@ -76,6 +99,8 @@ class PostActionReflector:
             if post_action_frame is not None
             else f"No new screenshot attached (full history archived in {history_path})."
         )
+        if frame_warning:
+            frame_note = f"{frame_note}\n{frame_warning.strip()}"
         if session_index:
             bounds_note = (
                 f"\n{session_index}\n"
@@ -131,7 +156,7 @@ class PostActionReflector:
             f"{recalled.format_text()}\n"
             "Use the recalled operations and attached historical screenshots above to decide the actual task status, "
             "run another `recall_history ...` / `run_bash ...` if needed, or emit a concrete next_action_plan. "
-            "Return strict JSON with exact keys: task_completed, should_continue, next_action_plan."
+            "Keep reasoning concise and emit strict JSON immediately with exact keys: task_completed, should_continue, next_action_plan."
         )
         primary = recalled.frames[0] if recalled.frames else None
         extras = recalled.frames[1:] if len(recalled.frames) > 1 else None
@@ -171,6 +196,44 @@ class PostActionReflector:
             tag_prefix=f"reflect_bash_{tool_index}_step_{step}",
         )
 
+    async def cleanup_proactive_state(
+        self,
+        *,
+        spoken_summary: str,
+        current_watches: list[str],
+        memory: SharedKVCacheMemory32K,
+        step: int = 1,
+    ) -> ProactiveStateCleanup:
+        """Low-think System 2 cleanup after a proactive alert: drop only resolved items, keep outer watches."""
+        watch_block = "\n".join(f"- {w}" for w in current_watches) or "(infer active monitoring/nested tasks from conversation)"
+        prompt = (
+            f"[MODE: LOW_THINK_STATE_CLEANUP]\nTimestamp: {format_ts()}\n"
+            f"Proactive alert just delivered:\n{spoken_summary}\nPreviously tracked watches:\n{watch_block}\n"
+            "1. Put ONLY the specific alert/request JUST fulfilled into `resolved_items`.\n"
+            "2. Keep EVERY OTHER unfinished outer/nested user request or narration rule verbatim in `remaining_active_watches`.\n"
+            "3. Set `should_keep_watching` to true iff at least one unfinished watch remains.\n"
+            "Return strict JSON ONLY with keys: resolved_items, remaining_active_watches, should_keep_watching."
+        )
+        memory.append_user(prompt, frame=None, tag=f"state_cleanup_step_{step}_prompt")
+        try:
+            res: LLMCallResult = await self.llm.reflect_low_thinking(memory.messages())
+        except BaseException:
+            fallback = {"resolved_items": [], "remaining_active_watches": list(current_watches), "should_keep_watching": bool(current_watches)}
+            memory.append_assistant(json.dumps(fallback, ensure_ascii=False), tag=f"state_cleanup_step_{step}_interrupted")
+            raise
+        memory.record_usage(res.usage)
+        try:
+            cleanup = parse_proactive_cleanup_json(res.content)
+        except Exception:
+            cleanup = ProactiveStateCleanup([], list(current_watches), bool(current_watches))
+        cleanup.elapsed_ms = res.elapsed_ms
+        reply = res.content.strip() or json.dumps(
+            {"resolved_items": cleanup.resolved_items, "remaining_active_watches": cleanup.remaining_active_watches, "should_keep_watching": cleanup.should_keep_watching},
+            ensure_ascii=False,
+        )
+        memory.append_assistant(reply, tag=f"state_cleanup_step_{step}_reply")
+        return cleanup
+
     async def _run_reflect_turn(
         self,
         *,
@@ -207,12 +270,19 @@ class PostActionReflector:
         try:
             decision = parse_reflection_json(res.content)
         except Exception as exc:
-            parse_error = str(exc)
-            decision = ReflectionDecision(
-                task_completed=False,
-                should_continue=False,
-                next_action_plan=f"invalid reflection JSON: {exc}",
-            )
+            if not res.content.strip() and res.reasoning_content:
+                decision = ReflectionDecision(
+                    task_completed=False,
+                    should_continue=True,
+                    next_action_plan="Inspect the latest live screenshot directly and execute the immediate next action now.",
+                )
+            else:
+                parse_error = str(exc)
+                decision = ReflectionDecision(
+                    task_completed=False,
+                    should_continue=False,
+                    next_action_plan=f"invalid reflection JSON: {exc}",
+                )
 
         # Append the reflection JSON reply verbatim so the next fast-action call reuses 100% of this KV cache!
         reply_to_store = res.content.strip() or decision.model_dump_json()

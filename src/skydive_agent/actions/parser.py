@@ -175,9 +175,10 @@ def _sample_overlay_shape(verb: str, body: str, line: str) -> ActionCommand | No
             pts.append([int(round(cx + lx * ca - ly * sa)), int(round(cy + lx * sa + ly * ca))])
     else:
         return None
-    target_verb = "marker" if float(opts.get("width", 0.0)) >= 14.0 else "pen"
+    # Always render styled `circle`/`ellipse` on the opaque `pen` layer so they preserve exact
+    # stroke draw order with `pen` lines (instead of getting demoted behind `pen` as translucent marker wash).
     opts["points"] = pts
-    return ActionCommand(verb=target_verb, args=opts, raw=line)
+    return ActionCommand(verb="pen", args=opts, raw=line)
 
 
 def _parse_overlay(verb: str, body: str, line: str) -> ActionCommand | None:
@@ -344,31 +345,92 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
     return None
 
 
+_DSML_BLOCK_INVOKE_RE = re.compile(
+    r'<[｜|]DSML[｜|]\s*invoke\s+name=["\']([A-Za-z_]+)["\']\s*>(.*?)</[｜|]DSML[｜|]\s*invoke\s*>',
+    re.DOTALL,
+)
+_DSML_PARAM_RE = re.compile(
+    r'<[｜|]DSML[｜|]\s*parameter\s+name=["\']([A-Za-z_]+)["\'][^>]*>(.*?)</[｜|]DSML[｜|]\s*parameter\s*>',
+    re.DOTALL,
+)
+
+
+def _dsml_block_to_line(verb: str, inner: str) -> str | None:
+    params = {k.strip().lower(): v.strip() for k, v in _DSML_PARAM_RE.findall(inner)}
+    v = verb.strip().lower()
+    if v in ("click", "double_click", "right_click", "move") and "x" in params and "y" in params:
+        return f"{v} {params['x']} {params['y']}"
+    if v == "drag" and all(k in params for k in ("x1", "y1", "x2", "y2")):
+        return f"drag {params['x1']} {params['y1']} {params['x2']} {params['y2']}"
+    if v == "scroll" and "x" in params and "y" in params:
+        return f"scroll {params['x']} {params['y']} {params.get('dx', '0')} {params.get('dy', '0')}"
+    if v in ("type", "say", "open_app", "open_url", "done", "escalate"):
+        val = params.get("text") or params.get("url") or params.get("app") or params.get("message") or next(iter(params.values()), "")
+        if val:
+            return f"{v} {json.dumps(val, ensure_ascii=False)}"
+    if v in ("press", "hotkey"):
+        val = params.get("keys") or params.get("key") or next(iter(params.values()), "")
+        if val:
+            return f"{v} {val}"
+    if v == "wait":
+        val = params.get("ms") or params.get("duration") or next(iter(params.values()), "300")
+        return f"wait {val}"
+    if v == "clear":
+        return "clear"
+    return None
+
+
 class LineActionParser:
     def __init__(self) -> None:
         self._buf = ""
+        self._dsml_buf = ""
+
+    def _consume_line(self, line: str) -> list[ActionCommand]:
+        s = line.strip()
+        if not s:
+            return []
+        if self._dsml_buf or ("DSML" in s and "<" in s and "invoke" in s and not parse_action_line(s)):
+            self._dsml_buf += line + "\n"
+            out: list[ActionCommand] = []
+            while True:
+                m = _DSML_BLOCK_INVOKE_RE.search(self._dsml_buf)
+                if not m:
+                    break
+                synthesized = _dsml_block_to_line(m.group(1), m.group(2))
+                if synthesized and (cmd := parse_action_line(synthesized)) is not None:
+                    out.append(cmd)
+                self._dsml_buf = self._dsml_buf[m.end() :]
+            if "calls>" in s and "</" in s:
+                self._dsml_buf = ""
+            return out
+        cmd = parse_action_line(line)
+        return [cmd] if cmd is not None else []
 
     def feed(self, chunk: str) -> list[ActionCommand]:
         self._buf += chunk
         out: list[ActionCommand] = []
         while "\n" in self._buf:
             line, self._buf = self._buf.split("\n", 1)
-            if (cmd := parse_action_line(line)) is not None:
-                out.append(cmd)
+            out.extend(self._consume_line(line))
         return out
 
     def flush(self) -> list[ActionCommand]:
-        if not self._buf.strip():
+        out: list[ActionCommand] = []
+        if self._buf.strip():
+            out.extend(self._consume_line(self._buf))
             self._buf = ""
-            return []
-        cmd = parse_action_line(self._buf)
-        self._buf = ""
-        return [cmd] if cmd is not None else []
+        if self._dsml_buf.strip():
+            for m in _DSML_BLOCK_INVOKE_RE.finditer(self._dsml_buf):
+                synthesized = _dsml_block_to_line(m.group(1), m.group(2))
+                if synthesized and (cmd := parse_action_line(synthesized)) is not None:
+                    out.append(cmd)
+            self._dsml_buf = ""
+        return out
 
 
 _INSTANT_CLEAR_RE = re.compile(
-    r"(?:请?(?:帮我)?(?:(?:清除|清空|清屏|擦掉)(?:一下)?(?:画笔|涂鸦|字幕)|擦掉画)(?:一下)?"
-    r"|(?:please\s+)?clear\s+(?:the\s+)?(?:ink|drawing|overlay|captions))[\s。.!！]*",
+    r"(?:请?(?:帮我)?(?:(?:清除|清空|清屏|擦掉|清掉|删掉)(?:一下)?(?:这朵花|这幅画|屏幕上的画|画笔|涂鸦|字幕|标注|画)|擦掉画)(?:一下)?"
+    r"|(?:please\s+)?clear\s+(?:the\s+)?(?:ink|drawing|overlay|captions|flower))[\s。.!！]*",
     re.IGNORECASE,
 )
 _DESTRUCTIVE_PARTIAL_RE = re.compile(

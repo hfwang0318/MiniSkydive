@@ -94,6 +94,10 @@ struct FloatingCompanionView: View {
         VStack(alignment: .center, spacing: 10) {
             if let note = vm.connectionNote, vm.connection != .connected {
                 connectionStrip(note)
+            } else if vm.connection == .connected,
+                      !vm.permissionBannerDismissed,
+                      (vm.screenCaptureBlocked || vm.micCaptureBlocked || vm.micSilentWarning || vm.accessibilityBlocked) {
+                permissionWarningStrip
             }
 
             if let b = vm.bubble, !b.usesScreenCaption {
@@ -337,6 +341,86 @@ struct FloatingCompanionView: View {
         .background(drawerSurface(stroke: MSDesign.amber.opacity(0.65)))
     }
 
+    private var permissionWarningStrip: some View {
+        let micNotDetermined = vm.micCaptureBlocked && vm.micAuthStatus == .notDetermined
+        let needScreen = vm.screenCaptureBlocked
+        let onlySilent = !needScreen && !vm.micCaptureBlocked && vm.micSilentWarning
+        let onlyAccessibility = !needScreen && !vm.micCaptureBlocked && !vm.micSilentWarning && vm.accessibilityBlocked
+
+        let msg: String = {
+            if micNotDetermined && !needScreen {
+                return "Microphone access required for live voice control."
+            } else if needScreen {
+                return "Screen Recording required — enable MiniSkydive in System Settings (after an update, remove with '-' & re-add), then Relaunch."
+            } else if onlySilent {
+                return "No audio detected from the active microphone — check Sound Input or click Retry."
+            } else if onlyAccessibility {
+                return "Accessibility required for desktop control — enable MiniSkydive in System Settings → Accessibility."
+            } else {
+                return "Microphone access denied — enable MiniSkydive in System Settings → Microphone, then Relaunch."
+            }
+        }()
+
+        return HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 13))
+                .foregroundStyle(MSDesign.amber)
+            Text(msg)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(.primary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            if micNotDetermined && !needScreen {
+                Button("Allow Mic") {
+                    vm.requestMicPermission()
+                }
+                .buttonStyle(MSPrimaryButtonStyle())
+            } else if onlyAccessibility {
+                Button("Grant") {
+                    vm.requestAccessibilityPermission()
+                }
+                .buttonStyle(MSPrimaryButtonStyle())
+            } else if onlySilent {
+                Button("Sound") {
+                    vm.openSoundInputSettings()
+                }
+                .buttonStyle(MSSecondaryButtonStyle())
+                Button("Retry") {
+                    vm.retryMicCapture()
+                }
+                .buttonStyle(MSPrimaryButtonStyle())
+            } else {
+                Button("Settings") {
+                    if needScreen {
+                        vm.requestScreenPermission()
+                    } else {
+                        vm.requestMicPermission()
+                    }
+                }
+                .buttonStyle(MSSecondaryButtonStyle())
+                Button("Relaunch") {
+                    vm.relaunchApp()
+                }
+                .buttonStyle(MSPrimaryButtonStyle())
+            }
+            Button {
+                vm.dismissPermissionBanner()
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 18, height: 18)
+                    .background(Circle().fill(Color.primary.opacity(0.06)))
+            }
+            .buttonStyle(.plain)
+            .help("Dismiss")
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .frame(width: barWidth)
+        .background(drawerSurface(stroke: MSDesign.amber.opacity(0.75)))
+    }
+
     // MARK: - Live Transcript / Assistant Reply Card
 
     private func liveResponseCard(_ b: LiveBubble) -> some View {
@@ -492,7 +576,7 @@ struct FloatingCompanionView: View {
                 GridRow {
                     Text("LLM Key").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
                     HStack(spacing: 6) {
-                        SecureField(vm.hasSavedLLMToken ? "Saved (paste to replace)" : "sk-...", text: $vm.llmTokenInput)
+                        SecureField(vm.hasSavedLLMToken ? "Saved (enter to replace)" : "sk-...", text: $vm.llmTokenInput)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 11.5, design: .monospaced))
                         if vm.hasSavedLLMToken {
@@ -530,7 +614,7 @@ struct FloatingCompanionView: View {
                     Image(systemName: "waveform.circle.fill")
                         .font(.system(size: 12))
                         .foregroundStyle(MSDesign.emerald)
-                    Text("SenseVoice-Small int8 · On-device streaming (~20ms, no API key needed)")
+                    Text("On-device speech recognition")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 }
@@ -551,7 +635,7 @@ struct FloatingCompanionView: View {
                     GridRow {
                         Text("ASR Key").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
                         HStack(spacing: 6) {
-                            SecureField(vm.hasSavedASRToken ? "Saved (paste to replace)" : "sk-... (independent ASR key)", text: $vm.asrTokenInput)
+                            SecureField(vm.hasSavedASRToken ? "Saved (enter to replace)" : "sk-...", text: $vm.asrTokenInput)
                                 .textFieldStyle(.roundedBorder)
                                 .font(.system(size: 11.5, design: .monospaced))
                             if vm.hasSavedASRToken {

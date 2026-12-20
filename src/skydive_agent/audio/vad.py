@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Literal, Protocol, runtime_checkable
 
-from ..config import VADConfig
+from ..config import VADConfig, _default_user_data_dir
 
 
 def rms_dbfs(pcm16: bytes) -> float:
@@ -133,10 +133,12 @@ def _locate_silero_onnx(explicit_path: str = "") -> Path:
         raise FileNotFoundError(f"Silero VAD ONNX not found: {p}")
     # Check bundled `models/silero_vad.onnx` inside standalone `.app` / user data dir / package tree first
     here = Path(__file__).resolve()
-    extra_roots = [
-        Path.cwd(),
-        Path.home() / "Library" / "Application Support" / "Skydive-Agent",
-    ]
+    extra_roots: list[Path] = []
+    try:
+        extra_roots.append(Path.cwd())
+    except OSError:
+        pass
+    extra_roots.append(_default_user_data_dir())
     for root in [*extra_roots, *here.parents]:
         bundled = root / "models" / "silero_vad.onnx"
         if bundled.is_file():

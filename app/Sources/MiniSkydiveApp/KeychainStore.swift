@@ -1,50 +1,68 @@
 import Foundation
-import Security
+import MiniSkydiveKit
 
-/// Lightweight macOS login Keychain helper for storing Vision LLM and ASR API keys independently.
+/// Local user-private (`chmod 0600`) credential store for Vision LLM and ASR API keys.
+///
+/// Uses `~/Library/Application Support/Skydive-Agent/credentials.json` instead of the legacy
+/// macOS Login Keychain ACL so ad-hoc / open-source builds never trigger repeated
+/// "MiniSkydive wants to access your keychain" password dialogs across updates.
 enum KeychainStore {
-    private static let service = "ai.miniskydive.app.credentials"
+    private static let lock = NSLock()
+
+    private static var storeURL: URL {
+        BrainLauncher.supportDirectoryURL.appendingPathComponent("credentials.json")
+    }
 
     static func save(account: String, secret: String) {
         let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, let data = trimmed.data(using: .utf8) else {
+        guard !trimmed.isEmpty else {
             delete(account: account)
             return
         }
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-        ]
-        SecItemDelete(query as CFDictionary)
-
-        var add = query
-        add[kSecValueData as String] = data
-        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
-        SecItemAdd(add as CFDictionary, nil)
+        lock.lock()
+        defer { lock.unlock() }
+        var dict = readMapLocked()
+        dict[account] = trimmed
+        writeMapLocked(dict)
     }
 
     static func load(account: String) -> String? {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne,
-        ]
-        var result: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        guard status == errSecSuccess, let data = result as? Data else { return nil }
-        let val = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return (val?.isEmpty == false) ? val : nil
+        lock.lock()
+        defer { lock.unlock() }
+        guard let val = readMapLocked()[account]?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !val.isEmpty else {
+            return nil
+        }
+        return val
     }
 
     static func delete(account: String) {
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
-        ]
-        SecItemDelete(query as CFDictionary)
+        lock.lock()
+        defer { lock.unlock() }
+        var dict = readMapLocked()
+        guard dict.removeValue(forKey: account) != nil else { return }
+        writeMapLocked(dict)
+    }
+
+    private static func readMapLocked() -> [String: String] {
+        guard let data = try? Data(contentsOf: storeURL),
+              let obj = try? JSONDecoder().decode([String: String].self, from: data) else {
+            return [:]
+        }
+        return obj
+    }
+
+    private static func writeMapLocked(_ dict: [String: String]) {
+        let fm = FileManager.default
+        let dir = BrainLauncher.supportDirectoryURL
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+            let data = try JSONEncoder().encode(dict)
+            try data.write(to: storeURL, options: [.atomic])
+            try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: storeURL.path)
+        } catch {
+            NSLog("MiniSkydive: Failed to persist credentials: %@", error.localizedDescription)
+        }
     }
 }

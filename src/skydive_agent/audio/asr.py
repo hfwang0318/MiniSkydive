@@ -22,8 +22,8 @@ from ..config import ASRConfig
 
 _SENSEVOICE_FILES = ("tokens.txt", "model.int8.onnx")
 _SENSEVOICE_MIRRORS = (
-    "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main",
     "https://hf-mirror.com/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main",
+    "https://huggingface.co/csukuangfj/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17/resolve/main",
 )
 
 
@@ -40,6 +40,10 @@ def pcm_to_wav(pcm: bytes, rate: int) -> bytes:
 def default_local_asr_dir() -> Path:
     if sys.platform == "darwin":
         return Path.home() / "Library" / "Application Support" / "Skydive-Agent" / "models" / "sensevoice"
+    if sys.platform == "win32":
+        local_appdata = os.environ.get("LOCALAPPDATA")
+        base = Path(local_appdata) if local_appdata else (Path.home() / "AppData" / "Local")
+        return base / "MiniSkydive" / "models" / "sensevoice"
     return Path.home() / ".cache" / "skydive-agent" / "models" / "sensevoice"
 
 
@@ -50,7 +54,13 @@ def resolve_sensevoice_dir(configured: str = "") -> Path:
         candidates.append(Path(configured).expanduser())
     if env_dir := os.environ.get("SKYDIVE_LOCAL_ASR_DIR"):
         candidates.append(Path(env_dir).expanduser())
-    # Bundled inside standalone macOS .app (`Contents/Resources/models/sensevoice`)
+    # Bundled inside standalone macOS .app / Windows dir (`models/sensevoice`)
+    try:
+        cwd_models = Path.cwd() / "models" / "sensevoice"
+        if cwd_models.is_dir():
+            candidates.append(cwd_models)
+    except OSError:
+        pass
     pkg_dir = Path(__file__).resolve()
     for parent in pkg_dir.parents:
         res_models = parent / "models" / "sensevoice"
@@ -79,7 +89,7 @@ def ensure_sensevoice_model(model_dir: Path) -> Path:
             try:
                 print(f"[ASR] Downloading built-in SenseVoice-Small ({fname}) -> {dst} ...", flush=True)
                 req = urllib.request.Request(url, headers={"User-Agent": "MiniSkydive/0.2"})
-                with urllib.request.urlopen(req, timeout=180) as resp, tmp.open("wb") as out:
+                with urllib.request.urlopen(req, timeout=15) as resp, tmp.open("wb") as out:
                     while chunk := resp.read(256 * 1024):
                         out.write(chunk)
                 tmp.replace(dst)

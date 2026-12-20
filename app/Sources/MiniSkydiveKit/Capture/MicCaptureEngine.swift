@@ -2,7 +2,8 @@ import AVFoundation
 import Foundation
 
 /// Clean-room AVAudioEngine microphone streamer outputting 24 kHz mono PCM16 chunks
-/// with macOS hardware Acoustic Echo Cancellation (AEC) and live RMS levels for the Floating Bar.
+/// with macOS hardware Acoustic Echo Cancellation (AEC), automatic raw-mic fallback
+/// when virtual audio devices silence VoiceProcessingIO, and route-change auto-recovery.
 public final class MicCaptureEngine {
     public var onPCMChunk: ((Data, Float) -> Void)?
     public var onError: ((String) -> Void)?
@@ -11,13 +12,17 @@ public final class MicCaptureEngine {
     public var isMuted: Bool = false
     public var echoCancellation: Bool = true
     public private(set) var voiceProcessingActive: Bool = false
+    public private(set) var isDeliveringZeroSilence: Bool = false
 
-    private let engine = AVAudioEngine()
+    private var engine = AVAudioEngine()
     private let targetFormat: AVAudioFormat
     private var converter: AVAudioConverter?
     private var monoSourceFormat: AVAudioFormat?
     private var activeInputFormat: AVAudioFormat?
     private var isRequestingPermission: Bool = false
+    private var consecutiveZeroBuffers: Int = 0
+    private var aecDisabledByFallback: Bool = false
+    private var configChangeObserver: NSObjectProtocol?
     private let lock = NSLock()
 
     public init() {
@@ -27,6 +32,12 @@ public final class MicCaptureEngine {
             channels: 1,
             interleaved: true
         )!
+    }
+
+    deinit {
+        if let obs = configChangeObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
     }
 
     public func start() {
@@ -67,8 +78,39 @@ public final class MicCaptureEngine {
             break
         }
 
-        let inputNode = engine.inputNode
-        if echoCancellation {
+        let started = startEngineLocked(useAEC: echoCancellation && !aecDisabledByFallback)
+        if !started && echoCancellation && !aecDisabledByFallback {
+            NSLog("MiniSkydive: Retrying microphone capture without VoiceProcessingIO")
+            aecDisabledByFallback = true
+            _ = startEngineLocked(useAEC: false)
+        }
+        let ok = isRunning
+        lock.unlock()
+        if !ok {
+            onError?("Microphone engine failed to start — check System Settings → Sound → Input")
+        }
+    }
+
+    private func startEngineLocked(useAEC: Bool) -> Bool {
+        if let obs = configChangeObserver {
+            NotificationCenter.default.removeObserver(obs)
+            configChangeObserver = nil
+        }
+        engine.inputNode.removeTap(onBus: 0)
+        engine.stop()
+
+        // Always allocate a fresh AVAudioEngine so stale/broken CoreAudio graphs never persist
+        let freshEngine = AVAudioEngine()
+        self.engine = freshEngine
+        self.converter = nil
+        self.monoSourceFormat = nil
+        self.activeInputFormat = nil
+        self.voiceProcessingActive = false
+        self.consecutiveZeroBuffers = 0
+        self.isDeliveringZeroSilence = false
+
+        let inputNode = freshEngine.inputNode
+        if useAEC {
             do {
                 try inputNode.setVoiceProcessingEnabled(true)
                 inputNode.isVoiceProcessingBypassed = false
@@ -97,20 +139,60 @@ public final class MicCaptureEngine {
         }
 
         do {
-            engine.prepare()
-            try engine.start()
+            freshEngine.prepare()
+            try freshEngine.start()
             isRunning = true
-            lock.unlock()
+            configChangeObserver = NotificationCenter.default.addObserver(
+                forName: .AVAudioEngineConfigurationChange,
+                object: freshEngine,
+                queue: .main
+            ) { [weak self] _ in
+                self?.handleAudioRouteChange()
+            }
+            return true
         } catch {
             inputNode.removeTap(onBus: 0)
-            lock.unlock()
-            onError?("Microphone engine failed to start: \(error.localizedDescription)")
+            freshEngine.stop()
+            isRunning = false
+            return false
+        }
+    }
+
+    private func handleAudioRouteChange() {
+        lock.lock()
+        let wasRunning = isRunning
+        lock.unlock()
+        guard wasRunning else { return }
+        NSLog("MiniSkydive: Audio hardware configuration changed; restarting microphone stream")
+        stop()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            self?.start()
+        }
+    }
+
+    private func fallbackToRawMic() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            guard self.isRunning, self.voiceProcessingActive, !self.aecDisabledByFallback else {
+                self.lock.unlock()
+                return
+            }
+            NSLog("MiniSkydive: VoiceProcessingIO delivered silent zeros; switching automatically to raw microphone")
+            self.aecDisabledByFallback = true
+            self.isRunning = false
+            _ = self.startEngineLocked(useAEC: false)
+            self.lock.unlock()
         }
     }
 
     public func stop() {
         lock.lock()
         defer { lock.unlock() }
+        if let obs = configChangeObserver {
+            NotificationCenter.default.removeObserver(obs)
+            configChangeObserver = nil
+        }
         guard isRunning else { return }
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
@@ -118,9 +200,8 @@ public final class MicCaptureEngine {
     }
 
     private func configureConverter(for input: AVAudioFormat) {
-        // Apple Silicon VoiceProcessingIO exposes multi-channel (e.g. 7-ch) deinterleaved Float32
-        // without a channel layout; AVAudioConverter silently outputs all zeros unless we extract
-        // channel 0 (the AEC-processed mono voice stream) first.
+        // Apple Silicon VoiceProcessingIO and multi-channel audio interfaces expose >1 deinterleaved
+        // Float32 channels without a channel layout; extract the active mono channel first.
         if input.channelCount > 1,
            input.commonFormat == .pcmFormatFloat32,
            !input.isInterleaved,
@@ -158,7 +239,25 @@ public final class MicCaptureEngine {
            let monoBuf = AVAudioPCMBuffer(pcmFormat: monoFmt, frameCapacity: inputBuffer.frameLength),
            let dst = monoBuf.floatChannelData {
             monoBuf.frameLength = inputBuffer.frameLength
-            memcpy(dst[0], src[0], Int(inputBuffer.frameLength) * MemoryLayout<Float>.size)
+            let chCount = Int(inputBuffer.format.channelCount)
+            let frameLen = Int(inputBuffer.frameLength)
+            // Pick channel 0 when active, or automatically select the loudest non-zero channel
+            var bestCh = 0
+            var bestPeak: Float = 0
+            let probeCount = min(frameLen, 128)
+            for c in 0..<max(1, chCount) {
+                var peak: Float = 0
+                for i in 0..<probeCount {
+                    let v = abs(src[c][i])
+                    if v > peak { peak = v }
+                }
+                if peak > bestPeak {
+                    bestPeak = peak
+                    bestCh = c
+                    if c == 0 && peak > 1e-5 { break }
+                }
+            }
+            memcpy(dst[0], src[bestCh], frameLen * MemoryLayout<Float>.size)
             source = monoBuf
         }
 
@@ -191,6 +290,24 @@ public final class MicCaptureEngine {
         for i in 0..<sampleCount {
             let s = Double(channelPtr[i]) / 32768.0
             sumSq += s * s
+        }
+        if sumSq == 0 {
+            consecutiveZeroBuffers += 1
+            if voiceProcessingActive && !aecDisabledByFallback && consecutiveZeroBuffers == 35 {
+                // Virtual audio drivers (ToDesk/Sunlogin/Tencent Meeting/HDMI) can zero out VoiceProcessingIO;
+                // automatically switch to raw mic capture instead of staying silent!
+                fallbackToRawMic()
+                return
+            }
+            if consecutiveZeroBuffers == 75 {
+                isDeliveringZeroSilence = true
+                NSLog("MiniSkydive: Microphone input delivered 75 consecutive silent buffers (check System Settings -> Sound -> Input)")
+            }
+        } else {
+            consecutiveZeroBuffers = 0
+            if isDeliveringZeroSilence {
+                isDeliveringZeroSilence = false
+            }
         }
         let rms = sqrt(sumSq / Double(max(1, sampleCount)))
         // Boost gently into visual 0...1 range

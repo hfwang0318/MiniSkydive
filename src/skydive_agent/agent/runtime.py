@@ -7,6 +7,7 @@ c) Shared 32K KV-cache memory (immutable system prompt + append-only timestamped
 from __future__ import annotations
 
 import asyncio
+import inspect
 import io
 import math
 import time
@@ -21,7 +22,11 @@ from ..actions.executor import (
     MacOSExecutor,
     _catmull_rom_smooth,
     capture_macos_screen,
+    capture_platform_screen,
     check_macos_permissions,
+    check_platform_permissions,
+    make_platform_executor,
+    normalize_device_target,
 )
 from ..actions.parser import LineActionParser, match_instant_clear, match_instant_partial_prep, parse_action_line
 from ..audio.asr import FastASR, make_asr
@@ -76,25 +81,42 @@ class SkyDiveRuntime:
         executor: ActionExecutor | None = None,
         history: HistoryStore | None = None,
         frame_provider: Callable[[int], ScreenFrame] | None = None,
+        fresh_frame_provider: Callable[[int], ScreenFrame | Awaitable[ScreenFrame] | None] | None = None,
     ):
         self.cfg = cfg or AppConfig()
-        self.history: HistoryStore = history or HistoryStore(self.cfg.context.runs_dir)
+        if history is not None:
+            self.history: HistoryStore = history
+        elif self.cfg.context.persistent_desktop_memory:
+            self.history = HistoryStore(
+                self.cfg.context.runs_dir,
+                session_id=self.cfg.context.desktop_memory_id,
+                include_legacy_sessions=True,
+            )
+        else:
+            self.history = HistoryStore(self.cfg.context.runs_dir)
         self._owns_llm = llm is None
         self._owns_asr = asr is None
         self.llm: DualModeLLM = llm or UnifiedDualModeLLM(self.cfg.llm, session_id=self.history.session_id)
         self.asr: FastASR = asr or make_asr(self.cfg.asr)
         self._custom_executor = executor is not None
-        self.executor: ActionExecutor = executor or (
-            DryRunExecutor() if self.cfg.agent.dry_run else MacOSExecutor(coord_space=self.cfg.agent.coord_space)
-        )
+        self.executor: ActionExecutor = executor or self._build_default_executor()
         self.vad: StreamingVAD = make_vad(self.cfg.vad)
         self.memory = SharedKVCacheMemory32K(SHARED_SYSTEM_PROMPT, self.cfg.context)
         self.reflector = PostActionReflector(self.llm)
         self._frame_provider = frame_provider
+        self._fresh_frame_provider = fresh_frame_provider
 
         self._latest_frame: ScreenFrame | None = None
         self._initial_frame_recorded: bool = False
-        self._frame_seq: int = 0
+        self._frame_seq: int = getattr(self.history, "last_frame_seq", 0)
+        if self.cfg.context.restore_recent_memory and hasattr(self.history, "build_startup_digest"):
+            digest = self.history.build_startup_digest()
+            if digest:
+                self.memory.append_user(digest, frame=None, tag="prior_memory_digest")
+                self.memory.append_assistant(
+                    "Understood — prior persistent computer memory loaded.",
+                    tag="prior_memory_ack",
+                )
         self._subscribers: set[asyncio.Queue[EngineEvent]] = set()
         self._callbacks: list[EventCallback] = []
 
@@ -109,6 +131,8 @@ class SkyDiveRuntime:
         self._last_reflection: ReflectionDecision | None = None
         self._started_at = time.time()
         self._tasks_processed = 0
+        self._user_request_count = 0
+        self._active_watch_items: list[str] = []
         self.last_action_finished_at: float = 0.0
         self._pending_partial_text: str | None = None
         self._early_instant_history: set[str] = set()
@@ -220,7 +244,7 @@ class SkyDiveRuntime:
             return frame, pt
 
     @staticmethod
-    def _downscale_frame(frame: ScreenFrame, max_edge: int) -> ScreenFrame:
+    def _downscale_frame(frame: ScreenFrame, max_edge: int, jpeg_quality: int = 65) -> ScreenFrame:
         if max_edge <= 0 or max(frame.width, frame.height) <= max_edge:
             return frame
         try:
@@ -232,7 +256,7 @@ class SkyDiveRuntime:
                 scale = max_edge / float(max(w, h))
                 im = im.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS)
                 buf = io.BytesIO()
-                im.save(buf, format="JPEG", quality=65)
+                im.save(buf, format="JPEG", quality=jpeg_quality)
                 return ScreenFrame(
                     jpeg_bytes=buf.getvalue(),
                     width=im.width,
@@ -290,11 +314,52 @@ class SkyDiveRuntime:
             "asr_model": self.cfg.asr.model,
             "dry_run": self.cfg.agent.dry_run,
             "auto_capture_screen": self.cfg.agent.auto_capture_screen,
+            "device_target": normalize_device_target(self.cfg.agent.device_target),
             "executor": type(self.executor).__name__,
-            "permissions": check_macos_permissions(),
+            "permissions": self._check_permissions(),
             "context": self.memory.stats(),
             "last_reflection": self._last_reflection.model_dump() if self._last_reflection else None,
         }
+
+    def _resolved_target(self) -> str:
+        return normalize_device_target(self.cfg.agent.device_target)
+
+    def _build_default_executor(self) -> ActionExecutor:
+        if self.cfg.agent.dry_run:
+            return DryRunExecutor()
+        target = self._resolved_target()
+        if target == "macos":
+            return MacOSExecutor(coord_space=self.cfg.agent.coord_space)
+        return make_platform_executor(
+            target=target,
+            dry_run=False,
+            coord_space=self.cfg.agent.coord_space,
+            adb_serial=self.cfg.agent.adb_serial,
+            adb_path=self.cfg.agent.adb_path,
+        )
+
+    def _check_permissions(self) -> dict[str, Any]:
+        target = self._resolved_target()
+        if target == "macos":
+            return check_macos_permissions()
+        return check_platform_permissions(
+            target=target,
+            adb_serial=self.cfg.agent.adb_serial,
+            adb_path=self.cfg.agent.adb_path,
+        )
+
+    def _capture_native_screen(self, *, max_edge: int, jpeg_quality: int, seq: int) -> ScreenFrame:
+        target = self._resolved_target()
+        if target == "macos":
+            return capture_macos_screen(max_edge=max_edge, jpeg_quality=jpeg_quality, seq=seq)
+        return capture_platform_screen(
+            target=target,
+            max_edge=max_edge,
+            jpeg_quality=jpeg_quality,
+            seq=seq,
+            adb_serial=self.cfg.agent.adb_serial,
+            adb_path=self.cfg.agent.adb_path,
+        )
 
     @property
     def latest_frame(self) -> ScreenFrame | None:
@@ -304,11 +369,7 @@ class SkyDiveRuntime:
         if dry_run is not None:
             self.cfg.agent.dry_run = bool(dry_run)
             if not self._custom_executor:
-                self.executor = (
-                    DryRunExecutor()
-                    if self.cfg.agent.dry_run
-                    else MacOSExecutor(coord_space=self.cfg.agent.coord_space)
-                )
+                self.executor = self._build_default_executor()
         if auto_capture_screen is not None:
             self.cfg.agent.auto_capture_screen = bool(auto_capture_screen)
         return {
@@ -323,7 +384,7 @@ class SkyDiveRuntime:
             f = self._frame_provider(self._frame_seq)
         else:
             self._frame_seq += 1
-            f = capture_macos_screen(
+            f = self._capture_native_screen(
                 max_edge=self.cfg.agent.watch_max_edge,
                 jpeg_quality=self.cfg.agent.jpeg_quality,
                 seq=self._frame_seq,
@@ -382,7 +443,7 @@ class SkyDiveRuntime:
         if self.cfg.agent.auto_capture_screen:
             try:
                 self._frame_seq += 1
-                f = capture_macos_screen(
+                f = self._capture_native_screen(
                     max_edge=self.cfg.agent.watch_max_edge,
                     jpeg_quality=self.cfg.agent.jpeg_quality,
                     seq=self._frame_seq,
@@ -394,6 +455,83 @@ class SkyDiveRuntime:
             except Exception:
                 return self._latest_frame
         return self._latest_frame
+
+    def _store_captured_frame(self, frame: ScreenFrame, label: str) -> ScreenFrame:
+        """Sequence, archive, and publish a frame obtained from a pull/fresh capture source."""
+        self._frame_seq += 1
+        sequenced = ScreenFrame(
+            jpeg_bytes=frame.jpeg_bytes,
+            width=frame.width,
+            height=frame.height,
+            seq=self._frame_seq,
+            ts=frame.ts,
+            mime_type=frame.mime_type,
+        )
+        saved = self.history.save_frame(sequenced, label=label)
+        self._latest_frame = saved
+        self._notify_frame_sync(saved, label)
+        return saved
+
+    async def _capture_post_action_frame(
+        self,
+        label: str,
+        *,
+        fresh_after: float,
+    ) -> tuple[ScreenFrame | None, bool]:
+        """Obtain a post-action confirmation frame that is guaranteed to postdate `fresh_after`.
+
+        The streaming ScreenCaptureKit path can lag behind an action by up to ~2s (emission throttle,
+        change-gated emit, heartbeat), and cached "latest frame" providers keep returning pre-action
+        bytes/seq. Pulling a fresh frame (on-demand app capture, or waiting for a frame with a newer
+        timestamp) prevents the model from verifying a toggle action against an old screenshot.
+        Returns `(frame, is_fresh)` where `is_fresh=False` marks a timeout fallback.
+        """
+        if self._fresh_frame_provider is not None:
+            try:
+                cand = self._fresh_frame_provider(self._frame_seq + 1)
+                if inspect.isawaitable(cand):
+                    cand = await cand
+                if cand is not None and cand.ts > fresh_after:
+                    return self._store_captured_frame(cand, label), True
+            except Exception as exc:
+                print(f"[SCREEN] Fresh post-action capture failed ({label}): {exc}", flush=True)
+
+        if self._frame_provider is not None:
+            timeout_s = max(0.0, self.cfg.agent.post_action_fresh_timeout_ms / 1000.0)
+            deadline = time.monotonic() + timeout_s
+            last: ScreenFrame | None = None
+            while True:
+                try:
+                    cand = await asyncio.to_thread(self._frame_provider, self._frame_seq + 1)
+                except Exception:
+                    cand = None
+                if cand is not None:
+                    last = cand
+                    if cand.ts > fresh_after:
+                        return self._store_captured_frame(cand, label), True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                await asyncio.sleep(min(0.04, remaining))
+            if last is not None:
+                return self._store_captured_frame(last, label), False
+
+        if self.cfg.agent.auto_capture_screen:
+            try:
+                self._frame_seq += 1
+                f = await asyncio.to_thread(
+                    self._capture_native_screen,
+                    max_edge=self.cfg.agent.watch_max_edge,
+                    jpeg_quality=self.cfg.agent.jpeg_quality,
+                    seq=self._frame_seq,
+                )
+                saved = self.history.save_frame(f, label=label)
+                self._latest_frame = saved
+                self._notify_frame_sync(saved, label)
+                return saved, True
+            except Exception:
+                return self._latest_frame, False
+        return self._latest_frame, True
 
     # ----------------------------------------------------------------- intake
     async def feed_audio_pcm(self, pcm16: bytes, sample_rate: int | None = None) -> list[dict[str, Any]]:
@@ -449,8 +587,18 @@ class SkyDiveRuntime:
             await asyncio.gather(task, return_exceptions=True)
         self._active_task = None
         self._current_goal = None
+        if reason in ("user_esc", "user_stop") or reason.startswith("nack:"):
+            self._active_watch_items.clear()
         self._state = "idle"
         self._cancel_event.clear()
+        self.last_action_finished_at = time.monotonic()
+        if reason in ("user_esc", "user_stop") or reason.startswith("nack:"):
+            self.memory.append_user(
+                f"[USER STOPPED TASK ({reason})] The user explicitly cancelled the previous task. Do NOT resume, retry, or repeat it.",
+                frame=None,
+                tag="user_cancelled_notice",
+            )
+            self.memory.append_assistant("Understood — stopped and will not resume the cancelled task.", tag="user_cancelled_ack")
         await self._emit("task.stopped", reason=reason)
 
     async def submit_text(
@@ -578,12 +726,14 @@ class SkyDiveRuntime:
         self._latest_frame = saved
         return saved
 
-    def _drain_live_frames(self, *, label: str) -> list[ScreenFrame]:
+    def _drain_live_frames(self, *, label: str, min_ts: float | None = None) -> list[ScreenFrame]:
         """Archive and return all distinct queued live frames in chronological order."""
         if not self._live_stream_frames:
             return []
         raw_list = list(self._live_stream_frames)
         self._live_stream_frames.clear()
+        if min_ts is not None:
+            raw_list = [raw for raw in raw_list if raw.ts >= min_ts]
         archived: list[ScreenFrame] = []
         for raw in raw_list:
             prev_seq = self._frame_seq
@@ -618,7 +768,24 @@ class SkyDiveRuntime:
                 if idx not in seen:
                     seen.add(idx)
                     picked.append(frames[idx])
-        return picked[0], picked[1:]
+        # Compact intermediate trajectory frames to 640px max-edge (~4x fewer tokens & bytes)
+        # while keeping the final live frame at full resolution for exact pixel coordinate grounding.
+        compacted: list[ScreenFrame] = []
+        for fr in picked[:-1]:
+            c = cls._downscale_frame(fr, 640, jpeg_quality=50)
+            compacted.append(
+                ScreenFrame(
+                    jpeg_bytes=c.jpeg_bytes,
+                    width=c.width,
+                    height=c.height,
+                    seq=fr.seq,
+                    ts=fr.ts,
+                    mime_type=c.mime_type,
+                    saved_path=fr.saved_path,
+                )
+            )
+        compacted.append(picked[-1])
+        return compacted[0], compacted[1:]
 
     def push_live_stream_update(
         self,
@@ -800,6 +967,7 @@ class SkyDiveRuntime:
 
         if not proactive_watch and not early_partial:
             self._tasks_processed += 1
+            self._user_request_count += 1
             await self._emit("task.started", goal=goal, source=source)
 
         # Capture/prepare initial screenshot for this turn
@@ -856,6 +1024,7 @@ class SkyDiveRuntime:
         recalled_history = ""
         pending_fast_frame: ScreenFrame | None = None
         pending_fast_summary = ""
+        post_action_stale_note = ""
         recent_signatures: list[str] = []
         consecutive_waits = 0
         from_reflect = False
@@ -920,11 +1089,19 @@ class SkyDiveRuntime:
                 elif step == 1 and proactive_watch:
                     attach_frame = initial_frame
                     pin_turn = False
+                    active_watch_block = (
+                        "Active pending watches/tasks (keep monitoring these; do NOT repeat already-resolved alerts):\n"
+                        + "\n".join(f"- {item}" for item in self._active_watch_items)
+                        + "\n"
+                        if self._active_watch_items
+                        else ""
+                    )
                     fast_user_text = (
                         f"[MODE: FAST_ACTION]\n"
                         f"Timestamp: {format_ts()}\n"
                         f"Trigger: proactive_screen_change (changed_area={change_ratio * 100:.1f}%)\n"
                         f"{_res_note(attach_frame)}"
+                        f"{active_watch_block}"
                         "The screen visually changed while you are observing live. Compare this new screenshot against the previous screenshot(s) in the conversation.\n"
                         "If the user asked you to monitor, watch, or report/narrate screen changes (or if an active interaction/condition calls for a response), immediately report what changed via `say \"...\"` (plus `done`) or take ONE action; output `noop` ONLY when no watch/narration is active and no proactive assistance is needed."
                     )
@@ -959,12 +1136,15 @@ class SkyDiveRuntime:
                     )
                 elif not from_reflect:
                     # Fast closed-loop continuation: feed the freshly captured post-action screenshot
-                    # AND any chronological motion frames + live audio updates that arrived while acting/waiting!
-                    live_frames = self._drain_live_frames(label=f"live_step_{step}")
-                    if pending_fast_frame is not None and (
-                        not live_frames or pending_fast_frame.seq > live_frames[-1].seq
-                    ):
+                    # AND any chronological motion frames + live audio updates that arrived AFTER it!
+                    live_frames = self._drain_live_frames(
+                        label=f"live_step_{step}",
+                        min_ts=pending_fast_frame.ts if pending_fast_frame is not None else None,
+                    )
+                    if pending_fast_frame is not None:
+                        live_frames = [fr for fr in live_frames if fr.seq != pending_fast_frame.seq]
                         live_frames.append(pending_fast_frame)
+                        live_frames.sort(key=lambda fr: (fr.ts, fr.seq))
                     pending_fast_frame = None
                     motion_note = ""
                     if len(live_frames) >= 2:
@@ -995,7 +1175,7 @@ class SkyDiveRuntime:
                         f"Step: {step}/{self.cfg.agent.max_steps_per_task} (fast {burst_steps}/{self.cfg.agent.fast_burst_max_steps})\n"
                         f"Previous action: {pending_fast_summary}\n"
                         f"{motion_note}"
-                        f"{stream_notes}"
+                        f"{post_action_stale_note}{stream_notes}"
                         f"{plan_line}"
                         "Inspect the latest screenshot and stream updates. If complete, emit `done \"brief summary\"`. "
                         + _FAST_OUTPUT
@@ -1041,7 +1221,7 @@ class SkyDiveRuntime:
                         f"{_res_note(res_frame)}"
                         f"Step: {step}/{self.cfg.agent.max_steps_per_task}\n"
                         f"{think_update_note}"
-                        f"{stream_notes}"
+                        f"{post_action_stale_note}{stream_notes}"
                         f"Execute the planner's next_action_plan: {active_plan}"
                         f"{recall_block}"
                         + _FAST_OUTPUT
@@ -1051,18 +1231,32 @@ class SkyDiveRuntime:
                 latest_attached = attach_extra_frames[-1] if attach_extra_frames else attach_frame
                 if latest_attached is not None:
                     self._last_visual_seq_seen = latest_attached.seq
-                evicted_fast = self.memory.append_user(
-                    fast_user_text,
-                    frame=attach_frame,
-                    extra_frames=attach_extra_frames or None,
-                    tag="initial_fast_action" if pin_turn else f"fast_prompt_step_{step}",
-                    pinned=pin_turn,
-                )
-                if evicted_fast:
-                    st = self.memory.stats()
-                    self.history.log_eviction(st["evicted_turns"], st["kept_turns"], st["estimated_tokens"])
+                post_action_stale_note = ""
+                ephemeral_probe = step == 1 and (proactive_watch or early_partial)
 
-                action_messages = self.memory.messages()
+                def _commit_ephemeral_user() -> None:
+                    if self.memory.append_user(
+                        fast_user_text, frame=attach_frame, extra_frames=attach_extra_frames or None, tag=f"fast_prompt_step_{step}"
+                    ):
+                        st = self.memory.stats()
+                        self.history.log_eviction(st["evicted_turns"], st["kept_turns"], st["estimated_tokens"])
+
+                if ephemeral_probe:
+                    action_messages = self.memory.messages_with_ephemeral_user(
+                        fast_user_text, frame=attach_frame, extra_frames=attach_extra_frames or None
+                    )
+                else:
+                    evicted_fast = self.memory.append_user(
+                        fast_user_text,
+                        frame=attach_frame,
+                        extra_frames=attach_extra_frames or None,
+                        tag="initial_fast_action" if pin_turn else f"fast_prompt_step_{step}",
+                        pinned=pin_turn,
+                    )
+                    if evicted_fast:
+                        st = self.memory.stats()
+                        self.history.log_eviction(st["evicted_turns"], st["kept_turns"], st["estimated_tokens"])
+                    action_messages = self.memory.messages()
 
                 parser = LineActionParser()
                 raw_chunks: list[str] = []
@@ -1151,14 +1345,17 @@ class SkyDiveRuntime:
                     worker.cancel()
                     await asyncio.gather(worker, return_exceptions=True)
                     # Lossless interrupt commit: record already-executed lines so KV cache & action state stay intact!
-                    executed_lines = [r.command.raw for r in step_results]
+                    executed_lines = [r.command.raw for r in step_results if r.command.verb != "noop"]
                     partial_reply = (
                         "\n".join(executed_lines) + "\n# interrupted by user"
                         if executed_lines
                         else "# interrupted by user before any action executed"
                     )
                     self.history.log_actions(step, partial_reply, step_results, ttft_ms=self.llm.last_ttft_ms)
-                    self.memory.append_assistant(partial_reply, tag=f"fast_interrupted_step_{step}")
+                    if not ephemeral_probe or executed_lines:
+                        if ephemeral_probe:
+                            _commit_ephemeral_user()
+                        self.memory.append_assistant(partial_reply, tag=f"fast_interrupted_step_{step}")
                     raise
 
                 if self._cancel_event.is_set():
@@ -1171,9 +1368,6 @@ class SkyDiveRuntime:
                 raw_action_text = "".join(raw_chunks).strip() or "noop"
                 self.history.log_actions(step, raw_action_text, step_results, ttft_ms=ttft_ms)
 
-                # Pure append of fast-action assistant reply -> keeps prefix 100% intact for low-think reflector!
-                self.memory.append_assistant(raw_action_text, tag=f"fast_reply_step_{step}")
-
                 # Early partial-speech speculative step: execute at most 1 safe prep action,
                 # capture the updated post-action frame, and return immediately without slow reflection.
                 if early_partial:
@@ -1184,11 +1378,19 @@ class SkyDiveRuntime:
                         and not r.error
                     ]
                     if executed_safe:
+                        _commit_ephemeral_user()
+                        self.memory.append_assistant(raw_action_text, tag=f"fast_reply_step_{step}")
                         acted_any = True
                         if any(r.command.verb not in _OVERLAY_VERBS for r in executed_safe):
                             if self.cfg.agent.post_action_settle_ms > 0 and not self.cfg.agent.dry_run:
                                 await asyncio.sleep(self.cfg.agent.post_action_settle_ms / 1000.0)
-                            self._capture_if_enabled("after_early_action")
+                            if all(r.command.verb == "wait" for r in executed_safe):
+                                self._capture_if_enabled("after_early_action")
+                            else:
+                                await self._capture_post_action_frame(
+                                    "after_early_action",
+                                    fresh_after=time.time(),
+                                )
                         final_status = "early_acted"
                     else:
                         final_status = "early_noop"
@@ -1201,8 +1403,8 @@ class SkyDiveRuntime:
                     })
                     break
 
-                # Proactive screen watch returning `noop` silently stores the screen frame in 128K memory
-                # and skips the slow reflector completely (zero UI flicker, zero extra latency).
+                # Proactive screen watch returning `noop` keeps rolling memory 100% unpolluted (Design 3):
+                # frame is still archived on disk in HistoryStore, while KV-cache prefix stays untouched!
                 has_real_action = any(r.command.verb != "noop" for r in step_results)
                 if proactive_watch and step == 1 and not has_real_action:
                     final_status = "noop"
@@ -1214,6 +1416,10 @@ class SkyDiveRuntime:
                         "reflection": None,
                     })
                     break
+
+                if ephemeral_probe:
+                    _commit_ephemeral_user()
+                self.memory.append_assistant(raw_action_text, tag=f"fast_reply_step_{step}")
 
                 if proactive_watch and step == 1 and has_real_action:
                     acted_any = True
@@ -1234,11 +1440,22 @@ class SkyDiveRuntime:
                 if had_gui_action and not is_pure_wait and self.cfg.agent.post_action_settle_ms > 0 and not self.cfg.agent.dry_run:
                     await asyncio.sleep(self.cfg.agent.post_action_settle_ms / 1000.0)
 
-                post_frame = (
-                    self._capture_if_enabled(f"after_step_{step}")
-                    if (had_gui_action and not (is_pure_wait and self._live_stream_frames))
-                    else None
-                )
+                post_frame: ScreenFrame | None = None
+                post_frame_fresh = True
+                if had_gui_action and not (is_pure_wait and self._live_stream_frames):
+                    if is_pure_wait:
+                        post_frame = self._capture_if_enabled(f"after_step_{step}")
+                    else:
+                        post_frame, post_frame_fresh = await self._capture_post_action_frame(
+                            f"after_step_{step}",
+                            fresh_after=time.time(),
+                        )
+                if had_gui_action and not is_pure_wait and not post_frame_fresh:
+                    post_action_stale_note = (
+                        "IMPORTANT: the post-action screenshot above could NOT be confirmed as fresh "
+                        "(screen stream lagged behind your last action). Do NOT blindly repeat a toggle action "
+                        "such as pressing space or clicking play/pause; emit `wait 600` and re-check first.\n"
+                    )
                 marker_pt: tuple[int, int] | None = None
                 if post_frame is not None and had_gui_action and not is_pure_wait:
                     post_frame, marker_pt = self._annotate_pointer_marker(
@@ -1327,8 +1544,11 @@ class SkyDiveRuntime:
                 ):
                     needs_reflect = False
 
-                # Proactive screen-watch pure commentary (`say` without GUI clicks/errors/escalate)
-                # finishes in fast mode immediately so continuous live narration ("watch & speak") stays fluid.
+                # Proactive screen-watch pure commentary/alert (`say` without GUI clicks/errors/escalate):
+                # `say "..."` already streamed immediately to the user (0ms added alert latency).
+                # Design 2: when the user has prior active requests in this session, run low-think System 2
+                # state cleanup right after speaking to remove ONLY the fulfilled alert while preserving
+                # every unfinished outer/nested watch task verbatim!
                 if (
                     proactive_watch
                     and has_real_action
@@ -1336,6 +1556,29 @@ class SkyDiveRuntime:
                     and not had_error
                     and not fast_escalated
                 ):
+                    spoken_lines = [
+                        str(r.command.args.get("text", "")).strip()
+                        for r in step_results
+                        if r.command.verb == "say" and str(r.command.args.get("text", "")).strip()
+                    ]
+                    if spoken_lines and self._user_request_count > 0 and not self._cancel_event.is_set():
+                        cleanup = await self.reflector.cleanup_proactive_state(
+                            spoken_summary="\n".join(spoken_lines),
+                            current_watches=list(self._active_watch_items),
+                            memory=self.memory,
+                            step=step,
+                        )
+                        self._active_watch_items = (
+                            list(cleanup.remaining_active_watches) if cleanup.should_keep_watching else []
+                        )
+                        await self._emit(
+                            "reflection.state_cleanup",
+                            step=step,
+                            resolved_items=cleanup.resolved_items,
+                            remaining_active_watches=list(self._active_watch_items),
+                            should_keep_watching=cleanup.should_keep_watching,
+                            elapsed_ms=round(cleanup.elapsed_ms, 1),
+                        )
                     needs_reflect = False
 
                 if not needs_reflect:
@@ -1428,6 +1671,7 @@ class SkyDiveRuntime:
                         post_action_frame=post_frame,
                         history_path=str(self.history.history_path),
                         loop_note=loop_note,
+                        frame_warning=post_action_stale_note,
                         history_bounds=self.history.time_bounds(),
                         session_index=self.history.session_index(),
                     )
@@ -1616,6 +1860,16 @@ class SkyDiveRuntime:
 
             # Once model output stops, proactively rollover if >= idle watermark & warm-prefill KV cache!
             if final_status != "stopped":
+                llm_url = getattr(getattr(self.llm, "cfg", None), "base_url", "") or ""
+                is_public_wan = bool(llm_url) and not llm_url.startswith(("http://127.0.0.1", "http://localhost", "http://[::1]"))
+                if (
+                    is_public_wan
+                    and not getattr(self.llm, "_dedup_enabled", False)
+                    and not early_partial
+                    and not proactive_watch
+                    and self.memory.stats()["attached_images"] > 6
+                ):
+                    self.memory.prune_old_images(keep_recent_frames=3)
                 if self.memory.should_idle_rollover():
                     if self.memory.rollover_for_prefill():
                         st = self.memory.stats()

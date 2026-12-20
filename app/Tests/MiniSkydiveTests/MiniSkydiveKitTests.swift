@@ -20,8 +20,21 @@ struct MiniSkydiveKitTests {
         #expect(encoded.subdata(in: 13..<encoded.count) == payload)
     }
 
-    @Test("BrainLauncher prefers embedded DMG backend, then brain.json, then ancestor venv")
+    @Test("BrainLauncher prefers embedded DMG Python, then legacy bootstrap, then brain.json, then ancestor venv")
     func brainLauncherResolutionOrder() {
+        let allInOne = BrainLauncher.resolvePlan(
+            bundlePath: "/Applications/MiniSkydive.app",
+            supportDir: "/Users/test/Library/Application Support/Skydive-Agent",
+            installRecord: nil,
+            fileExists: { path in
+                path == "/Applications/MiniSkydive.app/Contents/Resources/backend/config.toml"
+                    || path == "/Applications/MiniSkydive.app/Contents/Resources/backend/python/bin/python3"
+            }
+        )
+        #expect(allInOne?.pythonExecutable == "/Applications/MiniSkydive.app/Contents/Resources/backend/python/bin/python3")
+        #expect(allInOne?.workingDirectory == "/Users/test/Library/Application Support/Skydive-Agent")
+        #expect(allInOne?.bootstrapScript == nil)
+
         let embedded = BrainLauncher.resolvePlan(
             bundlePath: "/Applications/MiniSkydive.app",
             supportDir: "/Users/test/Library/Application Support/Skydive-Agent",
@@ -32,6 +45,7 @@ struct MiniSkydiveKitTests {
             }
         )
         #expect(embedded?.pythonExecutable == "/Users/test/Library/Application Support/Skydive-Agent/venv/bin/python")
+        #expect(embedded?.workingDirectory == "/Users/test/Library/Application Support/Skydive-Agent")
         #expect(embedded?.bootstrapScript == "/Applications/MiniSkydive.app/Contents/Resources/backend/setup_runtime.sh")
 
         let record = BrainLauncher.InstallRecord(python: "/repo/.venv/bin/python", root: "/repo")

@@ -20,7 +20,7 @@ from typing import Any, AsyncIterator, Protocol
 
 import httpx
 
-from ..config import LLMConfig
+from ..config import LLMConfig, sanitize_api_token, sanitize_ascii_field
 
 
 def _ensure_loopback_no_proxy() -> None:
@@ -75,13 +75,41 @@ class UnifiedDualModeLLM:
         self._dedup_checked: bool = False
         self._dedup_enabled: bool = False
         self._uploaded_img_keys: set[str] = set()
+        self._fallback_active: bool = False
 
     def for_session(self, session_id: str) -> "UnifiedDualModeLLM":
         """Create a lightweight session-isolated client sharing the underlying HTTP pool."""
         child = UnifiedDualModeLLM(self.cfg, http_client=self._client, session_id=session_id)
         child._dedup_checked = self._dedup_checked
         child._dedup_enabled = self._dedup_enabled
+        child._fallback_active = self._fallback_active
         return child
+
+    def _can_fallback(self) -> bool:
+        fb_url = (self.cfg.fallback_base_url or "").strip().rstrip("/")
+        return bool(fb_url) and not self._fallback_active and fb_url != self.cfg.base_url.rstrip("/")
+
+    def _activate_fallback(self, reason: str) -> bool:
+        if not self._can_fallback():
+            return False
+        fb_url = self.cfg.fallback_base_url.strip().rstrip("/")
+        if not fb_url.endswith("/v1"):
+            fb_url = f"{fb_url}/v1"
+        self.cfg.base_url = fb_url
+        if self.cfg.fallback_model:
+            self.cfg.model = self.cfg.fallback_model.strip()
+        if self.cfg.fallback_api_key_value:
+            self.cfg.api_key_value = self.cfg.fallback_api_key_value.strip()
+            self.cfg.api_key_cleared = False
+        self._fallback_active = True
+        self._dedup_checked = True
+        self._dedup_enabled = False
+        self._uploaded_img_keys.clear()
+        print(
+            f"[LLM FALLBACK] Primary unreachable ({reason}) -> switched to {self.cfg.base_url} ({self.cfg.model})",
+            flush=True,
+        )
+        return True
 
     def _base_root(self) -> str:
         b = self.cfg.base_url.rstrip("/")
@@ -132,16 +160,18 @@ class UnifiedDualModeLLM:
         return out_msgs, newly_sent
 
     def _headers(self) -> dict[str, str]:
+        safe_sid = sanitize_ascii_field(self.session_id) or "default"
         headers = {
             "Content-Type": "application/json",
-            "X-SkyDive-Session-Id": self.session_id,
+            "X-SkyDive-Session-Id": safe_sid,
         }
-        if key := self.cfg.api_key():
+        if key := sanitize_api_token(self.cfg.api_key()):
             headers["Authorization"] = f"Bearer {key}"
         return headers
 
     def _endpoint(self) -> str:
-        return f"{self.cfg.base_url.rstrip('/')}/chat/completions"
+        base = sanitize_ascii_field(self.cfg.base_url).rstrip("/")
+        return f"{base}/chat/completions"
 
     def build_fast_action_payload(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
         template_kwargs: dict[str, Any] = {"enable_thinking": False}
@@ -184,55 +214,75 @@ class UnifiedDualModeLLM:
         t0 = time.perf_counter()
 
         force_keys: set[str] | None = None
-        for attempt in range(2):
+        for attempt in range(3):
             wire_msgs, newly_sent = self._compress_images(messages, force_upload_keys=force_keys)
             payload = self.build_fast_action_payload(wire_msgs)
-            async with self._client.stream("POST", self._endpoint(), headers=self._headers(), json=payload) as resp:
-                if resp.status_code == 409 and attempt == 0:
-                    raw_err = await resp.aread()
-                    try:
-                        missing = set(json.loads(raw_err).get("missing_keys") or [])
-                    except Exception:
-                        missing = set(self._uploaded_img_keys)
-                    self._uploaded_img_keys.difference_update(missing)
-                    force_keys = missing or set(self._uploaded_img_keys)
+            yielded_any = False
+            try:
+                async with self._client.stream("POST", self._endpoint(), headers=self._headers(), json=payload) as resp:
+                    if resp.status_code == 409 and attempt == 0:
+                        raw_err = await resp.aread()
+                        try:
+                            missing = set(json.loads(raw_err).get("missing_keys") or [])
+                        except Exception:
+                            missing = set(self._uploaded_img_keys)
+                        self._uploaded_img_keys.difference_update(missing)
+                        force_keys = missing or set(self._uploaded_img_keys)
+                        continue
+                    if resp.status_code in (502, 503, 504) and self._activate_fallback(f"HTTP {resp.status_code}"):
+                        force_keys = None
+                        continue
+                    if resp.status_code >= 400:
+                        body = (await resp.aread()).decode("utf-8", errors="replace")[:300]
+                        raise RuntimeError(f"Fast action LLM HTTP {resp.status_code}: {body}")
+                    self._uploaded_img_keys.update(newly_sent)
+                    async for line in resp.aiter_lines():
+                        if not line or not line.startswith("data:"):
+                            continue
+                        data_str = line[5:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            ev = json.loads(data_str)
+                        except json.JSONDecodeError:
+                            continue
+                        if ev.get("error") is not None:
+                            # Normal stream completion would flush a potentially truncated action.
+                            raise RuntimeError("Fast action LLM stream error")
+                        if isinstance(ev.get("usage"), dict):
+                            self.last_usage = ev["usage"]
+                        choices = ev.get("choices") or []
+                        if not choices:
+                            continue
+                        delta = choices[0].get("delta") or {}
+                        content = delta.get("content")
+                        if content:
+                            if self.last_ttft_ms is None:
+                                self.last_ttft_ms = (time.perf_counter() - t0) * 1000.0
+                            yielded_any = True
+                            yield content
+                    break
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError, httpx.ReadTimeout) as exc:
+                if not yielded_any and self._activate_fallback(type(exc).__name__):
+                    force_keys = None
                     continue
-                if resp.status_code >= 400:
-                    body = (await resp.aread()).decode("utf-8", errors="replace")[:300]
-                    raise RuntimeError(f"Fast action LLM HTTP {resp.status_code}: {body}")
-                self._uploaded_img_keys.update(newly_sent)
-                async for line in resp.aiter_lines():
-                    if not line or not line.startswith("data:"):
-                        continue
-                    data_str = line[5:].strip()
-                    if data_str == "[DONE]":
-                        break
-                    try:
-                        ev = json.loads(data_str)
-                    except json.JSONDecodeError:
-                        continue
-                    if isinstance(ev.get("usage"), dict):
-                        self.last_usage = ev["usage"]
-                    choices = ev.get("choices") or []
-                    if not choices:
-                        continue
-                    delta = choices[0].get("delta") or {}
-                    content = delta.get("content")
-                    if content:
-                        if self.last_ttft_ms is None:
-                            self.last_ttft_ms = (time.perf_counter() - t0) * 1000.0
-                        yield content
-                break
+                raise
 
     async def reflect_low_thinking(self, messages: list[dict[str, Any]]) -> LLMCallResult:
         await self._ensure_dedup_probe()
         t0 = time.perf_counter()
         force_keys: set[str] | None = None
         resp: httpx.Response | None = None
-        for attempt in range(2):
+        for attempt in range(3):
             wire_msgs, newly_sent = self._compress_images(messages, force_upload_keys=force_keys)
             payload = self.build_low_reflect_payload(wire_msgs)
-            resp = await self._client.post(self._endpoint(), headers=self._headers(), json=payload)
+            try:
+                resp = await self._client.post(self._endpoint(), headers=self._headers(), json=payload)
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError, httpx.ReadTimeout) as exc:
+                if self._activate_fallback(type(exc).__name__):
+                    force_keys = None
+                    continue
+                raise
             if resp.status_code == 409 and attempt == 0:
                 try:
                     missing = set(resp.json().get("missing_keys") or [])
@@ -240,6 +290,9 @@ class UnifiedDualModeLLM:
                     missing = set(self._uploaded_img_keys)
                 self._uploaded_img_keys.difference_update(missing)
                 force_keys = missing or set(self._uploaded_img_keys)
+                continue
+            if resp.status_code in (502, 503, 504) and self._activate_fallback(f"HTTP {resp.status_code}"):
+                force_keys = None
                 continue
             if resp.status_code < 400:
                 self._uploaded_img_keys.update(newly_sent)

@@ -270,12 +270,12 @@ def test_styled_circle_and_ellipse_convert_to_overlay_polylines():
     assert len(styled_c.args["points"]) == 25
 
     styled_e = parse_action_line("ellipse 448 160 22 40 30 color=coral width=20 ttl=12000")
-    assert styled_e is not None and styled_e.verb == "marker"
+    assert styled_e is not None and styled_e.verb == "pen"
     assert styled_e.args["color"] == "coral" and styled_e.args["width"] == 20.0 and styled_e.args["ttl"] == 12000
     assert len(styled_e.args["points"]) == 25
 
     kw_e = parse_action_line("ellipse 448 160 22 40 angle=30 color=rose width=18")
-    assert kw_e is not None and kw_e.verb == "marker" and kw_e.args["color"] == "rose" and len(kw_e.args["points"]) == 25
+    assert kw_e is not None and kw_e.verb == "pen" and kw_e.args["color"] == "rose" and len(kw_e.args["points"]) == 25
 
     dsml_p = parse_action_line('<｜DSML｜ invoke name="pen" 448 330 448 210 color=mint width=5 ttl=6000</｜DSML｜ parameter>')
     assert dsml_p is not None and dsml_p.verb == "pen" and dsml_p.args["color"] == "mint"
@@ -317,3 +317,23 @@ def test_resilient_pen_and_overlay_syntax_variants():
         cmd = parse_action_line(raw)
         assert cmd is not None, f"Failed to parse: {raw}"
         assert cmd.verb == verb and cmd.args["color"] == color and cmd.args["points"] == pts
+
+
+def test_multiline_dsml_and_flower_instant_clear():
+    from skydive_agent.actions.parser import LineActionParser, match_instant_clear
+
+    p = LineActionParser()
+    xml = (
+        "<｜DSML｜ calls>\n"
+        '<｜DSML｜ invoke name="click">\n'
+        '<｜DSML｜ parameter name="x" string="false">598</｜DSML｜ parameter>\n'
+        '<｜DSML｜ parameter name="y" string="false">194</｜DSML｜ parameter>\n'
+        "</｜DSML｜ invoke>\n"
+        "</｜DSML｜ calls>\n"
+    )
+    cmds = p.feed(xml) + p.flush()
+    assert len(cmds) == 1 and cmds[0].verb == "click" and cmds[0].args["x"] == 598 and cmds[0].args["y"] == 194
+
+    for phrase in ("清除这朵花。", "帮我擦掉这幅画", "清掉画笔"):
+        c = match_instant_clear(phrase)
+        assert c is not None and c.verb == "clear", f"Expected instant clear for {phrase!r}"

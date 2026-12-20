@@ -42,6 +42,7 @@ final class MiniSkydiveViewModel: ObservableObject {
         didSet {
             defaults.set(driveMode, forKey: "ms.driveMode")
             session.setDriveMode(driveMode)
+            refreshPermissions()
         }
     }
     @Published var letModelSeeOwnWindow: Bool {
@@ -73,12 +74,25 @@ final class MiniSkydiveViewModel: ObservableObject {
     @Published var configBanner: String? = nil
     @Published var isSavingConfig: Bool = false
 
+    // Multi-device target (macOS Desktop vs Android Phone via ADB)
+    @Published var deviceTarget: String = "auto"
+    @Published var adbSerial: String = ""
+    @Published var adbDevices: [String] = []
+
     // macOS Permissions snapshot
     @Published var hasScreenPermission: Bool = false
     @Published var hasAccessibilityPermission: Bool = false
     @Published var hasMicPermission: Bool = false
+    @Published var micAuthStatus: AVAuthorizationStatus = .notDetermined
+    @Published var screenCaptureBlocked: Bool = false
+    @Published var micCaptureBlocked: Bool = false
+    @Published var micSilentWarning: Bool = false
+    @Published var accessibilityBlocked: Bool = false
+    @Published var permissionBannerDismissed: Bool = false
 
     private var bubbleDismissWork: DispatchWorkItem?
+    private var permissionTimer: Timer?
+    private var lastScreenRetryAt: Date = .distantPast
     private var cancellables = Set<AnyCancellable>()
     var onToggleBarRequested: (() -> Void)?
 
@@ -105,6 +119,15 @@ final class MiniSkydiveViewModel: ObservableObject {
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
 
+        NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)
+            .merge(with: NotificationCenter.default.publisher(for: NSWindow.didBecomeKeyNotification))
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.pollPermissionsAndRecover()
+                }
+            }
+            .store(in: &cancellables)
+
         wireHotkeys()
         refreshPermissions()
     }
@@ -119,10 +142,49 @@ final class MiniSkydiveViewModel: ObservableObject {
         overlay.setVisibleToCapture(letModelSeeOwnWindow)
         hotkeys.start()
         refreshPermissions()
+        proactivelyRequestMicIfNeeded()
+        proactivelyRequestAccessibilityIfNeeded()
+        startPermissionWatchdog()
         bootAndConnect()
     }
 
+    private func proactivelyRequestAccessibilityIfNeeded() {
+        guard driveMode, !AXIsProcessTrusted(), !defaults.bool(forKey: "ms.promptedAccessibilityOnce") else { return }
+        defaults.set(true, forKey: "ms.promptedAccessibilityOnce")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in
+            guard let self, self.driveMode, !AXIsProcessTrusted() else { return }
+            let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+            _ = AXIsProcessTrustedWithOptions(opts)
+            self.refreshPermissions()
+        }
+    }
+
+    /// On fresh macOS installs (`LSUIElement = true`), proactively activate and trigger the native
+    /// Microphone TCC prompt immediately instead of waiting for backend WebSocket handshake.
+    private func proactivelyRequestMicIfNeeded() {
+        guard liveEnabled, AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            guard let self else { return }
+            guard AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined else {
+                self.refreshPermissions()
+                return
+            }
+            NSApp.activate(ignoringOtherApps: true)
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.refreshPermissions()
+                    if granted && self.liveEnabled && self.connection == .connected && !self.session.micCapture.isRunning {
+                        self.session.micCapture.start()
+                    }
+                }
+            }
+        }
+    }
+
     func shutdown() {
+        permissionTimer?.invalidate()
+        permissionTimer = nil
         hotkeys.stop()
         session.disconnect()
         brainLauncher.stopIfOwned()
@@ -151,10 +213,16 @@ final class MiniSkydiveViewModel: ObservableObject {
             env["SKYDIVE_ASR_MODEL"] = savedASRModel
         }
         if let llmTok = KeychainStore.load(account: llmKeyAccount) {
-            env["SKYDIVE_API_TOKEN"] = llmTok
+            let cleanTok = Self.sanitizeASCIIIdentifier(llmTok)
+            if !cleanTok.isEmpty {
+                env["SKYDIVE_API_TOKEN"] = cleanTok
+            }
         }
         if let asrTok = KeychainStore.load(account: asrKeyAccount) {
-            env["SKYDIVE_ASR_TOKEN"] = asrTok
+            let cleanAsrTok = Self.sanitizeASCIIIdentifier(asrTok)
+            if !cleanAsrTok.isEmpty {
+                env["SKYDIVE_ASR_TOKEN"] = cleanAsrTok
+            }
         }
 
         Task {
@@ -182,6 +250,7 @@ final class MiniSkydiveViewModel: ObservableObject {
     }
 
     func syncConfigFromBackend() async {
+        Task { await syncDeviceFromBackend(scanADB: false) }
         guard let cfg = await SkydiveSessionClient.fetchRuntimeConfig(wsURL: parsedWSURL) else { return }
         llmBaseURL = cfg.llmBaseURL
         llmModel = cfg.llmModel
@@ -192,9 +261,69 @@ final class MiniSkydiveViewModel: ObservableObject {
         hasSavedASRToken = cfg.asrHasToken || (KeychainStore.load(account: asrKeyAccount) != nil)
     }
 
+    private var backendHTTPBase: URL {
+        var comps = URLComponents(url: parsedWSURL, resolvingAgainstBaseURL: false) ?? URLComponents()
+        comps.scheme = (comps.scheme == "wss") ? "https" : "http"
+        comps.path = ""
+        comps.query = nil
+        return comps.url ?? URL(string: "http://127.0.0.1:8790")!
+    }
+
+    func syncDeviceFromBackend(scanADB: Bool = false) async {
+        var comps = URLComponents(url: backendHTTPBase.appendingPathComponent("v1/device"), resolvingAgainstBaseURL: false)
+        if scanADB {
+            comps?.queryItems = [URLQueryItem(name: "scan_adb", value: "1")]
+        }
+        guard let url = comps?.url,
+              let (data, resp) = try? await URLSession.shared.data(from: url),
+              (resp as? HTTPURLResponse)?.statusCode == 200,
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
+        let rawTarget = (obj["configured_target"] as? String) ?? "auto"
+        self.deviceTarget = (rawTarget == "android") ? "android" : "auto"
+        self.adbSerial = (obj["adb_serial"] as? String) ?? ""
+        if let devs = obj["adb_devices"] as? [[String: Any]] {
+            self.adbDevices = devs.compactMap { $0["serial"] as? String }
+        }
+    }
+
+    func applyDeviceTarget(target: String? = nil, serial: String? = nil) {
+        let chosenTarget = target ?? deviceTarget
+        let chosenSerial = serial ?? adbSerial
+        deviceTarget = chosenTarget
+        adbSerial = chosenSerial
+        let url = backendHTTPBase.appendingPathComponent("v1/device")
+        Task {
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            let body: [String: Any] = ["device_target": chosenTarget, "adb_serial": chosenSerial]
+            req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+            _ = try? await URLSession.shared.data(for: req)
+            await syncDeviceFromBackend(scanADB: chosenTarget == "android")
+        }
+    }
+
+    func openPhoneConsole() {
+        let url = backendHTTPBase.appendingPathComponent("console")
+        NSWorkspace.shared.open(url)
+    }
+
+    private static func sanitizeASCIIIdentifier(_ raw: String) -> String {
+        let dashChars: Set<Character> = ["\u{2010}", "\u{2011}", "\u{2012}", "\u{2013}", "\u{2014}", "\u{2015}", "\u{2212}", "\u{FE58}", "\u{FE63}", "\u{FF0D}"]
+        var normalized = String(raw.map { dashChars.contains($0) ? "-" : $0 })
+        normalized = normalized.replacingOccurrences(of: "：", with: ":").replacingOccurrences(of: "／", with: "/")
+        // Strip whitespace, zero-width chars, and stray macOS Option-key characters (e.g. Option+S -> 'ß' \xdf)
+        let scalars = normalized.unicodeScalars.filter { $0.value >= 0x21 && $0.value <= 0x7E }
+        return String(String.UnicodeScalarView(scalars))
+    }
+
     func applyConfig(clearLLMToken: Bool = false, clearASRToken: Bool = false) {
-        let newLLMTok = llmTokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        let newASRTok = asrTokenInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        llmBaseURL = Self.sanitizeASCIIIdentifier(llmBaseURL)
+        llmModel = Self.sanitizeASCIIIdentifier(llmModel)
+        asrEndpoint = Self.sanitizeASCIIIdentifier(asrEndpoint)
+        asrModel = Self.sanitizeASCIIIdentifier(asrModel)
+        let newLLMTok = Self.sanitizeASCIIIdentifier(llmTokenInput)
+        let newASRTok = Self.sanitizeASCIIIdentifier(asrTokenInput)
 
         if clearLLMToken {
             KeychainStore.delete(account: llmKeyAccount)
@@ -308,7 +437,65 @@ final class MiniSkydiveViewModel: ObservableObject {
     func refreshPermissions() {
         hasScreenPermission = CGPreflightScreenCaptureAccess()
         hasAccessibilityPermission = AXIsProcessTrusted()
-        hasMicPermission = AVCaptureDevice.authorizationStatus(for: .audio) == .authorized
+        micAuthStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+        hasMicPermission = (micAuthStatus == .authorized)
+        screenCaptureBlocked = !hasScreenPermission || session.screenCapture.permissionDenied
+        micCaptureBlocked = liveEnabled && !hasMicPermission
+        micSilentWarning = liveEnabled && hasMicPermission && session.micCapture.isDeliveringZeroSilence
+        accessibilityBlocked = driveMode && !hasAccessibilityPermission
+        if !screenCaptureBlocked && !micCaptureBlocked && !micSilentWarning && !accessibilityBlocked {
+            permissionBannerDismissed = false
+        }
+    }
+
+    func dismissPermissionBanner() {
+        permissionBannerDismissed = true
+    }
+
+    func retryMicCapture() {
+        session.micCapture.stop()
+        if liveEnabled && hasMicPermission {
+            session.micCapture.start()
+        }
+        refreshPermissions()
+    }
+
+    private func startPermissionWatchdog() {
+        permissionTimer?.invalidate()
+        permissionTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                self?.pollPermissionsAndRecover()
+            }
+        }
+    }
+
+    private func pollPermissionsAndRecover() {
+        refreshPermissions()
+        guard connection == .connected else { return }
+
+        // Only auto-start ScreenCaptureKit when preflight says authorized AND it did not already fail with TCC -3801,
+        // so macOS never repeatedly pops the system Screen Recording modal while the user is opening System Settings.
+        if hasScreenPermission && !session.screenCapture.permissionDenied && !session.screenCapture.isCapturing &&
+            Date().timeIntervalSince(lastScreenRetryAt) >= 4.0 {
+            lastScreenRetryAt = Date()
+            Task {
+                await session.retryScreenCaptureIfNeeded()
+                await MainActor.run { self.refreshPermissions() }
+            }
+        }
+        if liveEnabled && hasMicPermission && !session.micCapture.isRunning {
+            session.micCapture.start()
+        }
+    }
+
+    func relaunchApp() {
+        let bundlePath = Bundle.main.bundleURL.path
+        shutdown()
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/bin/sh")
+        proc.arguments = ["-c", "sleep 0.65 && /usr/bin/open -n \"$1\"", "--", bundlePath]
+        try? proc.run()
+        NSApp.terminate(nil)
     }
 
     func requestScreenPermission() {
@@ -323,8 +510,34 @@ final class MiniSkydiveViewModel: ObservableObject {
     }
 
     func requestMicPermission() {
-        AVCaptureDevice.requestAccess(for: .audio) { [weak self] _ in
-            DispatchQueue.main.async { self?.refreshPermissions() }
+        let status = AVCaptureDevice.authorizationStatus(for: .audio)
+        switch status {
+        case .notDetermined:
+            // Activate first so macOS presents the native TCC prompt cleanly without System Settings covering it.
+            NSApp.activate(ignoringOtherApps: true)
+            AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.refreshPermissions()
+                    if granted && self.liveEnabled && self.connection == .connected {
+                        self.session.micCapture.start()
+                    } else if !granted {
+                        self.openPrivacyPane("Privacy_Microphone")
+                    }
+                }
+            }
+        case .denied, .restricted:
+            openPrivacyPane("Privacy_Microphone")
+        case .authorized:
+            retryMicCapture()
+        @unknown default:
+            openPrivacyPane("Privacy_Microphone")
+        }
+    }
+
+    func openSoundInputSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Sound-Settings.extension") {
+            NSWorkspace.shared.open(url)
         }
     }
 
@@ -501,8 +714,14 @@ extension MiniSkydiveViewModel: SkydiveSessionDelegate {
 
     nonisolated func sessionDidReceiveError(code: String, message: String) {
         Task { @MainActor in
+            self.refreshPermissions()
+            if code == "screen" || code == "mic" {
+                // Keep the compact permission strip visible rather than spamming transient toast bubbles
+                return
+            }
+            let cleanMsg = message.trimmingCharacters(in: .whitespacesAndNewlines)
             self.presentBubble(
-                LiveBubble(text: "[\(code)] \(message)", isTranscript: false, isFinal: true, usesScreenCaption: false),
+                LiveBubble(text: cleanMsg.isEmpty ? "Request failed" : cleanMsg, isTranscript: false, isFinal: true, usesScreenCaption: false),
                 autoDismissAfter: 9.0
             )
         }

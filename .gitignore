@@ -20,7 +20,15 @@ runs/
 .env
 .env.local
 
-# Release archives
+# Release archives & Android binary build caches
 dist/
 *.zip
 *.dmg
+*.apk
+*.jks
+android/.gradle/
+android/build/
+android/app/build/
+android/app/libs/*.aar
+android/app/src/main/assets/models/
+android/keystore/

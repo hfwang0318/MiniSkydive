@@ -1,13 +1,17 @@
 <div align="center">
   <a href="https://miniskydive.github.io"><img src="assets/banner.png" width="100%" alt="MiniSkydive — 对 OpenAI Skydive 的开源探索" /></a>
   <p><strong>You Speak, I Act</strong> — 开源的 Skydive 风格桌面 Agent</p>
-
+  <p><strong>macOS · Windows · Linux · Android Phone · MCP/Skill</strong></p>
   <p>
-    <a href="https://github.com/MiG-NJU/MiniSkydive/releases/latest"><img src="https://img.shields.io/badge/App-macOS%2014%2B%20(.dmg)-0ea5e9?style=flat-square&logo=apple&logoColor=white" alt="macOS App (.dmg)" /></a>
-    <a href="plugin/skydive-computer-use"><img src="https://img.shields.io/badge/Plugin-MCP%20Server-7c3aed?style=flat-square" alt="MCP Plugin" /></a>
-    <a href="plugin/skydive-computer-use/skills/skydive-computer-use/SKILL.md"><img src="https://img.shields.io/badge/Skill-SKILL.md-10b981?style=flat-square" alt="Universal Skill" /></a>
+    <a href="https://github.com/MiG-NJU/MiniSkydive/releases/latest"><img src="https://img.shields.io/badge/macOS-14%2B%20(.dmg)-0ea5e9?style=flat-square&logo=apple&logoColor=white" alt="macOS App (.dmg)" /></a>
+    <a href="docs/windows.zh-CN.md"><img src="https://img.shields.io/badge/Windows-10%2F11%20x64%20(.exe)-0078d4?style=flat-square&logo=windows11&logoColor=white" alt="Windows App (.exe)" /></a>
+    <a href="docs/linux.zh-CN.md"><img src="https://img.shields.io/badge/Linux-x86__64%20(.run)-f59e0b?style=flat-square&logo=linux&logoColor=white" alt="Linux App (.run)" /></a>
+    <a href="https://github.com/MiG-NJU/MiniSkydive/releases/latest/download/MiniSkydive-Android.apk"><img src="https://img.shields.io/badge/Phone-Android%20(.apk%20%2F%20ADB)-65a30d?style=flat-square&logo=android&logoColor=white" alt="Android Phone" /></a>
+    <br />
+    <a href="plugin/skydive-computer-use"><img src="https://img.shields.io/badge/Plugin%20%26%20Skill-MCP%20%2F%20SKILL.md-7c3aed?style=flat-square" alt="MCP Plugin & Skill" /></a>
     <a href="#开放模型配置url--model--token"><img src="https://img.shields.io/badge/API-OpenAI--Compatible-334155?style=flat-square" alt="OpenAI-Compatible API" /></a>
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache%202.0-475569?style=flat-square" alt="Apache-2.0 License" /></a>
+    <a href="#交流群"><img src="https://img.shields.io/badge/WeChat-%E4%BA%A4%E6%B5%81%E7%BE%A4-07c160?style=flat-square&logo=wechat&logoColor=white" alt="加入 MiniSkydive 微信交流群" /></a>
   </p>
 
   <p>
@@ -19,7 +23,13 @@
   [<a href="https://miniskydive.github.io">🌐 项目主页</a>] &nbsp;|&nbsp; [<a href="https://youtu.be/d3icdHYXgNI">📽️ 演示视频（中文）</a>] &nbsp;|&nbsp; [<a href="https://youtu.be/8TUHeB0NAtU">📽️ Demo Video (English)</a>]
 </p>
 <p align="center">
-  <a href="https://youtu.be/d3icdHYXgNI"><img src="assets/demo.gif" alt="MiniSkydive 演示动图" width="100%" /></a>
+  
+https://github.com/user-attachments/assets/1f8a1316-9ca6-4552-9b19-08eb231611d2
+
+</p>
+
+<p align="center">
+  <b>🔊 请开启声音，以享受完整体验!</b>
 </p>
 
 <br />
@@ -75,9 +85,46 @@ curl -X POST http://127.0.0.1:8790/v1/config \
 
 ## 快速开始
 
-**方式一 · 直接下载 macOS `.dmg` 安装包（Apple Silicon，macOS 14+）**
+<div align="center">
+<table>
+  <tr>
+    <td align="center" width="20%">
+      <img src="assets/platforms/macos.svg" width="38" height="38" alt="macOS" /><br />
+      <strong>macOS</strong><br />
+      <sub>✓ 已发布</sub><br />
+      <a href="https://github.com/MiG-NJU/MiniSkydive/releases/latest/download/MiniSkydive-macOS-arm64.dmg">Apple 芯片 (.dmg)</a>
+    </td>
+    <td align="center" width="20%">
+      <img src="assets/platforms/windows.svg" width="38" height="38" alt="Windows" /><br />
+      <strong>Windows</strong><br />
+      <sub>✓ 预览版可用</sub><br />
+      <a href="https://github.com/MiG-NJU/MiniSkydive/releases/latest/download/MiniSkydive-Windows-x64-Setup.exe">Windows 10/11 (.exe)</a> · <a href="docs/windows.zh-CN.md">指南</a>
+    </td>
+    <td align="center" width="20%">
+      <img src="assets/platforms/linux.svg" width="38" height="38" alt="Linux" /><br />
+      <strong>Linux</strong><br />
+      <sub>✓ 预览版可用</sub><br />
+      <a href="https://github.com/MiG-NJU/MiniSkydive/releases/download/v0.1.1-preview/MiniSkydive-Linux-x86_64.run">Linux x86_64 (.run)</a> · <a href="docs/linux.zh-CN.md">指南</a>
+    </td>
+    <td align="center" width="20%">
+      <img src="assets/platforms/android.svg" width="38" height="38" alt="Phone" /><br />
+      <strong>Phone</strong><br />
+      <sub>✓ 手机安装包与 ADB</sub><br />
+      <a href="https://github.com/MiG-NJU/MiniSkydive/releases/latest/download/MiniSkydive-Android.apk">Android (.apk)</a> · <a href="docs/phone.zh-CN.md">指南</a>
+    </td>
+    <td align="center" width="20%">
+      <img src="assets/platforms/plugin.svg" width="38" height="38" alt="Skill & Plugin" /><br />
+      <strong>Skill / Plugin</strong><br />
+      <sub>✓ MCP 与通用 Skill</sub><br />
+      <a href="plugin/skydive-computer-use">MCP 插件</a> · <a href="plugin/skydive-computer-use/skills/skydive-computer-use/SKILL.md">SKILL.md</a>
+    </td>
+  </tr>
+</table>
+</div>
 
-前往 [GitHub Releases](https://github.com/MiG-NJU/MiniSkydive/releases/latest) 直接下载 [**`MiniSkydive-macOS-arm64.dmg`**](https://github.com/MiG-NJU/MiniSkydive/releases/latest/download/MiniSkydive-macOS-arm64.dmg)，将 `MiniSkydive.app` 拖入 **应用程序（Applications）** 打开，在菜单栏界面填入任意 OpenAI 兼容**视觉大模型**的 URL / Model / API Key 即可使用（语音识别默认内置本地 `SenseVoice-Small int8`，免配 ASR Key）。
+**方式一 · 直接下载桌面端安装包（macOS `.dmg` / Windows `.exe` / Linux `.run`）**
+
+前往 [GitHub Releases](https://github.com/MiG-NJU/MiniSkydive/releases/latest) 直接下载 [**`MiniSkydive-macOS-arm64.dmg`**](https://github.com/MiG-NJU/MiniSkydive/releases/latest/download/MiniSkydive-macOS-arm64.dmg)（Linux x86_64 可下载预览版 [**`MiniSkydive-Linux-x86_64.run`**](https://github.com/MiG-NJU/MiniSkydive/releases/download/v0.1.1-preview/MiniSkydive-Linux-x86_64.run)，详见 [Linux 指南](docs/linux.zh-CN.md)），将 `MiniSkydive.app` 拖入 **应用程序（Applications）** 打开，在菜单栏界面填入任意 OpenAI 兼容**视觉大模型**的 URL / Model / API Key 即可使用（语音识别默认内置本地 `SenseVoice-Small int8`，免配 ASR Key）。
 
 **方式二 · 从源码编译运行**
 
@@ -97,7 +144,7 @@ cp .env.example .env.local
 ./start_app.sh
 ```
 
-> 首次启动请在 **系统设置 → 隐私与安全性** 中授予 `MiniSkydive` 的 **麦克风**、**辅助功能** 和 **屏幕录制** 权限。（如通过 `.dmg` 首次打开遇到系统未签名提示，右键点击 App 选择 **打开** 即可。）
+> 首次启动请在 **系统设置 → 隐私与安全性** 中授予 `MiniSkydive` 的 **麦克风**、**辅助功能** 和 **屏幕录制** 权限。（通过 `.dmg` 安装请先拖入 **应用程序**；如首次打开遇到 macOS 未公证安全提示，前往 **系统设置 → 隐私与安全性** 底部点击 **「仍要打开」**，或终端执行 `xattr -cr /Applications/MiniSkydive.app` 即可。）
 
 <br />
 
@@ -117,16 +164,14 @@ cp .env.example .env.local
 
 <br />
 
-## 插件与 Skill 一键安装
+## 交流群
 
-```bash
-# 安装为 Antigravity 插件 / Codex、Claude Code 等通用 MCP Skill
-./plugin/install_plugin.sh --antigravity
-./plugin/install_plugin.sh --codex
-./plugin/install_plugin.sh --all
-```
+微信扫描群二维码即可加入 MiniSkydive 交流群（2026 年 12 月 25 日前有效）。如果无法进群，请添加「MiniSkydive群助手」为好友，小助手会拉你进群。
 
-通用 MCP JSON / TOML 配置见 [`plugin/skydive-computer-use/README.md`](plugin/skydive-computer-use/README.md)。
+<p>
+  <a href="assets/wechat-group.jpg"><img src="assets/wechat-group.jpg" width="320" alt="MiniSkydive 交流群微信二维码" /></a>
+  <a href="assets/wechat-assistant.png"><img src="assets/wechat-assistant.png" width="320" alt="MiniSkydive 群助手微信二维码" /></a>
+</p>
 
 <br />
 

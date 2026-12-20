@@ -109,14 +109,32 @@ def resolve_app_name(raw_name: str) -> str:
     return APP_ALIASES.get(cleaned.lower(), APP_ALIASES.get(cleaned, cleaned))
 
 
+def _active_macos_display_id(explicit_display_id: int | None = None) -> int:
+    """Return the display ID containing the current mouse cursor (multi-monitor aware), falling back to CGMainDisplayID."""
+    import Quartz
+
+    if explicit_display_id and explicit_display_id > 0:
+        return int(explicit_display_id)
+    try:
+        ev = Quartz.CGEventCreate(None)
+        if ev is not None:
+            pt = Quartz.CGEventGetLocation(ev)
+            err, displays, count = Quartz.CGGetDisplaysWithPoint(pt, 4, None, None)
+            if err == 0 and count and displays:
+                return int(displays[0])
+    except Exception:
+        pass
+    return int(Quartz.CGMainDisplayID())
+
+
 def get_macos_logical_bounds() -> tuple[float, float, float, float]:
-    """Return `(origin_x, origin_y, logical_width, logical_height)` for the main display."""
+    """Return `(origin_x, origin_y, logical_width, logical_height)` for the active cursor display."""
     if sys.platform != "darwin":
         return (0.0, 0.0, 1280.0, 720.0)
     try:
         import Quartz
 
-        b = Quartz.CGDisplayBounds(Quartz.CGMainDisplayID())
+        b = Quartz.CGDisplayBounds(_active_macos_display_id())
         return (float(b.origin.x), float(b.origin.y), float(b.size.width), float(b.size.height))
     except Exception:
         return (0.0, 0.0, 1440.0, 900.0)
@@ -623,11 +641,11 @@ def _catmull_rom_smooth(pts: list[tuple[float, float]]) -> list[tuple[float, flo
     return out
 
 
-def _capture_via_quartz(*, max_edge: int, jpeg_quality: int, seq: int) -> ScreenFrame | None:
+def _capture_via_quartz(*, max_edge: int, jpeg_quality: int, seq: int, display_id: int | None = None) -> ScreenFrame | None:
     try:
         import Quartz
 
-        did = Quartz.CGMainDisplayID()
+        did = _active_macos_display_id(display_id)
         cg_img = Quartz.CGDisplayCreateImage(did)
         if cg_img is None:
             return None
@@ -678,3 +696,88 @@ def capture_macos_screen(*, max_edge: int = 896, jpeg_quality: int = 65, seq: in
             return ScreenFrame(jpeg_bytes=buf.getvalue(), width=im.width, height=im.height, seq=seq)
     finally:
         tmp_path.unlink(missing_ok=True)
+
+
+def normalize_device_target(target: str = "auto", *, platform_override: str | None = None) -> str:
+    """Resolve configured target (`auto` | `macos` | `windows` | `android` | `phone`) to canonical backend."""
+    t = (target or "auto").strip().lower()
+    if t in ("android", "phone", "mobile", "adb"):
+        return "android"
+    if t in ("windows", "win", "win32"):
+        return "windows"
+    if t in ("macos", "mac", "darwin"):
+        return "macos"
+    plat = platform_override or sys.platform
+    if plat == "win32":
+        return "windows"
+    return "macos"
+
+
+def make_platform_executor(
+    *,
+    target: str = "auto",
+    dry_run: bool = False,
+    coord_space: str = "pixel",
+    adb_serial: str = "",
+    adb_path: str = "adb",
+) -> ActionExecutor:
+    """Instantiate the appropriate `ActionExecutor` for macOS, Windows, or Android Phone."""
+    if dry_run:
+        return DryRunExecutor()
+    resolved = normalize_device_target(target)
+    if resolved == "android":
+        from .android_executor import AndroidExecutor
+
+        return AndroidExecutor(serial=adb_serial, adb_path=adb_path, coord_space=coord_space)
+    if resolved == "windows":
+        from .windows_executor import WindowsExecutor
+
+        return WindowsExecutor(coord_space=coord_space)
+    return MacOSExecutor(coord_space=coord_space)
+
+
+def capture_platform_screen(
+    *,
+    target: str = "auto",
+    max_edge: int = 1280,
+    jpeg_quality: int = 65,
+    seq: int = 0,
+    adb_serial: str = "",
+    adb_path: str = "adb",
+) -> ScreenFrame:
+    """Capture a screenshot from the resolved target device (macOS, Windows, or Android Phone via ADB)."""
+    resolved = normalize_device_target(target)
+    if resolved == "android":
+        from .android_executor import capture_android_screen
+
+        return capture_android_screen(
+            max_edge=max_edge,
+            jpeg_quality=jpeg_quality,
+            seq=seq,
+            serial=adb_serial,
+            adb_path=adb_path,
+        )
+    if resolved == "windows":
+        from .windows_executor import capture_windows_screen
+
+        return capture_windows_screen(max_edge=max_edge, jpeg_quality=jpeg_quality, seq=seq)
+    return capture_macos_screen(max_edge=max_edge, jpeg_quality=jpeg_quality, seq=seq)
+
+
+def check_platform_permissions(
+    *,
+    target: str = "auto",
+    adb_serial: str = "",
+    adb_path: str = "adb",
+) -> dict[str, Any]:
+    """Check screen/input permissions and display geometry for macOS, Windows, or Android Phone."""
+    resolved = normalize_device_target(target)
+    if resolved == "android":
+        from .android_executor import check_android_permissions
+
+        return check_android_permissions(serial=adb_serial, adb_path=adb_path)
+    if resolved == "windows":
+        from .windows_executor import check_windows_permissions
+
+        return check_windows_permissions()
+    return check_macos_permissions()

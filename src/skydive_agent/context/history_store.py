@@ -28,9 +28,10 @@ _SCREENSHOT_RE = re.compile(
     r"\[SCREENSHOT:([^\]]+)\]\s+seq=(\d+)\s+size=(\d+)x(\d+)\s+file=(\S+)"
 )
 _FULL_DT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$")
+_DATE_ONLY_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _TIME_ONLY_RE = re.compile(r"^\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?$")
 _REL_DUR_RE = re.compile(
-    r"^(\d+(?:\.\d+)?)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours)$",
+    r"^(\d+(?:\.\d+)?)\s*(s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days)$",
     re.IGNORECASE,
 )
 _INT_RANGE_RE = re.compile(r"^(\d+)\s*(?:-|\.\.)\s*(\d+)$")
@@ -76,7 +77,7 @@ def _parse_ts_str(raw: str, *, default_date: datetime | None = None) -> datetime
     s = raw.strip().replace("T", " ")
     if not s:
         return None
-    for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+    for fmt in ("%Y-%m-%d %H:%M:%S.%f", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
         try:
             return datetime.strptime(s, fmt)
         except ValueError:
@@ -97,6 +98,8 @@ def _parse_relative_seconds(tok: str) -> float | None:
         return None
     val = float(m.group(1))
     unit = m.group(2).lower()
+    if unit.startswith("d"):
+        return val * 86400.0
     if unit.startswith("h"):
         return val * 3600.0
     if unit.startswith("m"):
@@ -229,15 +232,22 @@ def parse_recall_directive(plan: str) -> dict[str, Any] | None:
                 kw = " ".join(cleaned[3:]).strip()
                 return {**base_res, "last_seconds": secs, "keyword": kw}
 
+    # Expand friendly day shortcuts (`yesterday` / `昨天`, `today` / `今天`) into date strings
+    if cleaned and cleaned[0].lower() in ("yesterday", "昨天", "today", "今天"):
+        day_dt = datetime.now() - (timedelta(days=1) if cleaned[0].lower() in ("yesterday", "昨天") else timedelta(days=0))
+        day_s = day_dt.strftime("%Y-%m-%d")
+        kw = " ".join(cleaned[1:]).strip()
+        return {**base_res, "start": f"{day_s} 00:00:00", "end": f"{day_s} 23:59:59", "keyword": kw}
+
     # Form 2: `<start_ts> [<end_ts>] [keyword...]`
-    is_ts = lambda s: bool(_FULL_DT_RE.match(s) or _TIME_ONLY_RE.match(s))
+    is_ts = lambda s: bool(_FULL_DT_RE.match(s) or _DATE_ONLY_RE.match(s) or _TIME_ONLY_RE.match(s))
     if cleaned and is_ts(cleaned[0]):
         start = cleaned[0]
         if len(cleaned) >= 2 and is_ts(cleaned[1]):
             end = cleaned[1]
             kw = " ".join(cleaned[2:]).strip()
         else:
-            end = None
+            end = start if _DATE_ONLY_RE.match(start) else None
             kw = " ".join(cleaned[1:]).strip()
         return {**base_res, "start": start, "end": end, "keyword": kw}
 
@@ -253,10 +263,17 @@ def parse_recall_directive(plan: str) -> dict[str, Any] | None:
 
 
 class HistoryStore:
-    def __init__(self, runs_dir: str | Path = "runs", session_id: str | None = None):
+    def __init__(
+        self,
+        runs_dir: str | Path = "runs",
+        session_id: str | None = None,
+        *,
+        include_legacy_sessions: bool = False,
+    ):
         self.session_id = session_id or (
             datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
         )
+        self.include_legacy_sessions = include_legacy_sessions
         base_runs = Path(runs_dir).expanduser()
         try:
             candidate_frames = base_runs / self.session_id / "frames"
@@ -266,15 +283,37 @@ class HistoryStore:
 
             base_runs = _default_user_data_dir() / "runs"
             (base_runs / self.session_id / "frames").mkdir(parents=True, exist_ok=True)
+        self.runs_root = base_runs
         self.session_dir = base_runs / self.session_id
         self.frames_dir = self.session_dir / "frames"
         self.history_path = self.session_dir / "history.txt"
         self.events_path = self.session_dir / "events.jsonl"
         self._event_seq = 0
+        self._entry_cache: dict[str, tuple[int, int, list[tuple[datetime, list[str], Path]]]] = {}
+        self.last_frame_seq: int = 0
         if not self.history_path.exists():
             self._append_line(
                 f"=== SKYDIVE-AGENT SESSION {self.session_id} STARTED AT {format_ts()} ==="
             )
+        else:
+            self.last_frame_seq = self._scan_max_frame_seq(self.history_path)
+            self._append_line(
+                f"=== SKYDIVE-AGENT SESSION {self.session_id} RESUMED AT {format_ts()} ==="
+            )
+
+    @staticmethod
+    def _scan_max_frame_seq(path: Path) -> int:
+        max_seq = 0
+        try:
+            for ln in path.read_text(encoding="utf-8", errors="replace").splitlines():
+                m = _SCREENSHOT_RE.search(ln)
+                if m:
+                    s = int(m.group(2))
+                    if s > max_seq:
+                        max_seq = s
+        except OSError:
+            pass
+        return max_seq
 
     def _append_line(self, line: str) -> None:
         with self.history_path.open("a", encoding="utf-8") as fh:
@@ -417,32 +456,145 @@ class HistoryStore:
         lines = self.history_path.read_text(encoding="utf-8").splitlines()
         return "\n".join(lines[-max_lines:])
 
-    def _parse_entries(self) -> list[tuple[datetime, list[str]]]:
-        """Group `history.txt` lines into timestamped blocks (preserving indented action/summary sub-lines)."""
-        if not self.history_path.exists():
+    def _parse_entries_from_file(self, path: Path, owner_dir: Path) -> list[tuple[datetime, list[str], Path]]:
+        """Group `history.txt` lines into timestamped blocks with mtime+size caching."""
+        if not path.is_file():
             return []
-        entries: list[tuple[datetime, list[str]]] = []
+        try:
+            st = path.stat()
+        except OSError:
+            return []
+        key = str(path)
+        cached = self._entry_cache.get(key)
+        if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+            return cached[2]
+
+        entries: list[tuple[datetime, list[str], Path]] = []
         current_dt: datetime | None = None
         current_lines: list[str] = []
-        for ln in self.history_path.read_text(encoding="utf-8").splitlines():
+        try:
+            raw_lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            return []
+        for ln in raw_lines:
             m = _LINE_TS_RE.match(ln)
             if m:
                 dt = _parse_ts_str(m.group(1))
                 if dt is not None:
                     if current_dt is not None and current_lines:
-                        entries.append((current_dt, current_lines))
+                        entries.append((current_dt, current_lines, owner_dir))
                     current_dt = dt
                     current_lines = [ln]
                     continue
             if ln.startswith("  ") and current_dt is not None:
                 current_lines.append(ln)
         if current_dt is not None and current_lines:
-            entries.append((current_dt, current_lines))
+            entries.append((current_dt, current_lines, owner_dir))
+        self._entry_cache[key] = (st.st_mtime_ns, st.st_size, entries)
         return entries
 
+    def _all_entries(self, *, max_legacy_sessions: int = 30) -> list[tuple[datetime, list[str], Path]]:
+        """Return chronological entries from this timeline (and recent sibling sessions when unified)."""
+        if not self.include_legacy_sessions or not self.runs_root.is_dir():
+            return self._parse_entries_from_file(self.history_path, self.session_dir)
+
+        candidates: list[tuple[int, Path, Path]] = []
+        self_resolved = self.history_path.resolve()
+        try:
+            for child in self.runs_root.iterdir():
+                if not child.is_dir():
+                    continue
+                hp = child / "history.txt"
+                if not hp.is_file():
+                    continue
+                try:
+                    st = hp.stat()
+                except OSError:
+                    continue
+                if hp.resolve() == self_resolved:
+                    continue
+                if st.st_size <= 96:
+                    continue
+                candidates.append((st.st_mtime_ns, hp, child))
+        except OSError:
+            pass
+
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        merged: list[tuple[datetime, list[str], Path]] = []
+        for _mtime, hp, owner_dir in candidates[:max_legacy_sessions]:
+            merged.extend(self._parse_entries_from_file(hp, owner_dir))
+        merged.extend(self._parse_entries_from_file(self.history_path, self.session_dir))
+        merged.sort(key=lambda item: item[0])
+        return merged
+
+    def _parse_entries(self) -> list[tuple[datetime, list[str]]]:
+        """Backward-compatible `(dt, lines)` view of entries."""
+        return [(dt, blk) for dt, blk, _owner in self._all_entries()]
+
+    def build_startup_digest(self, *, max_turns: int = 12, max_chars: int = 2400) -> str:
+        """Build a compact text-only summary of recent cross-restart user interactions & replies."""
+        entries = self._all_entries()
+        if not entries:
+            return ""
+        start_s = entries[0][0].strftime("%Y-%m-%d %H:%M:%S")
+        end_s = entries[-1][0].strftime("%Y-%m-%d %H:%M:%S")
+        n_frames = sum(1 for _dt, blk, _o in entries if "[SCREENSHOT:" in blk[0])
+
+        snippets: list[str] = []
+        last_user_idx = -1
+        for dt, blk, _owner in entries:
+            head = blk[0]
+            ts_short = dt.strftime("%Y-%m-%d %H:%M:%S")
+            if "[USER:voice_partial]" in head:
+                continue
+            if "[USER:" in head:
+                goal_txt = head.split("]", 2)[-1].strip()[:110]
+                if goal_txt:
+                    snippets.append(f"- [{ts_short}] User: {goal_txt}")
+                    last_user_idx = len(snippets) - 1
+            elif "[FAST_ACTION" in head and last_user_idx >= 0:
+                says: list[str] = []
+                acts: list[str] = []
+                for sub in blk[1:]:
+                    m_say = re.search(r'say\s+"([^"]+)"', sub)
+                    if m_say:
+                        says.append(m_say.group(1).strip()[:100])
+                    elif "-> OK" in sub and "noop ->" not in sub and "done " not in sub:
+                        raw_act = sub.split("]", 1)[-1].split("->")[0].strip()
+                        if raw_act and not raw_act.startswith(("clear", "circle ", "ellipse ", "pen ", "marker ")):
+                            acts.append(raw_act[:60])
+                note = ""
+                if says:
+                    note = f"Assistant: {says[-1]}"
+                elif acts:
+                    note = f"Actions: {', '.join(acts[:3])}"
+                if note and " -> " not in snippets[last_user_idx]:
+                    snippets[last_user_idx] += f" -> {note}"
+
+        if not snippets:
+            return ""
+        tail = snippets[-max_turns:]
+        header = (
+            f"[PERSISTENT COMPUTER MEMORY — PRIOR SESSIONS]\n"
+            f"Archived timeline: {start_s} .. {end_s} (entries={len(entries)}, screenshots={n_frames}, root={self.runs_root})\n"
+            f"Recent interactions before this launch:"
+        )
+        footer = "(Use `recall_history` with dates, time ranges, or keywords—or `run_bash`—to inspect full archived details and screenshots.)"
+        out = [header]
+        used = len(header) + len(footer) + 2
+        kept_tail: list[str] = []
+        for item in reversed(tail):
+            if used + len(item) + 1 > max_chars:
+                break
+            kept_tail.append(item)
+            used += len(item) + 1
+        out.extend(reversed(kept_tail))
+        out.append(footer)
+        return "\n".join(out)
+
     def time_bounds(self) -> tuple[str, str] | None:
-        """Return `(earliest_ts_str, latest_ts_str)` recorded in `history.txt`, or None if empty."""
-        entries = self._parse_entries()
+        """Return `(earliest_ts_str, latest_ts_str)` recorded across archived history, or None if empty."""
+        entries = self._all_entries()
         if not entries:
             return None
         return (
@@ -452,18 +604,18 @@ class HistoryStore:
 
     def session_index(self, max_user_items: int = 6) -> str:
         """Compact index of archived time range, entry count, frame count, and recent user requests."""
-        entries = self._parse_entries()
+        entries = self._all_entries()
         if not entries:
             return ""
         start_s = entries[0][0].strftime("%Y-%m-%d %H:%M:%S")
         end_s = entries[-1][0].strftime("%Y-%m-%d %H:%M:%S")
-        n_frames = sum(1 for _dt, blk in entries if "[SCREENSHOT:" in blk[0])
+        n_frames = sum(1 for _dt, blk, _o in entries if "[SCREENSHOT:" in blk[0])
         user_items: list[str] = []
-        for idx, (dt, blk) in enumerate(entries, start=1):
-            if "[USER:" in blk[0]:
+        for idx, (dt, blk, _o) in enumerate(entries, start=1):
+            if "[USER:" in blk[0] and "[USER:voice_partial]" not in blk[0]:
                 # Keep concise timestamp + entry index + user text
                 snippet = blk[0].split("]", 2)[-1].strip()[:60]
-                user_items.append(f"#{idx}@{dt.strftime('%H:%M:%S')}:{snippet}")
+                user_items.append(f"#{idx}@{dt.strftime('%m-%d %H:%M:%S')}:{snippet}")
         tail_users = " ; ".join(user_items[-max_user_items:])
         summary = (
             f"Archived memory (`{self.session_dir}`: `history.txt`, `events.jsonl`, `frames/`): "
@@ -473,7 +625,13 @@ class HistoryStore:
             summary += f" Recent goals: {tail_users}"
         return summary
 
-    def _load_frame_from_line(self, dt: datetime, line: str) -> ScreenFrame | None:
+    def _load_frame_from_line(
+        self,
+        dt: datetime,
+        line: str,
+        *,
+        owner_dir: Path | None = None,
+    ) -> ScreenFrame | None:
         m = _SCREENSHOT_RE.search(line)
         if not m:
             return None
@@ -481,9 +639,10 @@ class HistoryStore:
         w = int(m.group(3))
         h = int(m.group(4))
         rel = m.group(5)
-        fpath = (self.session_dir / rel).resolve()
+        base_dir = owner_dir or self.session_dir
+        fpath = (base_dir / rel).resolve()
         try:
-            fpath.relative_to(self.session_dir.resolve())
+            fpath.relative_to(base_dir.resolve())
         except ValueError:
             return None
         if not fpath.is_file():
@@ -513,8 +672,8 @@ class HistoryStore:
         max_lines: int = 80,
         max_images: int = 4,
     ) -> HistoryRecallResult:
-        """Retrieve BOTH operations/events AND screenshots from `history.txt` within a time or index range."""
-        entries = self._parse_entries()
+        """Retrieve BOTH operations/events AND screenshots from archived history within a time or index range."""
+        entries = self._all_entries()
         if not entries:
             now_s = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             return HistoryRecallResult(start_ts_str=start or now_s, end_ts_str=end or now_s, keyword=keyword)
@@ -530,14 +689,14 @@ class HistoryStore:
         elif range_kind == "seq" and range_start is not None and range_end is not None:
             # Find time span covering screenshot seq in [range_start, range_end]
             seq_dts: list[datetime] = []
-            for dt, blk in entries:
+            for dt, blk, _o in entries:
                 m = _SCREENSHOT_RE.search(blk[0])
                 if m and range_start <= int(m.group(2)) <= range_end:
                     seq_dts.append(dt)
             if seq_dts:
                 start_dt = seq_dts[0] - timedelta(seconds=1)
                 end_dt = seq_dts[-1] + timedelta(seconds=1)
-                in_window = [(dt, blk) for dt, blk in entries if start_dt <= dt <= end_dt]
+                in_window = [(dt, blk, o) for dt, blk, o in entries if start_dt <= dt <= end_dt]
             else:
                 start_dt, end_dt = entries[0][0], entries[-1][0]
                 in_window = []
@@ -556,7 +715,9 @@ class HistoryStore:
                 if end:
                     end_dt = _parse_ts_str(end, default_date=ref_date)
                     if end_dt is not None and "." not in end:
-                        if len(end.strip().split(":")) == 2:
+                        if _DATE_ONLY_RE.match(end.strip()):
+                            end_dt = end_dt + timedelta(hours=23, minutes=59, seconds=59, microseconds=999999)
+                        elif len(end.strip().split(":")) == 2:
                             end_dt = end_dt + timedelta(seconds=59, microseconds=999999)
                         else:
                             end_dt = end_dt + timedelta(microseconds=999999)
@@ -569,18 +730,18 @@ class HistoryStore:
                     start_dt, end_dt = end_dt, start_dt
 
             assert start_dt is not None and end_dt is not None
-            in_window = [(dt, block) for dt, block in entries if start_dt <= dt <= end_dt]
+            in_window = [(dt, block, o) for dt, block, o in entries if start_dt <= dt <= end_dt]
 
         kw = keyword.strip().lower()
         kw_tokens = [tok for tok in kw.split() if tok] if kw else []
         if kw_tokens:
             matched_idx: set[int] = set()
-            for idx, (_dt, block) in enumerate(in_window):
+            for idx, (_dt, block, _o) in enumerate(in_window):
                 joined = "\n".join(block).lower()
                 if all(tok in joined for tok in kw_tokens):
                     matched_idx.add(idx)
             if not matched_idx and len(kw_tokens) > 1:
-                for idx, (_dt, block) in enumerate(in_window):
+                for idx, (_dt, block, _o) in enumerate(in_window):
                     joined = "\n".join(block).lower()
                     if any(tok in joined for tok in kw_tokens):
                         matched_idx.add(idx)
@@ -595,12 +756,12 @@ class HistoryStore:
 
         all_lines: list[str] = []
         all_frames: list[ScreenFrame] = []
-        for dt, block in selected:
+        for dt, block, owner_dir in selected:
             if "[HISTORY_RECALL]" in block[0]:
                 continue
             all_lines.extend(block)
             if "[SCREENSHOT:" in block[0]:
-                fr = self._load_frame_from_line(dt, block[0])
+                fr = self._load_frame_from_line(dt, block[0], owner_dir=owner_dir)
                 if fr is not None:
                     all_frames.append(fr)
 
@@ -618,13 +779,21 @@ class HistoryStore:
         )
 
     def search(self, query: str, *, max_hits: int = 10) -> str:
-        """Case-insensitive keyword search over persisted `history.txt` lines."""
+        """Case-insensitive keyword search over persisted history lines."""
         q = query.strip().lower()
-        if not q or not self.history_path.exists():
-            return ""
         tokens = [tok for tok in q.split() if tok]
-        lines = self.history_path.read_text(encoding="utf-8").splitlines()
-        hits = [ln for ln in lines if all(tok in ln.lower() for tok in tokens)]
+        if not tokens:
+            return ""
+        hits: list[str] = []
+        for _dt, blk, _o in self._all_entries():
+            for ln in blk:
+                low = ln.lower()
+                if all(tok in low for tok in tokens):
+                    hits.append(ln)
         if not hits and len(tokens) > 1:
-            hits = [ln for ln in lines if any(tok in ln.lower() for tok in tokens)]
+            for _dt, blk, _o in self._all_entries():
+                for ln in blk:
+                    low = ln.lower()
+                    if any(tok in low for tok in tokens):
+                        hits.append(ln)
         return "\n".join(hits[-max_hits:])

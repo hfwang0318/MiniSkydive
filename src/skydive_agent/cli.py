@@ -5,6 +5,7 @@ import argparse
 import asyncio
 import io
 import json
+import sys
 import uvicorn
 from PIL import Image, ImageDraw
 
@@ -31,6 +32,12 @@ def _make_synthetic_screen(label: str = "Desktop Ready") -> bytes:
 
 
 def main(argv: list[str] | None = None) -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     parser = argparse.ArgumentParser(prog="skydive-agent", description="Skydive-Agent 7x24 local streaming agent")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -45,7 +52,13 @@ def main(argv: list[str] | None = None) -> None:
     s.add_argument("--asr-mode", choices=["local", "auto", "ws", "http", "mock"])
     s.add_argument("--asr-endpoint")
     s.add_argument("--dry-run", action="store_true", help="Force dry-run executor")
-    s.add_argument("--live", action="store_true", help="Force real macOS executor")
+    s.add_argument("--live", action="store_true", help="Force real device executor (macOS / Windows / Android)")
+    s.add_argument(
+        "--target",
+        choices=["auto", "macos", "windows", "android", "phone"],
+        help="Control target device: auto (host OS), macos, windows, or android/phone (ADB)",
+    )
+    s.add_argument("--adb-serial", help="Specific Android ADB serial (e.g. emulator-5554 or 192.168.1.20:5555)")
 
     a = sub.add_parser("asr-serve", help="Start Qwen3-ASR-1.7B HTTP + WS streaming ASR server")
     a.add_argument("--host", default="127.0.0.1")
@@ -94,6 +107,10 @@ def main(argv: list[str] | None = None) -> None:
             cfg.agent.dry_run = True
         elif args.live:
             cfg.agent.dry_run = False
+        if args.target:
+            cfg.agent.device_target = "android" if args.target == "phone" else args.target
+        if args.adb_serial:
+            cfg.agent.adb_serial = args.adb_serial
         uvicorn.run(create_app(cfg), host=cfg.server.host, port=cfg.server.port)
         return
 

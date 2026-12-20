@@ -37,7 +37,11 @@ class GlobalEscMonitor:
         self._last_esc_ts: float = 0.0
 
     def start(self) -> bool:
-        if sys.platform != "darwin" or self._thread is not None:
+        if self._thread is not None:
+            return False
+        if sys.platform == "win32":
+            return self._start_windows()
+        if sys.platform != "darwin":
             return False
         self._stop_flag.clear()
         ready = threading.Event()
@@ -103,6 +107,38 @@ class GlobalEscMonitor:
         self._thread.start()
         ready.wait(timeout=1.0)
         return ok_box[0]
+
+    def _start_windows(self) -> bool:
+        """Poll Win32 `GetAsyncKeyState(VK_ESCAPE)` without installing a global low-level hook that can stall UI."""
+        self._stop_flag.clear()
+        try:
+            import ctypes
+
+            user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        except Exception:
+            return False
+
+        from .windows_executor import recent_synthetic_esc
+
+        def _win_worker() -> None:
+            was_down = bool(user32.GetAsyncKeyState(0x1B) & 0x8000)
+            while not self._stop_flag.is_set():
+                try:
+                    is_down = bool(user32.GetAsyncKeyState(0x1B) & 0x8000)
+                    if is_down and not was_down and not recent_synthetic_esc():
+                        now = time.monotonic()
+                        is_double = (now - self._last_esc_ts) <= self._double_window_s
+                        self._last_esc_ts = now
+                        if not self._loop.is_closed():
+                            self._loop.call_soon_threadsafe(self._on_esc, is_double)
+                    was_down = is_down
+                except Exception:
+                    pass
+                self._stop_flag.wait(0.025)
+
+        self._thread = threading.Thread(target=_win_worker, name="skydive-win-esc-monitor", daemon=True)
+        self._thread.start()
+        return True
 
     def stop(self) -> None:
         self._stop_flag.set()

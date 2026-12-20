@@ -312,6 +312,28 @@ class SharedKVCacheMemory32K:
         total = sys_tokens + sum(self._turn_tokens(t) for t in self._turns)
         return total >= int(self.input_budget * self.cfg.rollover_idle_ratio)
 
+    def prune_old_images(self, *, keep_recent_frames: int = 3) -> int:
+        """Strip older inline image bytes on non-dedup public WAN APIs after task completion.
+        Preserves all text & archived seq references (full images stay on disk for `recall_history`)."""
+        frames_seen = 0
+        pruned = 0
+        for turn in reversed(self._turns):
+            turn_frames = turn.all_frames()
+            if not turn_frames:
+                continue
+            if frames_seen < keep_recent_frames:
+                frames_seen += len(turn_frames)
+                continue
+            seqs = ",".join(str(f.seq) for f in turn_frames)
+            turn.frame = None
+            turn.extra_frames.clear()
+            if f"[archived img seq={seqs}]" not in turn.text:
+                turn.text = f"{turn.text}\n[archived img seq={seqs} in history.txt]"
+            pruned += len(turn_frames)
+        if pruned:
+            self._prefix_epoch += 1
+        return pruned
+
     def rollover_for_prefill(self) -> bool:
         """Proactively compact older turns after a model finishes outputting, keeping recent fast/slow
         interactions + summary so the fresh prefix can be prefilled immediately while idle."""
@@ -368,6 +390,33 @@ class SharedKVCacheMemory32K:
         out: list[dict[str, Any]] = [{"role": "system", "content": self.system_prompt}]
         for turn in self._turns:
             out.append(self._format_message(turn.role, turn.text, turn.all_frames()))
+        return out
+
+    def messages_with_ephemeral_user(
+        self,
+        text: str,
+        *,
+        frame: ScreenFrame | None = None,
+        extra_frames: list[ScreenFrame] | None = None,
+        ts: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Build OpenAI messages with a trailing ephemeral user probe WITHOUT mutating rolling memory.
+
+        Used for silent screen-watch (`proactive_watch`) and speculative `early_partial` probes so
+        that `noop` polls never bloat the context window, never evict earlier instructions, and
+        keep the committed KV-cache prefix 100% intact for subsequent calls.
+        """
+        out = self.messages()
+        if self._turns and self._turns[-1].role == "user":
+            out.append({"role": "assistant", "content": "(interrupted before reply)"})
+        stamp = format_ts(ts)
+        stamped = text if text.startswith("[") else f"[{stamp}] {text}"
+        frames: list[ScreenFrame] = []
+        if frame is not None:
+            frames.append(frame)
+        if extra_frames:
+            frames.extend(extra_frames)
+        out.append(self._format_message("user", stamped, frames))
         return out
 
     @staticmethod

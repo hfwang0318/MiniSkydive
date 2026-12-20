@@ -99,7 +99,9 @@ def test_proactive_watch_noop_skips_reflector_and_preserves_100_percent_prefix_f
             time.sleep(0.08)
             assert [k for k, _ in calls] == ["fast"]  # Slow reflector was NOT called for `noop`!
 
-            # 3. User now asks a question -> 100% KV-cache prefix hit including the watched screen!
+            # 3. User now asks a question -> silent watch(noop) did NOT pollute rolling memory (Design 3),
+            #    while the committed KV-cache prefix stays 100% byte-for-byte intact!
+            assert rt.memory.stats()["kept_turns"] == 0
             ws.send_json({"type": "input.text.append", "id": "t1", "ts": 0.5, "data": {"text": "What error did I just see?"}})
             said = []
             for _ in range(25):
@@ -120,8 +122,9 @@ def test_proactive_watch_noop_skips_reflector_and_preserves_100_percent_prefix_f
             assert said == ["I saw the error in your previous screen."]
             # Smart mode: pure `say` + `done` completes in fast mode without slow thinking!
             assert [k for k, _ in calls] == ["fast", "fast"]
-            # Byte-for-byte prefix preservation from watch(noop) -> user fast!
-            assert calls[1][1][: len(calls[0][1])] == calls[0][1]
+            # Committed KV prefix before ephemeral watch(noop) is 100% preserved & zero noop bloat!
+            assert calls[1][1][0] == calls[0][1][0]
+            assert len(calls[1][1]) == 2
 
 
 def test_proactive_watch_action_escalates_to_reflector_and_respects_cooldown_and_voice_bargein(tmp_path):
@@ -193,10 +196,12 @@ def test_proactive_watch_action_escalates_to_reflector_and_respects_cooldown_and
         res3 = await rt.submit_text("actually open terminal", wait=True)
         assert res3["status"] == "completed"
 
-        # calls: watch1_fast -> watch2_fast(interrupted) -> user_fast (say+done, smart mode skips slow thinking!)
+        # calls: watch1_fast(committed) -> watch2_fast(ephemeral interrupted, dropped cleanly) -> user_fast
         assert [k for k, _ in calls] == ["fast", "fast", "fast"]
-        for i in range(1, len(calls)):
-            assert calls[i][1][: len(calls[i - 1][1])] == calls[i - 1][1]
+        # Both watch2 and user_fast share 100% of the committed prefix from watch1 (`[sys, watch1_user, watch1_reply]`)
+        assert calls[1][1][: len(calls[0][1])] == calls[0][1]
+        assert calls[2][1][: len(calls[0][1])] == calls[0][1]
+        assert calls[2][1][:-1] == calls[1][1][:-1]
         await rt.aclose()
 
     asyncio.run(_run())
@@ -499,3 +504,54 @@ def test_early_partial_noop_never_triggers_working_action_or_stop_button(tmp_pat
     res = asyncio.run(rt.submit_partial_speech("让我们能玩来玩", wait=True))
     assert res["status"] == "early_noop"
     assert "task.started" not in seen_events, f"early_partial should not emit task.started: {seen_events}"
+
+
+def test_single_esc_or_stop_prevents_watch_from_resurrecting_stopped_task(tmp_path):
+    """After user stops a task via single-Esc / Stop button, screen changes must NOT trigger watch until next user input."""
+    watch_calls: list[str] = []
+
+    class TrackingLLM:
+        last_usage = {}
+        last_ttft_ms = 2.0
+
+        async def stream_fast_action(self, messages):
+            last_txt = str(messages[-1]["content"])
+            if "proactive_screen_change" in last_txt:
+                watch_calls.append(last_txt)
+            yield 'wait 2000\n'
+
+        async def reflect_low_thinking(self, messages) -> LLMCallResult:
+            return LLMCallResult(content='{"task_completed": true, "should_continue": false, "next_action_plan": ""}', elapsed_ms=2.0)
+
+        async def aclose(self):
+            return None
+
+    cfg = AppConfig(
+        vad=VADConfig(backend="energy"),
+        agent=AgentConfig(
+            dry_run=True,
+            proactive_screen_watch=True,
+            watch_min_interval_s=0.01,
+            watch_min_change_ratio=0.02,
+            watch_post_action_cooldown_s=0.0,
+        ),
+    )
+    cfg.context.runs_dir = str(tmp_path)
+    rt = SkyDiveRuntime(cfg, llm=TrackingLLM(), asr=MockASR(), history=HistoryStore(tmp_path, session_id="esc-no-resurrect"))
+    app = create_app(runtime=rt)
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/v1/session") as ws:
+            ws.send_json({"type": "session.create", "id": "c1", "ts": 0.0, "data": {"client": "MiniSkydive/1.0", "displays": [], "modes": ["drive"], "mode": "drive", "drive_consent": True}})
+            ws.receive_json(); ws.receive_json()
+            ws.send_bytes(MEDIA_HEADER.pack(1, 0.1, 1) + _jpeg(color=(40, 40, 40)))
+            ws.send_json({"type": "input.text.append", "id": "t1", "ts": 0.2, "data": {"text": "播放周杰伦的歌"}})
+            time.sleep(0.08)
+            # Single-Esc / Stop button (scope="user")
+            ws.send_json({"type": "computer.input.nack", "id": "n1", "ts": 0.3, "data": {"scope": "user"}})
+            time.sleep(0.1)
+            # Now user switches windows / closes browser (big 70% screen change) -> watch MUST NOT fire!
+            ws.send_bytes(MEDIA_HEADER.pack(1, 0.5, 2) + _jpeg(color=(220, 220, 220)))
+            ws.send_json({"type": "media.frame.meta", "id": "m2", "ts": 0.5, "data": {"seq": 2, "width": 800, "height": 500, "display": 1, "scale": 2.0, "change_ratio": 0.72}})
+            time.sleep(0.25)
+            assert len(watch_calls) == 0, f"Watch resurrected task after user Stop/Esc: {watch_calls}"

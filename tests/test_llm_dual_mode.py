@@ -2,6 +2,7 @@ import asyncio
 import json
 
 import httpx
+import pytest
 
 from skydive_agent.config import LLMConfig
 from skydive_agent.llm.client import UnifiedDualModeLLM
@@ -80,3 +81,25 @@ def test_sse_stream_and_low_reflection_mock_transport():
     assert text == "click 500 500\n"
     assert usage_fast["prompt_tokens_details"]["cached_tokens"] == 900
     assert ref.usage["prompt_tokens_details"]["cached_tokens"] == 1024
+
+
+def test_fast_stream_raises_on_error_after_partial_action():
+    def handler(request: httpx.Request):
+        if request.method == "GET":
+            return httpx.Response(404)
+        sse = (
+            'data: {"choices":[{"delta":{"content":"click 100 2"}}]}\n\n'
+            'data: {"error":{"message":"upstream failed"}}\n\n'
+            'data: [DONE]\n\n'
+        )
+        return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            llm = UnifiedDualModeLLM(LLMConfig(), http_client=http)
+            stream = llm.stream_fast_action([{"role": "user", "content": "x"}])
+            assert await anext(stream) == "click 100 2"
+            with pytest.raises(RuntimeError, match="Fast action LLM stream error"):
+                await anext(stream)
+
+    asyncio.run(run())

@@ -65,10 +65,26 @@ check_services() {
   local llm_root="${LLM_URL%/v1}"
   if curl -sS --max-time 2 "${LLM_URL}/models" >/dev/null 2>&1; then
     echo "[OK] LLM endpoint reachable on ${LLM_URL}"
+  elif [[ "$LLM_URL" == "http://127.0.0.1:8002/v1" ]] && curl -sS --max-time 2 "http://127.0.0.1:8000/v1/models" >/dev/null 2>&1; then
+    export SKYDIVE_API_BASE_URL="http://127.0.0.1:8000/v1"
+    LLM_URL="${SKYDIVE_API_BASE_URL}"
+    llm_root="${LLM_URL%/v1}"
+    echo "[OK] Dedup proxy 8002 not listening; using H800 vLLM directly on ${LLM_URL}"
+  elif [ -n "${SKYDIVE_FALLBACK_API_BASE_URL:-}" ]; then
+    export SKYDIVE_API_BASE_URL="${SKYDIVE_FALLBACK_API_BASE_URL}"
+    if [ -n "${SKYDIVE_FALLBACK_MODEL:-}" ]; then
+      export SKYDIVE_MODEL="${SKYDIVE_FALLBACK_MODEL}"
+    fi
+    if [ -n "${SKYDIVE_FALLBACK_API_TOKEN:-}" ]; then
+      export SKYDIVE_API_TOKEN="${SKYDIVE_FALLBACK_API_TOKEN}"
+    fi
+    LLM_URL="${SKYDIVE_API_BASE_URL}"
+    llm_root="${LLM_URL%/v1}"
+    echo "[FALLBACK] Primary LLM unreachable -> using fallback API ${LLM_URL} (${SKYDIVE_MODEL:-default})"
   else
     echo "[WARN] LLM endpoint NOT reachable on ${LLM_URL} (configure SKYDIVE_DS_LLM_BASE_URL in .env.local or Settings)"
   fi
-  if curl -sS --max-time 2 "${llm_root}/_dedup_health" >/dev/null 2>&1; then
+  if curl -sfS --max-time 2 "${llm_root}/_dedup_health" 2>/dev/null | grep -q '"image_dedup"'; then
     echo "[OK] Session-isolated Image-Dedup Proxy active on ${llm_root}"
   fi
   local asr_mode="${SKYDIVE_ASR_MODE:-${SKYDIVE_DS_ASR_MODE:-local}}"

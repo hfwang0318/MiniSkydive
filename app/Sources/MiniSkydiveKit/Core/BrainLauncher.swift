@@ -72,15 +72,26 @@ public final class BrainLauncher {
         installRecord: InstallRecord? = readInstallRecord(),
         fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
     ) -> LaunchPlan? {
-        // 1. Standalone DMG embedded backend
+        // 1. Standalone DMG embedded backend:
+        //    Prefer pre-bundled relocatable Python (`Contents/Resources/backend/python/bin/python3`)
+        //    for instant zero-download launch without touching Xcode/CLT or PyPI.
         let embeddedBackend = (bundlePath as NSString).appendingPathComponent("Contents/Resources/backend")
         let embeddedConfig = (embeddedBackend as NSString).appendingPathComponent("config.toml")
+        let embeddedPython = (embeddedBackend as NSString).appendingPathComponent("python/bin/python3")
         let setupScript = (embeddedBackend as NSString).appendingPathComponent("setup_runtime.sh")
         if fileExists(embeddedConfig) {
+            if fileExists(embeddedPython) {
+                return LaunchPlan(
+                    pythonExecutable: embeddedPython,
+                    workingDirectory: supportDir,
+                    configPath: embeddedConfig,
+                    bootstrapScript: nil
+                )
+            }
             let venvPython = (supportDir as NSString).appendingPathComponent("venv/bin/python")
             return LaunchPlan(
                 pythonExecutable: venvPython,
-                workingDirectory: embeddedBackend,
+                workingDirectory: supportDir,
                 configPath: embeddedConfig,
                 bootstrapScript: fileExists(setupScript) ? setupScript : nil
             )
@@ -164,6 +175,10 @@ public final class BrainLauncher {
         let port = wsURL.port ?? 8790
 
         do {
+            try FileManager.default.createDirectory(
+                at: URL(fileURLWithPath: plan.workingDirectory, isDirectory: true),
+                withIntermediateDirectories: true
+            )
             try FileManager.default.createDirectory(at: Self.logDirectoryURL, withIntermediateDirectories: true)
             let logURL = Self.brainLogURL
             if !FileManager.default.fileExists(atPath: logURL.path) {
@@ -176,7 +191,7 @@ public final class BrainLauncher {
             proc.executableURL = URL(fileURLWithPath: plan.pythonExecutable)
             proc.currentDirectoryURL = URL(fileURLWithPath: plan.workingDirectory)
             proc.arguments = [
-                "-m", "skydive_agent.cli", "serve",
+                "-B", "-m", "skydive_agent.cli", "serve",
                 "--config", plan.configPath,
                 "--host", host,
                 "--port", String(port),
@@ -185,6 +200,12 @@ public final class BrainLauncher {
             let basePath = env["PATH"] ?? "/usr/bin:/bin"
             env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:\(basePath)"
             env["PYTHONUNBUFFERED"] = "1"
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            env["PYTHONUTF8"] = "1"
+            env["PYTHONIOENCODING"] = "utf-8"
+            if (env["LANG"] ?? "").isEmpty {
+                env["LANG"] = "en_US.UTF-8"
+            }
             for (k, v) in extraEnv where !v.isEmpty {
                 env[k] = v
             }

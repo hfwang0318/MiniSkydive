@@ -154,13 +154,19 @@ public final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelega
 
     public private(set) var latestFrameSize: CGSize = .zero
     public private(set) var activeDisplayId: CGDirectDisplayID = CGMainDisplayID()
+    public private(set) var isCapturing: Bool = false
+    public private(set) var permissionDenied: Bool = false
 
     private let sampleQueue = DispatchQueue(label: "ai.miniskydive.capture", qos: .userInitiated)
     private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
     private let diffEstimator = FrameDiffEstimator()
 
     private var stream: SCStream?
+    private var currentFilter: SCContentFilter?
+    private var currentConfiguration: SCStreamConfiguration?
+    private var sequenceLock = NSLock()
     private var sequence: UInt32 = 0
+    private var hasEmittedFirstFrame: Bool = false
     private var includeOwnWindows: Bool = false
     private var maxEdge: Int = 1280
     private var jpegQuality: CGFloat = 0.58
@@ -188,14 +194,34 @@ public final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelega
         }
     }
 
+    public static func preferredActiveDisplayID() -> CGDirectDisplayID {
+        let screens = NSScreen.screens
+        if !screens.isEmpty {
+            let mouse = NSEvent.mouseLocation
+            if let underMouse = screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }),
+               let num = (underMouse.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value {
+                return CGDirectDisplayID(num)
+            }
+            if let mainScreen = NSScreen.main,
+               let num = (mainScreen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value {
+                return CGDirectDisplayID(num)
+            }
+        }
+        return CGMainDisplayID()
+    }
+
     public func start(includeOwnWindows: Bool = false) async {
         self.includeOwnWindows = includeOwnWindows
         await stop()
 
+        let preferredId = await MainActor.run { Self.preferredActiveDisplayID() }
         do {
             let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
             let mainId = CGMainDisplayID()
-            guard let display = content.displays.first(where: { $0.displayID == mainId }) ?? content.displays.first else {
+            guard let display = content.displays.first(where: { $0.displayID == preferredId })
+                ?? content.displays.first(where: { $0.displayID == mainId })
+                ?? content.displays.first else {
+                isCapturing = false
                 onError?("No active display available for capture")
                 return
             }
@@ -222,19 +248,73 @@ public final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelega
             cfg.showsCursor = true
 
             diffEstimator.reset()
+            self.hasEmittedFirstFrame = false
             let scStream = SCStream(filter: filter, configuration: cfg, delegate: self)
             try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: sampleQueue)
             try await scStream.startCapture()
             self.stream = scStream
+            self.currentFilter = filter
+            self.currentConfiguration = cfg
+            self.isCapturing = true
+            self.permissionDenied = false
         } catch {
+            self.isCapturing = false
+            let nsErr = error as NSError
+            if nsErr.code == -3801 || !CGPreflightScreenCaptureAccess() {
+                self.permissionDenied = true
+            }
             onError?("Screen capture start failed: \(error.localizedDescription)")
         }
     }
 
     public func stop() async {
+        isCapturing = false
         guard let existing = stream else { return }
         stream = nil
+        currentFilter = nil
+        currentConfiguration = nil
         try? await existing.stopCapture()
+    }
+
+    private func nextSequence() -> UInt32 {
+        sequenceLock.lock()
+        defer { sequenceLock.unlock() }
+        sequence &+= 1
+        return sequence
+    }
+
+    /// Capture a single up-to-date screenshot on demand.
+    ///
+    /// The streaming path is throttled and change-gated (and may not emit at all while a frozen frame is
+    /// static), which can leave post-action verification with a stale pre-action frame. This pull path
+    /// always captures the current display so the runtime can confirm an action's real visual result.
+    public func captureFreshFrame() async -> (Data, CapturedFrameMeta)? {
+        let preferredId = await MainActor.run { Self.preferredActiveDisplayID() }
+        if !isCapturing || preferredId != activeDisplayId {
+            await start(includeOwnWindows: includeOwnWindows)
+        }
+        guard let filter = currentFilter, let cfg = currentConfiguration else { return nil }
+        let image: CGImage
+        do {
+            image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+        } catch {
+            onError?("On-demand screen capture failed: \(error.localizedDescription)")
+            return nil
+        }
+        let w = image.width
+        let h = image.height
+        guard w > 0, h > 0, let jpegData = Self.encodeJPEG(image, quality: jpegQuality) else { return nil }
+        let seq = nextSequence()
+        latestFrameSize = CGSize(width: w, height: h)
+        let meta = CapturedFrameMeta(
+            sequence: seq,
+            displayId: Int(activeDisplayId),
+            width: w,
+            height: h,
+            changedRect: [0, 0, 0, 0],
+            changeRatio: 0.0
+        )
+        return (jpegData, meta)
     }
 
     public static func scaledDimensions(width: Int, height: Int, maxEdge: Int) -> (Int, Int) {
@@ -273,7 +353,7 @@ public final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelega
         let metrics = diffEstimator.changedMetrics(for: cgImage, frameWidth: w, frameHeight: h)
 
         // Always emit the first frame; afterwards emit on genuine visual change (>=0.4% tiles) or 2.0s heartbeat
-        let isFirst = (sequence == 0)
+        let isFirst = !hasEmittedFirstFrame
         let hasChange = metrics.ratio >= 0.004
         if !isFirst && !hasChange && (now - lastEmitTime) < 2.0 {
             return
@@ -281,11 +361,12 @@ public final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelega
 
         guard let jpegData = Self.encodeJPEG(cgImage, quality: jpegQuality) else { return }
         lastEmitTime = now
-        sequence &+= 1
+        hasEmittedFirstFrame = true
+        let seq = nextSequence()
         latestFrameSize = CGSize(width: w, height: h)
 
         let meta = CapturedFrameMeta(
-            sequence: sequence,
+            sequence: seq,
             displayId: Int(activeDisplayId),
             width: w,
             height: h,

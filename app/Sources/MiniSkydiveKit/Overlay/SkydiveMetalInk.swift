@@ -38,12 +38,12 @@ private struct Brush {
         self.marker = marker
     }
 
-    func radius(speed: Float, distance: Float, total: Float? = nil) -> Float {
+    func radius(speed: Float, distance: Float, total: Float? = nil, closed: Bool = false) -> Float {
         let undulation = sin(0.052 * distance) + 0.5 * sin(0.121 * distance)
         if marker { return diameter * (0.5 + 0.007 * undulation) }
-        var taper = distance / max(2, diameter * 2)
+        var taper: Float = closed ? 1 : distance / max(2, diameter * 2)
         var belly: Float = 1
-        if let length = total {
+        if !closed, let length = total {
             if length < 1 { return 0.5 * diameter }
             let head = min(length * 0.24, max(diameter * 2.6, length * 0.06))
             let tail = min(length * 0.30, max(diameter * 3.6, length * 0.10))
@@ -96,6 +96,7 @@ private struct ArcPath {
         var distance: Float
     }
     var samples: [Sample]
+    let isClosed: Bool
     var length: Float { samples.last?.distance ?? 0 }
 
     init(_ points: [CGPoint], diameter: Float) {
@@ -108,6 +109,7 @@ private struct ArcPath {
         samples = [Sample(p: last, distance: 0)]
         let end = knots.count - 1
         let loop = end > 2 && simd_distance(knots[0], knots[end]) < 0.01
+        self.isClosed = loop
         for i in 0..<end {
             let b = knots[i], c = knots[i + 1]
             let a = i > 0 ? knots[i - 1] : (loop ? knots[end - 1] : 2 * b - c)
@@ -159,7 +161,7 @@ private final class InkPacing {
         } else {
             flight = nil
         }
-        radius = brush.radius(speed: 0, distance: 0, total: path.length)
+        radius = brush.radius(speed: 0, distance: 0, total: path.length, closed: path.isClosed)
     }
 
     func advance(_ progress: Float, into dabs: inout [Dab]) {
@@ -177,7 +179,7 @@ private final class InkPacing {
             let f = min(1, (target - travel) / max(0.00001, end.distance - travel))
             let point = tip + (end.p - tip) * f
             let distance = min(end.distance, target)
-            let r = brush.radius(speed: speed, distance: distance, total: path.length)
+            let r = brush.radius(speed: speed, distance: distance, total: path.length, closed: path.isClosed)
             dabs.append(Dab(tip, point, radius, r))
             tip = point
             radius = r
@@ -596,6 +598,7 @@ final class MetalInkCanvas: MTKView {
     private var start: Double = 0
     private var cursor = InkCursor()
     private var dissolveEnd: Double?
+    private var dissolveDuration: Double = 0.65
     private var pulseStart: Double?
 
     // The two paint textures are flattened. Retain geometry, not a full-screen
@@ -677,7 +680,10 @@ final class MetalInkCanvas: MTKView {
         cursor = InkCursor()
         // Freeze the existing textures (including any unfinished stroke).
         // New input accumulates separately until the old image is gone.
-        if dissolveEnd == nil { dissolveEnd = CACurrentMediaTime() + 0.65 }
+        if dissolveEnd == nil {
+            dissolveDuration = 0.65
+            dissolveEnd = CACurrentMediaTime() + dissolveDuration
+        }
         isPaused = false
     }
 
@@ -716,7 +722,18 @@ final class MetalInkCanvas: MTKView {
 
     private func repaintIfExpired(_ now: Double, in cmd: MTLCommandBuffer) {
         guard now >= nextExpiry else { return }
-        dry.removeAll { $0.expiry <= now }
+        let remaining = dry.filter { $0.expiry > now }
+        if remaining.isEmpty && wet == nil && pending.isEmpty && hand == nil {
+            // Gently dissolve the completed drawing away instead of snapping it off abruptly.
+            dry.removeAll()
+            nextExpiry = .infinity
+            if dissolveEnd == nil {
+                dissolveDuration = 1.5
+                dissolveEnd = now + dissolveDuration
+            }
+            return
+        }
+        dry = remaining
         nextExpiry = .infinity
         surface.needsReset = true
         surface.resetIfNeeded(cmd)
@@ -740,7 +757,11 @@ final class MetalInkCanvas: MTKView {
         surface.finish(cmd)
         if let ttlMs, ttlMs > 0 {
             paint.expiry = now + Double(ttlMs) / 1000
-            nextExpiry = min(nextExpiry, paint.expiry)
+            // Keep multi-stroke drawings intact until the last stroke expires, then dissolve smoothly together.
+            for idx in dry.indices where dry[idx].expiry.isFinite && dry[idx].expiry < paint.expiry {
+                dry[idx].expiry = paint.expiry
+            }
+            nextExpiry = dry.reduce(paint.expiry) { min($0, $1.expiry) }
         }
         dry.append(paint)
         wet = nil
@@ -804,7 +825,7 @@ final class MetalInkCanvas: MTKView {
         }
         surface.resetIfNeeded(cmd)
         if dissolveEnd == nil { advance(now, in: cmd) }
-        let fade = dissolveEnd.map { 1 - Float(($0 - now) / 0.65) } ?? 0
+        let fade = dissolveEnd.map { 1 - Float(($0 - now) / max(0.05, dissolveDuration)) } ?? 0
         if let pulse = pulseStart, now > pulse + 2.1 { pulseStart = nil }
         let shine = pulseStart.map { Float((now - $0) / 1.22) } ?? -1
         let trail = cursor.uniforms(at: now)
