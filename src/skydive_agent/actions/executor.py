@@ -236,6 +236,31 @@ class MacOSExecutor:
         self.app_open_wait_ms = app_open_wait_ms
         self.coord_space = coord_space
 
+    def _pointer_landing(
+        self, cmd: ActionCommand, frame: ScreenFrame | None
+    ) -> tuple[tuple[float, float] | None, tuple[float, float] | None]:
+        """Return the logical display point (and normalized frame point) that Quartz will post."""
+        verb = cmd.verb.lower()
+        args = cmd.args
+        if verb in ("click", "right_click", "double_click", "move", "scroll"):
+            if "x" not in args or "y" not in args:
+                return None, None
+            x, y = args["x"], args["y"]
+        elif verb == "drag":
+            if "x2" not in args or "y2" not in args:
+                return None, None
+            x, y = args["x2"], args["y2"]
+        else:
+            return None, None
+        bounds = get_macos_logical_bounds()
+        ox, oy, lw, lh = bounds
+        if lw <= 0 or lh <= 0:
+            return None, None
+        px, py = coords_to_logical(x, y, frame=frame, bounds=bounds, coord_space=self.coord_space)
+        nx = min(max(0.0, (px - ox) / lw), 1.0)
+        ny = min(max(0.0, (py - oy) / lh), 1.0)
+        return (float(px), float(py)), (nx, ny)
+
     async def execute(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
         t0 = time.perf_counter()
         verb = cmd.verb.lower()
@@ -273,7 +298,15 @@ class MacOSExecutor:
                 )
 
             await asyncio.to_thread(self._exec_quartz_sync, verb, cmd.args, frame)
-            return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0, simulated=False)
+            actual_point, actual_norm = self._pointer_landing(cmd, frame)
+            return ActionResult(
+                command=cmd,
+                ok=True,
+                elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                simulated=False,
+                actual_point=actual_point,
+                actual_point_norm=actual_norm,
+            )
         except Exception as exc:
             return ActionResult(
                 command=cmd,

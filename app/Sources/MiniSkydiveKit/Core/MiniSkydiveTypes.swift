@@ -189,11 +189,26 @@ public struct CommandOutcome: Equatable, Sendable {
     public let cmdId: String
     public let ok: Bool
     public let error: String?
+    /// Global logical display point where the pointer action was actually posted (nil for non-pointer actions).
+    public let actualPoint: CGPoint?
+    /// `actualPoint` normalized to 0..1 within the captured display frame, for screenshot annotation.
+    public let actualNormalized: CGPoint?
+    public let actualDisplayId: Int?
 
-    public init(cmdId: String, ok: Bool, error: String? = nil) {
+    public init(
+        cmdId: String,
+        ok: Bool,
+        error: String? = nil,
+        actualPoint: CGPoint? = nil,
+        actualNormalized: CGPoint? = nil,
+        actualDisplayId: Int? = nil
+    ) {
         self.cmdId = cmdId
         self.ok = ok
         self.error = error
+        self.actualPoint = actualPoint
+        self.actualNormalized = actualNormalized
+        self.actualDisplayId = actualDisplayId
     }
 }
 

@@ -57,9 +57,14 @@ class ActionResult:
     elapsed_ms: float = 0.0
     simulated: bool = False
     finished_at: float = field(default_factory=time.time)
+    # Actual pointer landing reported by the executor: global logical display point (x, y)
+    # and the same point normalized to 0..1 within the captured screenshot frame (nx, ny).
+    actual_point: tuple[float, float] | None = None
+    actual_point_norm: tuple[float, float] | None = None
+    actual_display_id: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "raw": self.command.raw,
             "verb": self.command.verb,
             "args": self.command.args,
@@ -69,6 +74,18 @@ class ActionResult:
             "simulated": self.simulated,
             "ts": format_ts(self.finished_at),
         }
+        if self.actual_point is not None or self.actual_point_norm is not None or self.actual_display_id is not None:
+            point: dict[str, Any] = {}
+            if self.actual_point is not None:
+                point["x"] = round(self.actual_point[0], 2)
+                point["y"] = round(self.actual_point[1], 2)
+            if self.actual_point_norm is not None:
+                point["nx"] = round(self.actual_point_norm[0], 6)
+                point["ny"] = round(self.actual_point_norm[1], 6)
+            if self.actual_display_id is not None:
+                point["display"] = self.actual_display_id
+            out["actual_point"] = point
+        return out
 
 
 class ReflectionDecision(BaseModel):

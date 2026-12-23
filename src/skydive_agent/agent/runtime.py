@@ -151,29 +151,45 @@ class SkyDiveRuntime:
         return self._state == "idle" and (self._active_task is None or self._active_task.done())
 
     @staticmethod
+    def _last_pointer_result(step_results: list[ActionResult]) -> ActionResult | None:
+        for r in reversed(step_results):
+            v = r.command.verb.lower()
+            a = r.command.args
+            if v in ("click", "double_click", "right_click", "move", "scroll") and "x" in a and "y" in a:
+                return r
+            if v == "drag" and "x2" in a and "y2" in a:
+                return r
+        return None
+
+    @staticmethod
     def _annotate_pointer_marker(
         frame: ScreenFrame | None,
         step_results: list[ActionResult],
         *,
         coord_space: str = "pixel",
     ) -> tuple[ScreenFrame | None, tuple[int, int] | None]:
-        """Draw a crisp red crosshair at the last pointer target and mirror desktop overlay ink strokes
+        """Draw a crisp red crosshair at the actual landing point reported by the executor (falling
+        back to the requested target for legacy/local results) and mirror desktop overlay ink strokes
         so closed-loop verification sees `OverlayPanel` drawings excluded from ScreenCaptureKit."""
         if frame is None:
             return None, None
-        pt: tuple[int, int] | None = None
-        for r in reversed(step_results):
-            v = r.command.verb.lower()
-            a = r.command.args
-            if v in ("click", "double_click", "right_click", "move", "scroll") and "x" in a and "y" in a:
-                pt = (int(a["x"]), int(a["y"]))
-                break
-            if v == "drag" and "x2" in a and "y2" in a:
-                pt = (int(a["x2"]), int(a["y2"]))
-                break
+        last_pointer = SkyDiveRuntime._last_pointer_result(step_results)
+        pt: tuple[float, float] | None = None
+        actual_norm: tuple[float, float] | None = None
+        if last_pointer is not None:
+            a = last_pointer.command.args
+            if last_pointer.command.verb.lower() == "drag":
+                pt = (float(a["x2"]), float(a["y2"]))
+            else:
+                pt = (float(a["x"]), float(a["y"]))
+            if last_pointer.actual_point_norm is not None:
+                actual_norm = last_pointer.actual_point_norm
         ink_cmds = [r.command for r in step_results if r.ok and r.command.verb.lower() in ("circle", "ellipse", "stroke")]
-        if pt is None and not ink_cmds:
+        if pt is None and actual_norm is None and not ink_cmds:
             return frame, None
+        marker_pt: tuple[int, int] | None = (
+            (int(round(pt[0])), int(round(pt[1]))) if pt is not None else None
+        )
         try:
             with Image.open(io.BytesIO(frame.jpeg_bytes)) as raw_im:
                 im = raw_im.convert("RGB")
@@ -222,8 +238,19 @@ class SkyDiveRuntime:
                             col = (46, 209, 122) if dy > max(40.0, dx * 1.1) else (56, 189, 248)
                             draw.line(smooth, fill=col, width=5)
 
-                if pt is not None:
-                    cx_i, cy_i = int(round(_map_xy(pt[0], pt[1])[0])), int(round(_map_xy(pt[0], pt[1])[1]))
+                if actual_norm is not None:
+                    nx = max(0.0, min(1.0, float(actual_norm[0])))
+                    ny = max(0.0, min(1.0, float(actual_norm[1])))
+                    cx_i = int(round(nx * max(1, w - 1)))
+                    cy_i = int(round(ny * max(1, h - 1)))
+                    if coord_space == "pixel":
+                        marker_pt = (cx_i, cy_i)
+                    else:
+                        marker_pt = (int(round(nx * 1000.0)), int(round(ny * 1000.0)))
+                elif pt is not None:
+                    cx_i = int(round(_map_xy(pt[0], pt[1])[0]))
+                    cy_i = int(round(_map_xy(pt[0], pt[1])[1]))
+                if marker_pt is not None:
                     rad = 14
                     draw.ellipse((cx_i - rad - 1, cy_i - rad - 1, cx_i + rad + 1, cy_i + rad + 1), outline=(255, 255, 255), width=2)
                     draw.ellipse((cx_i - rad, cy_i - rad, cx_i + rad, cy_i + rad), outline=(255, 32, 32), width=3)
@@ -239,9 +266,9 @@ class SkyDiveRuntime:
                     seq=frame.seq,
                     ts=frame.ts,
                     mime_type="image/jpeg",
-                ), pt
+                ), marker_pt
         except Exception:
-            return frame, pt
+            return frame, marker_pt
 
     @staticmethod
     def _downscale_frame(frame: ScreenFrame, max_edge: int, jpeg_quality: int = 65) -> ScreenFrame:
@@ -1503,7 +1530,14 @@ class SkyDiveRuntime:
                         f"{r.command.raw} -> {'OK' if r.ok else f'ERR({r.error})'}" for r in step_results
                     )
                     if marker_pt is not None:
-                        summary += f" (red crosshair marks exact landing point {marker_pt[0]}, {marker_pt[1]})"
+                        last_pointer = self._last_pointer_result(step_results)
+                        if last_pointer is not None and last_pointer.actual_point_norm is not None:
+                            summary += f" (red crosshair marks actual landing point {marker_pt[0]}, {marker_pt[1]})"
+                        else:
+                            summary += (
+                                f" (red crosshair marks requested target {marker_pt[0]}, {marker_pt[1]}; "
+                                "actual landing point unavailable for this screenshot)"
+                            )
                     pending_fast_summary = summary
                     from_reflect = False
                     all_steps.append({

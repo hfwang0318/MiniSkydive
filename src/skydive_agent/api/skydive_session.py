@@ -97,6 +97,40 @@ def _pixel(value: float, size: int, coord_space: str) -> int:
     return max(0, min(size - 1, round(px)))
 
 
+def _parse_actual_point(
+    reply: dict[str, Any] | None,
+) -> tuple[tuple[float, float] | None, tuple[float, float] | None, int | None]:
+    """Parse `actual_point` from a `computer.command.results` entry.
+
+    Returns `(display_xy, normalized_xy, display_id)`; any malformed/missing field becomes None
+    so callers can fall back to the requested coordinate.
+    """
+    if not isinstance(reply, dict):
+        return None, None, None
+    raw = reply.get("actual_point")
+    if not isinstance(raw, dict):
+        return None, None, None
+
+    def _num(key: str) -> float | None:
+        value = raw.get(key)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        number = float(value)
+        return number if math.isfinite(number) else None
+
+    x, y = _num("x"), _num("y")
+    nx, ny = _num("nx"), _num("ny")
+    display_raw = raw.get("display")
+    display = int(display_raw) if isinstance(display_raw, int) and not isinstance(display_raw, bool) else None
+    actual = (x, y) if x is not None and y is not None else None
+    normalized = (
+        (max(0.0, min(1.0, nx)), max(0.0, min(1.0, ny)))
+        if nx is not None and ny is not None
+        else None
+    )
+    return actual, normalized, display
+
+
 def _ink_payload(
     cmd: ActionCommand,
     frame: ScreenFrame | None,
@@ -457,6 +491,7 @@ class _SkydiveWireExecutor:
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         ok = bool(reply and reply.get("ok") is True)
         err = None if ok else ((reply or {}).get("error") or "no acknowledgement")
+        actual_point, actual_norm, actual_display = _parse_actual_point(reply)
         raw_exec_ms = (reply or {}).get("exec_ms")
         client_exec_ms = (
             round(float(raw_exec_ms), 1)
@@ -473,6 +508,11 @@ class _SkydiveWireExecutor:
             local_fb_ms = round((time.perf_counter() - t_fb0) * 1000.0, 1)
             ok = local_res.ok
             err = local_res.error
+            actual_point, actual_norm, actual_display = (
+                local_res.actual_point,
+                local_res.actual_point_norm,
+                local_res.actual_display_id,
+            )
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
         raw_ttft = getattr(self._session.runtime.llm, "last_ttft_ms", None)
@@ -503,6 +543,9 @@ class _SkydiveWireExecutor:
             error=err,
             elapsed_ms=elapsed_ms,
             simulated=(self._session.mode == "dry-run"),
+            actual_point=actual_point,
+            actual_point_norm=actual_norm,
+            actual_display_id=actual_display,
         )
 
 

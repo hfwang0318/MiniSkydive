@@ -83,6 +83,63 @@ struct MiniSkydiveKitTests {
         #expect(abs(pt.y - 478.0) < 0.01)
     }
 
+    @Test("Command results carry the actual landing point and normalized frame coordinates")
+    func actualLandingPointAndResultPayload() {
+        let bounds = CGRect(x: -100, y: 50, width: 1470, height: 956)
+        let displayed = QuartzActionExecutor.mapToDisplayPoint(
+            x: 735, y: 478,
+            frameSize: CGSize(width: 1470, height: 956),
+            displayBounds: bounds
+        )
+        #expect(abs(displayed.x - 635.0) < 0.01)
+        #expect(abs(displayed.y - 528.0) < 0.01)
+
+        let norm = QuartzActionExecutor.normalizedFramePoint(displayed, displayBounds: bounds)
+        #expect(norm != nil)
+        #expect(abs((norm?.x ?? -1) - 0.5) < 0.001)
+        #expect(abs((norm?.y ?? -1) - 0.5) < 0.001)
+
+        let clamped = QuartzActionExecutor.normalizedFramePoint(
+            CGPoint(x: -500, y: 5000), displayBounds: bounds
+        )
+        #expect(clamped == CGPoint(x: 0, y: 1))
+        #expect(QuartzActionExecutor.normalizedFramePoint(displayed, displayBounds: .zero) == nil)
+
+        // A downscaled capture frame (1280x828) must map back to the same normalized point in a
+        // different logical display size (1470x956); the runtime scales nx/ny onto the screenshot.
+        let retinaBounds = CGRect(x: 0, y: 0, width: 1470, height: 956)
+        let scaledPoint = QuartzActionExecutor.mapToDisplayPoint(
+            x: 640, y: 414,
+            frameSize: CGSize(width: 1280, height: 828),
+            displayBounds: retinaBounds
+        )
+        let scaledNorm = QuartzActionExecutor.normalizedFramePoint(scaledPoint, displayBounds: retinaBounds)
+        #expect(scaledNorm != nil)
+        #expect(abs((scaledNorm?.x ?? -1) - 0.5) < 0.001)
+        #expect(abs((scaledNorm?.y ?? -1) - 0.5) < 0.001)
+
+        let outcome = CommandOutcome(
+            cmdId: "c1",
+            ok: true,
+            actualPoint: displayed,
+            actualNormalized: norm,
+            actualDisplayId: 7
+        )
+        let entry = SkydiveSessionClient.commandResultEntry(for: outcome)
+        #expect(entry["cmd_id"] as? String == "c1")
+        #expect(entry["ok"] as? Bool == true)
+        let actual = entry["actual_point"] as? [String: Any]
+        #expect(actual != nil)
+        #expect(abs(((actual?["x"] as? Double) ?? -1) - 635.0) < 0.01)
+        #expect(abs(((actual?["y"] as? Double) ?? -1) - 528.0) < 0.01)
+        #expect(abs(((actual?["nx"] as? Double) ?? -1) - 0.5) < 0.001)
+        #expect(abs(((actual?["ny"] as? Double) ?? -1) - 0.5) < 0.001)
+        #expect(actual?["display"] as? Int == 7)
+
+        let plain = SkydiveSessionClient.commandResultEntry(for: CommandOutcome(cmdId: "c2", ok: true))
+        #expect(plain["actual_point"] == nil)
+    }
+
     @Test("FrameDiffEstimator detects localized visual change bounding rect")
     func frameDiffRectDetection() {
         let gridW = 16

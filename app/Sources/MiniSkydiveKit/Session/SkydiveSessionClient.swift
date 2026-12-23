@@ -572,9 +572,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
                         frameSize: frameSz,
                         displayId: dispId
                     )
-                    var entry: [String: Any] = ["cmd_id": outcome.cmdId, "ok": outcome.ok]
-                    if let err = outcome.error { entry["error"] = err }
-                    results.append(entry)
+                    results.append(Self.commandResultEntry(for: outcome))
                 }
                 self.sendJSON(type: "computer.command.results", data: ["results": results])
             }
@@ -587,6 +585,30 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
         default:
             break
         }
+    }
+
+    /// Serialize one executed command outcome for `computer.command.results`.
+    /// Pointer actions include `actual_point` with the global logical display point actually posted
+    /// plus normalized `nx`/`ny` (0..1 within the captured frame) so the runtime can draw the
+    /// confirmation crosshair at the real landing point rather than the requested coordinate.
+    static func commandResultEntry(for outcome: CommandOutcome) -> [String: Any] {
+        var entry: [String: Any] = ["cmd_id": outcome.cmdId, "ok": outcome.ok]
+        if let err = outcome.error { entry["error"] = err }
+        if let point = outcome.actualPoint {
+            var payload: [String: Any] = [
+                "x": Double(point.x),
+                "y": Double(point.y),
+            ]
+            if let norm = outcome.actualNormalized {
+                payload["nx"] = Double(norm.x)
+                payload["ny"] = Double(norm.y)
+            }
+            if let display = outcome.actualDisplayId {
+                payload["display"] = display
+            }
+            entry["actual_point"] = payload
+        }
+        return entry
     }
 
     private func notifyMain(_ block: @escaping (SkydiveSessionDelegate) -> Void) {

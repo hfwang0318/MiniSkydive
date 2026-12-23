@@ -111,6 +111,15 @@ public final class QuartzActionExecutor: @unchecked Sendable {
         )
     }
 
+    /// Inverse of `mapToDisplayPoint` for screenshot annotation: normalize a global logical display
+    /// point to 0..1 within the captured display frame.
+    public static func normalizedFramePoint(_ point: CGPoint, displayBounds: CGRect) -> CGPoint? {
+        guard displayBounds.width > 0, displayBounds.height > 0 else { return nil }
+        let nx = (point.x - displayBounds.origin.x) / displayBounds.width
+        let ny = (point.y - displayBounds.origin.y) / displayBounds.height
+        return CGPoint(x: min(max(0.0, nx), 1.0), y: min(max(0.0, ny), 1.0))
+    }
+
     public func execute(
         command: IncomingCommand,
         frameSize: CGSize,
@@ -136,21 +145,38 @@ public final class QuartzActionExecutor: @unchecked Sendable {
 
         let targetDisplay = command.displayId.map { CGDirectDisplayID($0) } ?? displayId
         let bounds = CGDisplayBounds(targetDisplay)
+        let captureBounds = CGDisplayBounds(displayId)
 
         return await withCheckedContinuation { cont in
             DispatchQueue.global(qos: .userInteractive).async {
-                let err = self.performQuartz(action: action, frameSize: frameSize, bounds: bounds)
-                cont.resume(returning: CommandOutcome(cmdId: command.cmdId, ok: err == nil, error: err))
+                let result = self.performQuartz(action: action, frameSize: frameSize, bounds: bounds)
+                let landed = result.error == nil ? result.landedPoint : nil
+                // Only normalize when the click landed on the display whose screenshot we annotate.
+                let normalized: CGPoint? = (landed != nil && targetDisplay == displayId)
+                    ? landed.flatMap { Self.normalizedFramePoint($0, displayBounds: captureBounds) }
+                    : nil
+                cont.resume(returning: CommandOutcome(
+                    cmdId: command.cmdId,
+                    ok: result.error == nil,
+                    error: result.error,
+                    actualPoint: landed,
+                    actualNormalized: normalized,
+                    actualDisplayId: landed == nil ? nil : Int(targetDisplay)
+                ))
             }
         }
     }
 
-    private func performQuartz(action: WireGUIAction, frameSize: CGSize, bounds: CGRect) -> String? {
+    private func performQuartz(
+        action: WireGUIAction,
+        frameSize: CGSize,
+        bounds: CGRect
+    ) -> (error: String?, landedPoint: CGPoint?) {
         switch action {
         case .move(let x, let y):
             let pt = Self.mapToDisplayPoint(x: x, y: y, frameSize: frameSize, displayBounds: bounds)
             postMouse(.mouseMoved, at: pt, button: .left)
-            return nil
+            return (nil, pt)
 
         case .click(let x, let y, let btn, let clicks):
             let pt = Self.mapToDisplayPoint(x: x, y: y, frameSize: frameSize, displayBounds: bounds)
@@ -169,7 +195,7 @@ public final class QuartzActionExecutor: @unchecked Sendable {
                 postMouse(upType, at: pt, button: cgBtn, clickState: Int64(clickIndex))
                 if clickIndex < clicks { usleep(45_000) }
             }
-            return nil
+            return (nil, pt)
 
         case .drag(let x1, let y1, let x2, let y2):
             let p1 = Self.mapToDisplayPoint(x: x1, y: y1, frameSize: frameSize, displayBounds: bounds)
@@ -186,7 +212,7 @@ public final class QuartzActionExecutor: @unchecked Sendable {
                 usleep(8_000)
             }
             postMouse(.leftMouseUp, at: p2, button: .left)
-            return nil
+            return (nil, p2)
 
         case .scroll(let x, let y, let dx, let dy):
             let pt = Self.mapToDisplayPoint(x: x, y: y, frameSize: frameSize, displayBounds: bounds)
@@ -196,7 +222,7 @@ public final class QuartzActionExecutor: @unchecked Sendable {
                 ev.setIntegerValueField(.eventSourceUserData, value: MiniSkydiveConstants.syntheticEventTag)
                 ev.post(tap: .cghidEventTap)
             }
-            return nil
+            return (nil, pt)
 
         case .typeText(let text):
             let utf16 = Array(text.utf16)
@@ -218,7 +244,7 @@ public final class QuartzActionExecutor: @unchecked Sendable {
                 offset = end
                 usleep(10_000)
             }
-            return nil
+            return (nil, nil)
 
         case .press(let keys):
             var flags: CGEventFlags = []
@@ -233,7 +259,7 @@ public final class QuartzActionExecutor: @unchecked Sendable {
                 }
             }
             guard let keyName = mainKey, let code = Self.keycodeMap[keyName] else {
-                return "unknown_key: \(keys.joined(separator: "+"))"
+                return ("unknown_key: \(keys.joined(separator: "+"))", nil)
             }
             if let down = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: true),
                let up = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: false) {
@@ -245,10 +271,10 @@ public final class QuartzActionExecutor: @unchecked Sendable {
                 usleep(20_000)
                 up.post(tap: .cghidEventTap)
             }
-            return nil
+            return (nil, nil)
 
         case .wait, .done:
-            return nil
+            return (nil, nil)
         }
     }
 
