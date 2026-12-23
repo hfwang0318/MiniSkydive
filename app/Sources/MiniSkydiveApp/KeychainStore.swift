@@ -1,5 +1,6 @@
 import Foundation
 import MiniSkydiveKit
+import Security
 
 /// Local user-private (`chmod 0600`) credential store for Vision LLM and ASR API keys.
 ///
@@ -8,6 +9,8 @@ import MiniSkydiveKit
 /// "MiniSkydive wants to access your keychain" password dialogs across updates.
 enum KeychainStore {
     private static let lock = NSLock()
+    private static let legacyService = "ai.miniskydive.app.credentials"
+    private static let legacyAccounts = ["vision_llm_api_key", "remote_asr_api_key"]
 
     private static var storeURL: URL {
         BrainLauncher.supportDirectoryURL.appendingPathComponent("credentials.json")
@@ -45,11 +48,39 @@ enum KeychainStore {
     }
 
     private static func readMapLocked() -> [String: String] {
-        guard let data = try? Data(contentsOf: storeURL),
-              let obj = try? JSONDecoder().decode([String: String].self, from: data) else {
-            return [:]
+        if let data = try? Data(contentsOf: storeURL),
+           let obj = try? JSONDecoder().decode([String: String].self, from: data) {
+            return obj
         }
-        return obj
+        // One-time migration from the legacy Login Keychain store used before credentials.json.
+        var migrated: [String: String] = [:]
+        for account in legacyAccounts {
+            if let secret = legacyKeychainSecret(account: account) {
+                migrated[account] = secret
+            }
+        }
+        if !migrated.isEmpty {
+            writeMapLocked(migrated)
+        }
+        return migrated
+    }
+
+    private static func legacyKeychainSecret(account: String) -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: legacyService,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var result: AnyObject?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data,
+              let val = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !val.isEmpty else {
+            return nil
+        }
+        return val
     }
 
     private static func writeMapLocked(_ dict: [String: String]) {

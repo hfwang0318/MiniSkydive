@@ -7,9 +7,13 @@ ROOT="$(cd .. && pwd)"
 CONFIG="${SKYDIVE_CONFIG:-release}"
 SIGN_ID="${SKYDIVE_SIGN_ID:-}"
 if [ -z "$SIGN_ID" ]; then
-  # Auto-use a local self-signed dev cert if present so macOS TCC preserves permissions across rebuilds
+  # Auto-use a local self-signed dev cert if present so macOS TCC preserves permissions across rebuilds.
+  # Otherwise fall back to a valid Apple Development identity: ad-hoc re-signing changes the
+  # designated requirement/CDHash, which resets macOS Screen Recording/Accessibility/Mic grants.
   if security find-identity -v -p codesigning 2>/dev/null | grep -q '"Skydive-Agent Dev"'; then
     SIGN_ID="Skydive-Agent Dev"
+  else
+    SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Apple Development: .*\)"/\1/p' | head -n 1)"
   fi
 fi
 OUT="build"
