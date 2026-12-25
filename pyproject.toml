@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "skydive-agent"
-version = "0.1.0"
+version = "0.2.1"
 description = "Skydive-Agent: 7x24 real-time voice & vision computer-use desktop agent with cross-app long-horizon memory"
 readme = "README.md"
 license = {file = "LICENSE"}

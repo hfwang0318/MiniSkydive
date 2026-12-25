@@ -177,6 +177,16 @@ public final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelega
         super.init()
     }
 
+    /// Update capture max-edge resolution (`640...3840`) and JPEG quality (`30...95`) from backend config.
+    public func updateCaptureQuality(maxEdge: Int, jpegQuality: Int) {
+        let clampedEdge = max(640, min(3840, maxEdge))
+        let clampedQ = CGFloat(max(30, min(95, jpegQuality))) / 100.0
+        sequenceLock.lock()
+        self.maxEdge = clampedEdge
+        self.jpegQuality = clampedQ
+        sequenceLock.unlock()
+    }
+
     public func currentDisplays() -> [DisplayDescriptor] {
         let screens = NSScreen.screens
         if screens.isEmpty {
@@ -293,14 +303,32 @@ public final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelega
         if !isCapturing || preferredId != activeDisplayId {
             await start(includeOwnWindows: includeOwnWindows)
         }
-        guard let filter = currentFilter, let cfg = currentConfiguration else { return nil }
         let image: CGImage
-        do {
-            image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
-        } catch {
-            onError?("On-demand screen capture failed: \(error.localizedDescription)")
+#if swift(>=5.9)
+        if #available(macOS 14.0, *) {
+            guard let filter = currentFilter, let cfg = currentConfiguration else { return nil }
+            do {
+                image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+            } catch {
+                onError?("On-demand screen capture failed: \(error.localizedDescription)")
+                return nil
+            }
+        } else {
+            // macOS 13 runtime on a newer toolchain: filtered ScreenCaptureKit fallback.
+            guard let cgImage = await captureFilteredFreshImage() else {
+                onError?("On-demand screen capture failed on display \(activeDisplayId)")
+                return nil
+            }
+            image = cgImage
+        }
+#else
+        // Swift < 5.9 / SDK < 14 has no SCScreenshotManager type at all.
+        guard let cgImage = await captureFilteredFreshImage() else {
+            onError?("On-demand screen capture failed on display \(activeDisplayId)")
             return nil
         }
+        image = cgImage
+#endif
         let w = image.width
         let h = image.height
         guard w > 0, h > 0, let jpegData = Self.encodeJPEG(image, quality: jpegQuality) else { return nil }
@@ -315,6 +343,16 @@ public final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelega
             changeRatio: 0.0
         )
         return (jpegData, meta)
+    }
+
+    /// Filtered ScreenCaptureKit one-shot capture for toolchains/runtimes without
+    /// `SCScreenshotManager` (macOS 13 / Swift 5.8). Uses the live stream's
+    /// `SCContentFilter` and configured dimensions, so the app-window visibility
+    /// opt-out (`includeOwnWindows`) and the streaming frame size budget are preserved.
+    private func captureFilteredFreshImage() async -> CGImage? {
+        guard let filter = currentFilter, let cfg = currentConfiguration else { return nil }
+        let capture = OneShotFilteredFrameCapture()
+        return await capture.capture(filter: filter, configuration: cfg)
     }
 
     public static func scaledDimensions(width: Int, height: Int, maxEdge: Int) -> (Int, Int) {
@@ -389,5 +427,94 @@ public final class ScreenCaptureEngine: NSObject, SCStreamOutput, SCStreamDelega
         CGImageDestinationAddImage(dest, image, opts)
         guard CGImageDestinationFinalize(dest) else { return nil }
         return data as Data
+    }
+}
+
+/// One-shot filtered ScreenCaptureKit frame grab used by `captureFreshFrame()`
+/// where `SCScreenshotManager` is unavailable (macOS 13 / Swift 5.8).
+private final class OneShotFilteredFrameCapture: NSObject, SCStreamOutput, SCStreamDelegate {
+    private let lock = NSLock()
+    private let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+    private var continuation: CheckedContinuation<CGImage?, Never>?
+    private var stream: SCStream?
+    private var timeoutWork: DispatchWorkItem?
+
+    func capture(filter: SCContentFilter, configuration: SCStreamConfiguration) async -> CGImage? {
+        await withCheckedContinuation { (continuation: CheckedContinuation<CGImage?, Never>) in
+            lock.lock()
+            self.continuation = continuation
+            lock.unlock()
+
+            let cfg = SCStreamConfiguration()
+            cfg.width = configuration.width
+            cfg.height = configuration.height
+            cfg.pixelFormat = configuration.pixelFormat
+            cfg.minimumFrameInterval = CMTime(value: 1, timescale: 15)
+            cfg.queueDepth = 1
+            cfg.showsCursor = configuration.showsCursor
+
+            do {
+                let scStream = SCStream(filter: filter, configuration: cfg, delegate: self)
+                let queue = DispatchQueue(label: "ai.miniskydive.freshframe", qos: .userInitiated)
+                try scStream.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
+                lock.lock()
+                stream = scStream
+                lock.unlock()
+
+                let work = DispatchWorkItem { [weak self] in self?.finish(nil) }
+                lock.lock()
+                timeoutWork = work
+                lock.unlock()
+                DispatchQueue.global().asyncAfter(deadline: .now() + 0.75, execute: work)
+
+                scStream.startCapture(completionHandler: { [weak self] error in
+                    if error != nil { self?.finish(nil) }
+                })
+            } catch {
+                finish(nil)
+            }
+        }
+    }
+
+    func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
+        guard type == .screen, sampleBuffer.isValid else { return }
+        if let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
+           let statusRaw = attachments.first?[.status] as? Int,
+           let status = SCFrameStatus(rawValue: statusRaw),
+           status != .complete {
+            return
+        }
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
+            finish(nil)
+            return
+        }
+        let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+        let rect = ciImage.extent
+        guard rect.width > 0, rect.height > 0, let image = ciContext.createCGImage(ciImage, from: rect) else {
+            finish(nil)
+            return
+        }
+        finish(image)
+    }
+
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        finish(nil)
+    }
+
+    private func finish(_ image: CGImage?) {
+        lock.lock()
+        let cont = continuation
+        continuation = nil
+        let scStream = stream
+        stream = nil
+        let work = timeoutWork
+        timeoutWork = nil
+        lock.unlock()
+
+        work?.cancel()
+        if let scStream {
+            scStream.stopCapture(completionHandler: nil)
+        }
+        cont?.resume(returning: image)
     }
 }

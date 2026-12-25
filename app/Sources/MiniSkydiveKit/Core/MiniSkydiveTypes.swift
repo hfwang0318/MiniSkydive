@@ -262,30 +262,42 @@ public struct InkDrawInstruction: Equatable, Sendable {
 }
 
 public struct BackendRuntimeConfig: Equatable, Sendable {
+    public var llmDialect: String
     public var llmBaseURL: String
     public var llmModel: String
     public var llmHasToken: Bool
+    public var virtualCursor: Bool
     public var asrMode: String
     public var asrEndpoint: String
     public var asrModel: String
     public var asrHasToken: Bool
+    public var captureMaxEdge: Int
+    public var captureJpegQuality: Int
 
     public init(
+        llmDialect: String = "deepseek",
         llmBaseURL: String = "",
         llmModel: String = "",
         llmHasToken: Bool = false,
+        virtualCursor: Bool = true,
         asrMode: String = "local",
         asrEndpoint: String = "https://api.siliconflow.cn/v1/audio/transcriptions",
         asrModel: String = "FunAudioLLM/SenseVoiceSmall",
-        asrHasToken: Bool = false
+        asrHasToken: Bool = false,
+        captureMaxEdge: Int = 1280,
+        captureJpegQuality: Int = 58
     ) {
+        self.llmDialect = llmDialect
         self.llmBaseURL = llmBaseURL
         self.llmModel = llmModel
         self.llmHasToken = llmHasToken
+        self.virtualCursor = virtualCursor
         self.asrMode = asrMode
         self.asrEndpoint = asrEndpoint
         self.asrModel = asrModel
         self.asrHasToken = asrHasToken
+        self.captureMaxEdge = captureMaxEdge
+        self.captureJpegQuality = captureJpegQuality
     }
 }
 

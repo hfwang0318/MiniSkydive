@@ -13,8 +13,13 @@ public protocol SkydiveSessionDelegate: AnyObject {
     func sessionDidReceiveInk(_ instruction: InkDrawInstruction)
     func sessionDidUpdateTask(_ task: TaskRecord)
     func sessionDidExecuteClick(atDisplayPoint point: CGPoint)
+    func sessionDidMoveVirtualCursor(atDisplayPoint point: CGPoint, verb: String)
     func sessionDidUpdateMicLevel(_ level: Float)
     func sessionDidReceiveError(code: String, message: String)
+}
+
+public extension SkydiveSessionDelegate {
+    func sessionDidMoveVirtualCursor(atDisplayPoint point: CGPoint, verb: String) {}
 }
 
 /// Clean-room WebSocket + HTTP client connecting MiniSkydive macOS UI, ScreenCaptureEngine,
@@ -135,14 +140,19 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
             }
             let llm = obj["llm"] as? [String: Any] ?? [:]
             let asr = obj["asr"] as? [String: Any] ?? [:]
+            let cap = obj["capture"] as? [String: Any] ?? [:]
             return BackendRuntimeConfig(
+                llmDialect: (llm["dialect"] as? String) ?? "deepseek",
                 llmBaseURL: (llm["base_url"] as? String) ?? (obj["url"] as? String) ?? "",
                 llmModel: (llm["model"] as? String) ?? (obj["model"] as? String) ?? "",
                 llmHasToken: (llm["has_api_key"] as? Bool) ?? (obj["has_token"] as? Bool) ?? false,
+                virtualCursor: (obj["virtual_cursor"] as? Bool) ?? true,
                 asrMode: (asr["mode"] as? String) ?? "local",
                 asrEndpoint: (asr["endpoint"] as? String) ?? "https://api.siliconflow.cn/v1/audio/transcriptions",
                 asrModel: (asr["model"] as? String) ?? "FunAudioLLM/SenseVoiceSmall",
-                asrHasToken: (asr["has_api_key"] as? Bool) ?? (obj["asr_has_token"] as? Bool) ?? false
+                asrHasToken: (asr["has_api_key"] as? Bool) ?? (obj["asr_has_token"] as? Bool) ?? false,
+                captureMaxEdge: (cap["max_edge"] as? Int) ?? 1280,
+                captureJpegQuality: (cap["jpeg_quality"] as? Int) ?? 58
             )
         } catch {
             return nil
@@ -151,10 +161,12 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
 
     public static func postRuntimeConfig(
         wsURL: URL,
+        llmDialect: String = "deepseek",
         llmBaseURL: String,
         llmModel: String,
         llmToken: String?,
         clearLLMToken: Bool,
+        virtualCursor: Bool = true,
         asrMode: String,
         asrEndpoint: String,
         asrModel: String,
@@ -163,8 +175,10 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
     ) async -> Result<BackendRuntimeConfig, Error> {
         let url = httpBaseURL(from: wsURL).appendingPathComponent("v1/config")
         var payload: [String: Any] = [
+            "dialect": llmDialect.trimmingCharacters(in: .whitespacesAndNewlines),
             "url": llmBaseURL.trimmingCharacters(in: .whitespacesAndNewlines),
             "model": llmModel.trimmingCharacters(in: .whitespacesAndNewlines),
+            "virtual_cursor": virtualCursor,
         ]
         if clearLLMToken {
             payload["token"] = ""
@@ -199,9 +213,11 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
                 return .success(fetched)
             }
             return .success(BackendRuntimeConfig(
+                llmDialect: llmDialect,
                 llmBaseURL: llmBaseURL,
                 llmModel: llmModel,
                 llmHasToken: !clearLLMToken && !(llmToken ?? "").isEmpty,
+                virtualCursor: virtualCursor,
                 asrMode: asrMode,
                 asrEndpoint: asrEndpoint,
                 asrModel: asrModel,
@@ -266,7 +282,7 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
             "mode": driveMode ? "drive" : "dry-run",
             "modes": ["drive", "dry-run"],
             "displays": displays,
-            "capabilities": ["fresh_frame"],
+            "capabilities": ["fresh_frame", "virtual_cursor"],
         ])
     }
 
@@ -499,6 +515,19 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
                 notifyMain { $0.sessionDidReceiveInk(instruction) }
             }
 
+        case "cursor.move":
+            if let nx = (d["nx"] as? NSNumber)?.doubleValue,
+               let ny = (d["ny"] as? NSNumber)?.doubleValue {
+                let dispId = (d["display"] as? NSNumber).map { CGDirectDisplayID($0.intValue) } ?? screenCapture.activeDisplayId
+                let bounds = CGDisplayBounds(dispId)
+                let pt = CGPoint(
+                    x: bounds.origin.x + CGFloat(min(max(0.0, nx), 1.0)) * bounds.width,
+                    y: bounds.origin.y + CGFloat(min(max(0.0, ny), 1.0)) * bounds.height
+                )
+                let verb = (d["verb"] as? String) ?? "move"
+                notifyMain { $0.sessionDidMoveVirtualCursor(atDisplayPoint: pt, verb: verb) }
+            }
+
         case "task.updated":
             guard let tid = d["task_id"] as? String else { return }
             let record = TaskRecord(
@@ -552,19 +581,28 @@ public final class SkydiveSessionClient: NSObject, URLSessionWebSocketDelegate {
                     let frameSz = self.screenCapture.latestFrameSize
                     let dispId = self.screenCapture.activeDisplayId
                     if let parsed = QuartzActionExecutor.parse(line: cmd.line) {
-                        let clickPt: CGPoint? = {
-                            let bounds = CGDisplayBounds(cmd.displayId.map { CGDirectDisplayID($0) } ?? dispId)
+                        let bounds = CGDisplayBounds(cmd.displayId.map { CGDirectDisplayID($0) } ?? dispId)
+                        let pointerInfo: (pt: CGPoint, isClick: Bool, verb: String)? = {
                             switch parsed {
+                            case .move(let x, let y):
+                                return (QuartzActionExecutor.mapToDisplayPoint(x: x, y: y, frameSize: frameSz, displayBounds: bounds), false, "move")
                             case .click(let x, let y, _, _):
-                                return QuartzActionExecutor.mapToDisplayPoint(x: x, y: y, frameSize: frameSz, displayBounds: bounds)
+                                return (QuartzActionExecutor.mapToDisplayPoint(x: x, y: y, frameSize: frameSz, displayBounds: bounds), true, "click")
                             case .drag(let x1, let y1, _, _):
-                                return QuartzActionExecutor.mapToDisplayPoint(x: x1, y: y1, frameSize: frameSz, displayBounds: bounds)
+                                return (QuartzActionExecutor.mapToDisplayPoint(x: x1, y: y1, frameSize: frameSz, displayBounds: bounds), true, "drag")
+                            case .scroll(let x, let y, _, _):
+                                return (QuartzActionExecutor.mapToDisplayPoint(x: x, y: y, frameSize: frameSz, displayBounds: bounds), false, "scroll")
                             default:
                                 return nil
                             }
                         }()
-                        if let clickPt {
-                            self.notifyMain { $0.sessionDidExecuteClick(atDisplayPoint: clickPt) }
+                        if let info = pointerInfo {
+                            self.notifyMain {
+                                $0.sessionDidMoveVirtualCursor(atDisplayPoint: info.pt, verb: info.verb)
+                                if info.isClick {
+                                    $0.sessionDidExecuteClick(atDisplayPoint: info.pt)
+                                }
+                            }
                         }
                     }
                     let outcome = await self.executor.execute(

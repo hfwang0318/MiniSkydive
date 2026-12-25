@@ -130,7 +130,7 @@ struct FloatingCompanionView: View {
             GeometryReader { geo in
                 Color.clear
                     .onAppear { onHeightChange(geo.size.height) }
-                    .onChange(of: geo.size.height) { _, h in onHeightChange(h) }
+                    .onChange(of: geo.size.height) { h in onHeightChange(h) }
             }
         )
         .animation(.spring(response: 0.24, dampingFraction: 0.86), value: drawer)

@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SkyDive-Arena</title>
+<link rel="icon" type="image/png" href="assets/logo.png">
+<link rel="stylesheet" href="arena.css">
+<link rel="stylesheet" href="symbols.css">
+<link rel="stylesheet" href="prep.css">
+<link rel="stylesheet" href="desk/desk.css">
+<link rel="stylesheet" href="games/robot.css">
+<body>
+<header class="top"><button id="home" aria-label="SkyDive-Arena"><img class="logo" width="30" height="30" alt="" src="assets/logo.png"><span id="wordmark">SkyDive-<b>Arena</b></span></button>
+<div class="tools"><button hidden id="backHome"></button><button hidden id="btnRecords"></button><button hidden id="btnSound"></button><button id="lang"></button><button id="gear"><svg height="21" width="21" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"><path d="M4 6h16M4 12h16M4 18h16"/><g fill="#172033"><circle cx="9" cy="6" r="2.4"/><circle cx="15" cy="12" r="2.4"/><circle cx="8" cy="18" r="2.4"/></g></svg></button><button id="exit" hidden></button></div></header>
+<main id="app"></main>
+<dialog id="settings"></dialog>
+<script src="voice/zh.js"></script>
+<script src="voice/en.js"></script>
+<script src="art.js"></script>
+<script src="arena.js"></script>
+<script src="games/penguin.js"></script><script src="games/that.js"></script><script src="games/chorus.js"></script><script src="games/foley.js"></script><script src="games/stop.js"></script><script src="games/studio.js"></script><script src="games/courier.js"></script><script src="games/festival.js"></script><script src="games/duet.js"></script>
+<script src="desk/sheet.js"></script>
+<script src="games/desk.js"></script>
+<script src="games/mask.js"></script>
+<script src="robot/three.min.js"></script>
+<script src="robot/mujoco-bundle.js"></script>
+<script src="robot/scene.js"></script>
+<script src="robot/simulation.js"></script>
+<script src="games/robot.js"></script>
+<script>Arena.open()</script>
+</body></html>

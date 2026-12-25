@@ -3,7 +3,7 @@
 Zero Electron / zero heavy Qt dependency — runs directly on standard Python (`tkinter` + Win32 `ctypes` + `websockets` + `sounddevice`):
   - Full-screen click-through topmost overlay (`WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST`)
     for on-screen ink (`pen`, `marker`, `label`, `caption`, `clear`) with automatic smooth expiry
-  - Draggable bottom-center dark floating bar (`Listening` / `Working` / `Paused`, Live Mic, Text bar, `Stop`)
+  - Draggable bottom-center adaptive floating bar (`Listening` / `Working` / `Paused`, Live Mic, Text bar, `Stop`)
   - Full `/v1/session` protocol client: 24 kHz live microphone streaming, change-gated screen streaming,
     on-demand `media.frame.request` (`fresh_frame`), and Win32 `SendInput` command execution
 """
@@ -23,6 +23,7 @@ import threading
 import time
 import urllib.request
 import webbrowser
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -35,9 +36,23 @@ from skydive_agent.actions.windows_executor import (
     capture_windows_screen,
     enable_windows_dpi_awareness,
     get_windows_primary_bounds,
+    is_windows_admin_or_high_integrity,
+    relaunch_windows_as_admin,
 )
 from skydive_agent.api.skydive_session import resample_pcm16
 from skydive_agent.types import ScreenFrame
+
+if __package__:
+    from .ui_components import RichWindowsUIMixin
+    from .ui_i18n import resolve_language, tr
+    from .ui_theme import is_rich_tk
+else:
+    _WIN_DIR = str(Path(__file__).resolve().parent)
+    if _WIN_DIR not in sys.path:
+        sys.path.insert(0, _WIN_DIR)
+    from ui_components import RichWindowsUIMixin
+    from ui_i18n import resolve_language, tr
+    from ui_theme import is_rich_tk
 
 MEDIA_HEADER = struct.Struct(">BdI")
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -171,7 +186,7 @@ def _resolve_hex_color(name: str | None, default: str = "#FF685C") -> str:
 
 
 def _make_win32_click_through(hwnd: int) -> None:
-    """Apply `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` to an overlay HWND."""
+    """Apply `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` + colorkey + capture exclusion."""
     if sys.platform != "win32" or not hwnd:
         return
     GWL_EXSTYLE = -20
@@ -179,6 +194,8 @@ def _make_win32_click_through(hwnd: int) -> None:
     WS_EX_TRANSPARENT = 0x00000020
     WS_EX_TOOLWINDOW = 0x00000080
     WS_EX_NOACTIVATE = 0x08000000
+    LWA_COLORKEY = 0x00000001
+    WDA_EXCLUDEFROMCAPTURE = 0x00000011
     user32 = ctypes.windll.user32  # type: ignore[attr-defined]
     style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
     user32.SetWindowLongW(
@@ -186,9 +203,152 @@ def _make_win32_click_through(hwnd: int) -> None:
         GWL_EXSTYLE,
         style | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
     )
+    # Reinforce BGR colorkey for TRANSPARENT_KEY="#010203" -> 0x00030201
+    if hasattr(user32, "SetLayeredWindowAttributes"):
+        try:
+            user32.SetLayeredWindowAttributes(hwnd, 0x00030201, 255, LWA_COLORKEY)
+        except Exception:
+            pass
+    # Exclude HUD ink & Virtual AI Cursor from screen capture on Win10 2004+ / Win11 so VLM never sees its own cursor badge
+    if hasattr(user32, "SetWindowDisplayAffinity"):
+        try:
+            user32.SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
+        except Exception:
+            pass
 
 
-class MiniSkydiveWindowsClient:
+class _XRectangle(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_short),
+        ("y", ctypes.c_short),
+        ("width", ctypes.c_ushort),
+        ("height", ctypes.c_ushort),
+    ]
+
+
+def _collect_x11_window_chain(x11: Any, dpy: int, win_id: int) -> list[int]:
+    x11.XQueryTree.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_ulong,
+        ctypes.POINTER(ctypes.c_ulong),
+        ctypes.POINTER(ctypes.c_ulong),
+        ctypes.POINTER(ctypes.POINTER(ctypes.c_ulong)),
+        ctypes.POINTER(ctypes.c_uint),
+    ]
+    x11.XQueryTree.restype = ctypes.c_int
+    x11.XFree.argtypes = [ctypes.c_void_p]
+    chain = [int(win_id)]
+    cur = int(win_id)
+    for _ in range(6):
+        root_w = ctypes.c_ulong(0)
+        parent_w = ctypes.c_ulong(0)
+        children_p = ctypes.POINTER(ctypes.c_ulong)()
+        nchildren = ctypes.c_uint(0)
+        if not x11.XQueryTree(dpy, cur, ctypes.byref(root_w), ctypes.byref(parent_w), ctypes.byref(children_p), ctypes.byref(nchildren)):
+            break
+        if children_p:
+            x11.XFree(children_p)
+        pw = int(parent_w.value)
+        rw = int(root_w.value)
+        if not pw or pw == rw or pw in chain:
+            break
+        chain.append(pw)
+        cur = pw
+    return chain
+
+
+_X11_ERR_HANDLER_TYPE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+_NOOP_X11_ERR_HANDLER = _X11_ERR_HANDLER_TYPE(lambda _dpy, _ev: 0)
+
+
+def _sync_x11_overlay_shape(win_id: int, bboxes: list[tuple[int, int, int, int]]) -> None:
+    """On X11 desktop simulations (Xvfb / WSLg), cut out `TRANSPARENT_KEY` and make input click-through via XShape."""
+    if sys.platform == "win32" or not win_id:
+        return
+    try:
+        x11 = ctypes.cdll.LoadLibrary("libX11.so.6")
+        xext = ctypes.cdll.LoadLibrary("libXext.so.6")
+        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        x11.XFlush.argtypes = [ctypes.c_void_p]
+        xext.XShapeCombineRectangles.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.POINTER(_XRectangle),
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+        ]
+        x11.XSetErrorHandler.argtypes = [ctypes.c_void_p]
+        x11.XSetErrorHandler.restype = ctypes.c_void_p
+        x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        dpy = x11.XOpenDisplay(None)
+        if not dpy:
+            return
+        prev_h = x11.XSetErrorHandler(ctypes.cast(_NOOP_X11_ERR_HANDLER, ctypes.c_void_p))
+        try:
+            targets = _collect_x11_window_chain(x11, dpy, int(win_id))
+            rects: list[_XRectangle] = []
+            for x0, y0, x1, y1 in bboxes:
+                rx = max(0, int(x0) - 3)
+                ry = max(0, int(y0) - 3)
+                rw = max(1, int(x1 - x0) + 6)
+                rh = max(1, int(y1 - y0) + 6)
+                rects.append(_XRectangle(rx, ry, rw, rh))
+            arr = (_XRectangle * len(rects))(*rects) if rects else None
+            for target_xid in targets:
+                # ShapeInput (2) = empty -> 100% click-through on X11 (matches Win32 WS_EX_TRANSPARENT)
+                xext.XShapeCombineRectangles(dpy, target_xid, 2, 0, 0, None, 0, 0, 0)
+                # ShapeBounding (0) = union of active canvas item bounding boxes
+                if arr is not None:
+                    xext.XShapeCombineRectangles(dpy, target_xid, 0, 0, 0, arr, len(rects), 0, 0)
+                else:
+                    xext.XShapeCombineRectangles(dpy, target_xid, 0, 0, 0, None, 0, 0, 0)
+            x11.XSync(dpy, 0)
+        finally:
+            x11.XSetErrorHandler(prev_h)
+            x11.XCloseDisplay(dpy)
+    except Exception:
+        pass
+
+
+class _FramePublisher:
+    """Assign frame IDs at publication, not across asynchronous capture."""
+
+    def __init__(self, ws: Any, t0: float) -> None:
+        self._ws = ws
+        self._t0 = t0
+        self._seq = 0
+        self._lock = asyncio.Lock()
+        self.latest: ScreenFrame | None = None
+
+    async def publish(self, frame: ScreenFrame, event_type: str, **data: Any) -> None:
+        # Both the video loop and the on-demand response use this path.
+        # Keep the JPEG and its reference paired while websocket.send yields.
+        async with self._lock:
+            self._seq += 1
+            frame = replace(frame, seq=self._seq)
+            await self._ws.send(
+                MEDIA_HEADER.pack(1, time.monotonic() - self._t0, frame.seq) + frame.jpeg_bytes
+            )
+            self.latest = frame
+            await self._ws.send(json.dumps({"type": event_type, "data": {**data, "seq": frame.seq}}))
+
+
+def _session_task_id(payload: dict[str, Any]) -> str | None:
+    """The brain numbers tasks from 1 in every session, so key the local history by session too."""
+    tid = payload.get("task_id")
+    if tid in (None, ""):
+        return None
+    session = payload.get("session")
+    return f"{session}/{tid}" if session else str(tid)
+
+
+class MiniSkydiveWindowsClient(RichWindowsUIMixin):
     def __init__(
         self,
         ws_url: str,
@@ -196,6 +356,7 @@ class MiniSkydiveWindowsClient:
         max_edge: int = 1280,
         tk_module: Any = None,
         owns_backend: bool = False,
+        virtual_cursor: bool = True,
     ) -> None:
         enable_windows_dpi_awareness()
         if tk_module is None:
@@ -204,9 +365,23 @@ class MiniSkydiveWindowsClient:
             self.tk = tk_mod
         else:
             self.tk = tk_module
+        self._rich_ui = is_rich_tk(self.tk)
+        self._save_settings_fn = _save_win_settings
+        self._load_settings_fn = _load_saved_win_settings
+        self._clean_ascii_fn = _clean_ascii_field
+        self._opener_ref = _NO_PROXY_OPENER
+        self._set_click_through = _make_win32_click_through
         self.ws_url = ws_url
         self.max_edge = max_edge
+        self.jpeg_quality = 58
         self.owns_backend = bool(owns_backend)
+        saved_init = _load_saved_win_settings()
+        self.virtual_cursor_enabled = bool(saved_init.get("virtual_cursor", virtual_cursor))
+        self.ui_language_pref = str(saved_init.get("ui_language") or "auto")
+        self.theme_pref = str(saved_init.get("theme") or "auto")
+        self.route_replies_to_captions = bool(saved_init.get("route_replies_to_captions", True))
+        self.tasks_history: list[dict[str, Any]] = []
+        self._reply_expiry: float = 0.0
         self.session_id: str = ""
         self.ui_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.out_queue: asyncio.Queue[tuple[str, Any]] | None = None
@@ -228,15 +403,23 @@ class MiniSkydiveWindowsClient:
         self.dpi_scale = _detect_dpi_scale(self.root)
 
         self._drag_origin = (0, 0)
-        self._build_floating_bar()
-        self._layout_floating_bar()
+        if self._rich_ui:
+            self._build_rich_floating_bar()
+        else:
+            self._build_floating_bar()
+            self._layout_floating_bar()
         self._build_overlay_window()
 
         self._ink_items: list[tuple[list[int], float]] = []
         self._caption_expiry: float = 0.0
         self._caption_ids: list[int] = []
+        self._cursor_item_ids: list[int] = []
+        self._cursor_pos: tuple[float, float] = (self.screen_w * 0.5, self.screen_h * 0.5)
+        self._cursor_target: tuple[float, float] = self._cursor_pos
+        self._cursor_verb: str = "move"
+        self._cursor_expiry: float = 0.0
 
-    def _sp(self, px: int) -> int:
+    def _sp(self, px: float) -> int:
         return max(1, int(round(px * self.dpi_scale)))
 
     def _layout_floating_bar(self) -> None:
@@ -335,6 +518,23 @@ class MiniSkydiveWindowsClient:
         self.entry.bind("<Return>", self._on_submit_text)
         self.entry.bind("<Escape>", lambda _e: self._on_stop_clicked())
 
+    def _refresh_overlay_platform_mask(self) -> None:
+        ov = getattr(self, "overlay_win", None)
+        if ov is None:
+            return
+        if sys.platform == "win32":
+            hwnd = ctypes.windll.user32.GetParent(ov.winfo_id()) or ov.winfo_id()  # type: ignore[attr-defined]
+            _make_win32_click_through(hwnd)
+        elif ov.winfo_id():
+            find_all = getattr(self.canvas, "find_all", None)
+            bboxes: list[tuple[int, int, int, int]] = []
+            if callable(find_all):
+                for cid in find_all():
+                    bb = self.canvas.bbox(cid)
+                    if bb and len(bb) == 4:
+                        bboxes.append((int(bb[0]), int(bb[1]), int(bb[2]), int(bb[3])))
+            _sync_x11_overlay_shape(int(ov.winfo_id()), bboxes)
+
     def _build_overlay_window(self) -> None:
         tk = self.tk
         ov = tk.Toplevel(self.root)
@@ -347,29 +547,42 @@ class MiniSkydiveWindowsClient:
         self.canvas = tk.Canvas(ov, width=self.screen_w, height=self.screen_h, bg=TRANSPARENT_KEY, highlightthickness=0)
         self.canvas.pack(fill="both", expand=True)
         ov.update_idletasks()
-        if sys.platform == "win32":
-            hwnd = ctypes.windll.user32.GetParent(ov.winfo_id()) or ov.winfo_id()  # type: ignore[attr-defined]
-            _make_win32_click_through(hwnd)
         self.overlay_win = ov
+        self._refresh_overlay_platform_mask()
+        if callable(getattr(self.root, "after", None)):
+            self.root.after(80, self._refresh_overlay_platform_mask)
 
     def _on_drag_start(self, event: Any) -> None:
+        self._dragging = False
         self._drag_origin = (event.x_root - self.root.winfo_x(), event.y_root - self.root.winfo_y())
 
     def _on_drag_move(self, event: Any) -> None:
+        if getattr(self, "_rich_ui", False):
+            self._rich_on_drag_move(event)
+            return
         nx = event.x_root - self._drag_origin[0]
         ny = event.y_root - self._drag_origin[1]
         self.root.geometry(f"+{nx}+{ny}")
 
-    def _post_net(self, kind: str, payload: Any) -> None:
-        if self.net_loop and self.out_queue and not self.net_loop.is_closed():
-            self.net_loop.call_soon_threadsafe(self.out_queue.put_nowait, (kind, payload))
+    def _post_net(self, kind: str, payload: Any) -> bool:
+        loop, out_queue = self.net_loop, self.out_queue
+        if loop is None or out_queue is None or loop.is_closed():
+            return False
+        try:
+            # Bind to this connection's queue, never to a future connection.
+            loop.call_soon_threadsafe(out_queue.put_nowait, (kind, payload))
+        except RuntimeError:
+            return False
+        return True
 
     def _on_submit_text(self, _event: Any = None) -> None:
         txt = self.entry.get().strip()
         if not txt:
             return
-        self.entry.delete(0, "end")
-        self._post_net("json", {"type": "input.text.append", "data": {"text": txt}})
+        if self._post_net("json", {"type": "input.text.append", "data": {"text": txt}}):
+            self.entry.delete(0, "end")
+        else:
+            self._show_caption("Not sent: backend disconnected. Retry after reconnecting.")
 
     def _on_stop_clicked(self) -> None:
         self.clear_ink()
@@ -384,11 +597,21 @@ class MiniSkydiveWindowsClient:
             except Exception:
                 pass
 
-    def _apply_status_badge(self, lbl: str) -> None:
+    def _apply_status_badge(self, lbl: str, label: str | None = None) -> None:
         self.status_label = lbl
-        self.state_lbl.configure(text=lbl.upper()[:12])
-        low = lbl.lower()
+        low = (label or lbl).lower()
         is_work = low in ("working", "action", "thinking", "planning", "search", "tool")
+        if getattr(self, "_rich_ui", False):
+            # Backend phases such as "Opening" still belong to a running task.
+            self._backend_working = is_work
+            online = low not in ("offline", "connecting", "reconnecting")
+            if online != self._reachable:
+                self._reachable = online
+                if self._settings_win:
+                    self._update_connection()
+            self._redraw_rich_bar()
+            return
+        self.state_lbl.configure(text=lbl.upper()[:12])
         if is_work:
             dot_col = "#38BDF8"
         elif low in ("offline", "reconnecting"):
@@ -407,6 +630,12 @@ class MiniSkydiveWindowsClient:
 
     def _apply_live_state(self, on: bool, *, status_hint: str | None = None) -> None:
         self.live_on = bool(on)
+        if getattr(self, "_rich_ui", False):
+            if status_hint and not self.task_active:
+                self.status_label = status_hint
+            self._redraw_rich_bar()
+            self._wake_live_event()
+            return
         self.mic_btn.configure(
             text="🎙 Mic ON" if self.live_on else "🔇 Mic OFF",
             bg="#1D4ED8" if self.live_on else "#334155",
@@ -474,6 +703,9 @@ class MiniSkydiveWindowsClient:
             return False, err_msg
 
     def _open_settings_dialog(self) -> None:
+        if getattr(self, "_rich_ui", False):
+            self._open_rich_settings_dialog(active_tab="api")
+            return
         tk = self.tk
         http_base = self._http_base()
         cfg_data: dict[str, Any] = {}
@@ -490,6 +722,7 @@ class MiniSkydiveWindowsClient:
             cfg_data = {
                 "url": saved_fallback.get("url", ""),
                 "model": saved_fallback.get("model", ""),
+                "llm": {"dialect": saved_fallback.get("dialect", "deepseek")},
                 "asr": {"mode": saved_fallback.get("asr_mode", "local")},
             }
             dev_data = {"configured_target": saved_fallback.get("device_target", "windows")}
@@ -512,8 +745,53 @@ class MiniSkydiveWindowsClient:
 
         llm_sec = cfg_data.get("llm") or {}
         asr_sec = cfg_data.get("asr") or {}
-        url_e = add_field("Vision LLM API Base URL (OpenAI-Compatible)", str(llm_sec.get("base_url") or cfg_data.get("url") or "http://127.0.0.1:8000/v1"))
-        mod_e = add_field("Vision Model ID", str(llm_sec.get("model") or cfg_data.get("model") or ""))
+        dialect_var = tk.StringVar(value=str(llm_sec.get("dialect") or "deepseek"))
+        tk.Label(win, text="Protocol / API Mode", fg="#94A3B8", bg="#111622", font=("Segoe UI", 9, "bold"), anchor="w").pack(fill="x", padx=sp(18), pady=(sp(10), sp(2)))
+        dial_row = tk.Frame(win, bg="#111622")
+        dial_row.pack(fill="x", padx=sp(18))
+
+        _known_default_urls = {
+            "",
+            "http://127.0.0.1:8000/v1",
+            "wss://api.openai.com/v1/realtime",
+            "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
+        }
+        _known_default_models = {"", "your-vision-model", "gpt-4o-realtime-preview", "gemini-2.0-flash-live-001"}
+
+        url_e: Any = None
+        mod_e: Any = None
+
+        def _on_dialect_selected() -> None:
+            if url_e is None or mod_e is None:
+                return
+            sel = dialect_var.get()
+            cur_u = url_e.get().strip()
+            cur_m = mod_e.get().strip()
+            if sel == "openai_realtime":
+                if cur_u in _known_default_urls:
+                    url_e.delete(0, "end")
+                    url_e.insert(0, "wss://api.openai.com/v1/realtime")
+                if cur_m in _known_default_models:
+                    mod_e.delete(0, "end")
+                    mod_e.insert(0, "gpt-4o-realtime-preview")
+            elif sel == "gemini_live":
+                if cur_u in _known_default_urls:
+                    url_e.delete(0, "end")
+                    url_e.insert(0, "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent")
+                if cur_m in _known_default_models:
+                    mod_e.delete(0, "end")
+                    mod_e.insert(0, "gemini-2.0-flash-live-001")
+            else:
+                if cur_u in _known_default_urls:
+                    url_e.delete(0, "end")
+                    url_e.insert(0, "http://127.0.0.1:8000/v1")
+
+        tk.Radiobutton(dial_row, text="HTTP VLM", variable=dialect_var, value="deepseek", command=_on_dialect_selected, bg="#111622", fg="#F8FAFC", selectcolor="#1E293B").pack(side="left")
+        tk.Radiobutton(dial_row, text="OpenAI Realtime", variable=dialect_var, value="openai_realtime", command=_on_dialect_selected, bg="#111622", fg="#F8FAFC", selectcolor="#1E293B").pack(side="left", padx=sp(10))
+        tk.Radiobutton(dial_row, text="Gemini Live", variable=dialect_var, value="gemini_live", command=_on_dialect_selected, bg="#111622", fg="#F8FAFC", selectcolor="#1E293B").pack(side="left")
+
+        url_e = add_field("Vision LLM Base URL / Realtime WS URL", str(llm_sec.get("base_url") or cfg_data.get("url") or "http://127.0.0.1:8000/v1"))
+        mod_e = add_field("Vision / Realtime Model ID", str(llm_sec.get("model") or cfg_data.get("model") or ""))
         key_e = add_field("Vision LLM API Key (leave blank to keep existing)", "", secret=True)
         asr_mode_var = tk.StringVar(value=str(asr_sec.get("mode") or "local"))
         tk.Label(win, text="Speech Recognition (ASR)", fg="#94A3B8", bg="#111622", font=("Segoe UI", 9, "bold"), anchor="w").pack(fill="x", padx=18, pady=(10, 2))
@@ -529,6 +807,22 @@ class MiniSkydiveWindowsClient:
         tgt_row.pack(fill="x", padx=18)
         tk.Radiobutton(tgt_row, text="🪟 Windows Desktop", variable=tgt_var, value="windows", bg="#111622", fg="#F8FAFC", selectcolor="#1E293B").pack(side="left")
         tk.Radiobutton(tgt_row, text="📱 Android Phone (ADB)", variable=tgt_var, value="android", bg="#111622", fg="#F8FAFC", selectcolor="#1E293B").pack(side="left", padx=12)
+
+        vcur_var = tk.StringVar(value="1" if self.virtual_cursor_enabled else "0")
+        vcur_row = tk.Frame(win, bg="#111622")
+        vcur_row.pack(fill="x", padx=sp(18), pady=(sp(6), 0))
+        tk.Radiobutton(vcur_row, text="↖ Virtual AI Cursor ON", variable=vcur_var, value="1", bg="#111622", fg="#38BDF8", selectcolor="#1E293B").pack(side="left")
+        tk.Radiobutton(vcur_row, text="Virtual Cursor OFF", variable=vcur_var, value="0", bg="#111622", fg="#94A3B8", selectcolor="#1E293B").pack(side="left", padx=12)
+
+        cap_sec = cfg_data.get("capture") if isinstance(cfg_data.get("capture"), dict) else {}
+        cap_edge_e = add_field(
+            "Capture max edge (640-3840)",
+            str(cap_sec.get("max_edge") if cap_sec.get("max_edge") is not None else self.max_edge),
+        )
+        cap_quality_e = add_field(
+            "Capture JPEG quality (30-95)",
+            str(cap_sec.get("jpeg_quality") if cap_sec.get("jpeg_quality") is not None else self.jpeg_quality),
+        )
 
         status_notice_lbl = tk.Label(
             win,
@@ -550,33 +844,67 @@ class MiniSkydiveWindowsClient:
             clean_model = _clean_ascii_field(mod_e.get())
             clean_key = _clean_ascii_field(key_e.get())
             clean_asr_key = _clean_ascii_field(asr_key_e.get())
+            self.virtual_cursor_enabled = vcur_var.get() == "1"
+            if not self.virtual_cursor_enabled:
+                self._clear_virtual_cursor()
+            cap_payload: dict[str, Any] = {}
+            edge_txt = str(cap_edge_e.get()).strip()
+            quality_txt = str(cap_quality_e.get()).strip()
+            try:
+                if edge_txt:
+                    cap_payload["max_edge"] = int(edge_txt)
+                if quality_txt:
+                    cap_payload["jpeg_quality"] = int(quality_txt)
+            except ValueError:
+                status_notice_lbl.configure(text="⚠ Capture values must be integers: max edge 640-3840, JPEG quality 30-95.")
+                return
             payload: dict[str, Any] = {
+                "dialect": dialect_var.get(),
                 "url": clean_url,
                 "model": clean_model,
+                "virtual_cursor": self.virtual_cursor_enabled,
                 "asr": {"mode": asr_mode_var.get()},
             }
             if clean_key:
                 payload["token"] = clean_key
             if clean_asr_key:
                 payload["asr"]["api_key"] = clean_asr_key
+            if cap_payload:
+                payload["capture"] = cap_payload
             persist_rec: dict[str, Any] = {
+                "dialect": dialect_var.get(),
                 "url": clean_url,
                 "model": clean_model,
                 "asr_mode": asr_mode_var.get(),
                 "device_target": tgt_var.get(),
+                "virtual_cursor": self.virtual_cursor_enabled,
             }
             if clean_key:
                 persist_rec["token"] = clean_key
             if clean_asr_key:
                 persist_rec["asr_api_key"] = clean_asr_key
+            if "max_edge" in cap_payload:
+                persist_rec["capture_max_edge"] = cap_payload["max_edge"]
+            if "jpeg_quality" in cap_payload:
+                persist_rec["capture_jpeg_quality"] = cap_payload["jpeg_quality"]
             _save_win_settings(persist_rec)
             ok, err_msg = self._push_settings_to_backend(payload, tgt_var.get())
             if ok:
+                self._sync_runtime_config_from_backend()
                 win.destroy()
             else:
                 status_notice_lbl.configure(text=f"⚠ {err_msg}")
 
+        def _restart_as_admin() -> None:
+            if relaunch_windows_as_admin():
+                win.destroy()
+                self._quit_app()
+            else:
+                status_notice_lbl.configure(text="⚠ UAC elevation was cancelled or unavailable.")
+
         tk.Button(btn_row, text="Open Web Mirror", command=lambda: webbrowser.open(f"{http_base}/console"), bg="#1E293B", fg="#E2E8F0", relief="flat", padx=sp(10), pady=sp(5)).pack(side="left")
+        if sys.platform == "win32" and not is_windows_admin_or_high_integrity():
+            tk.Button(btn_row, text="🛡 Restart as Admin", command=_restart_as_admin, bg="#334155", fg="#FDE047", relief="flat", padx=sp(10), pady=sp(5)).pack(side="left", padx=(sp(8), 0))
         tk.Button(btn_row, text="Save & Apply", command=save_all, bg="#0284C7", fg="#FFFFFF", relief="flat", font=("Segoe UI", 9, "bold"), padx=sp(14), pady=sp(5)).pack(side="right")
         tk.Button(btn_row, text="Close", command=win.destroy, bg="#1E293B", fg="#CBD5E1", relief="flat", padx=sp(10), pady=sp(5)).pack(side="right", padx=(0, sp(8)))
 
@@ -591,14 +919,83 @@ class MiniSkydiveWindowsClient:
         win.geometry(f"{dlg_w}x{dlg_h}+{dx}+{dy}")
         if callable(getattr(win, "minsize", None)):
             win.minsize(min(dlg_w, sp(480)), min(dlg_h, req_h + sp(12) if req_h else dlg_h))
+        if callable(getattr(win, "lift", None)):
+            win.lift()
 
     def clear_ink(self) -> None:
         self.canvas.delete("all")
         self._ink_items.clear()
         self._caption_ids.clear()
         self._caption_expiry = 0.0
+        if getattr(self, "_rich_ui", False):
+            self._clear_rich_caption()
+        self._cursor_item_ids.clear()
+        self._cursor_expiry = 0.0
+
+    def _clear_virtual_cursor(self) -> None:
+        if self._cursor_item_ids:
+            old_set = set(self._cursor_item_ids)
+            for cid in self._cursor_item_ids:
+                self.canvas.delete(cid)
+            self._ink_items = [(ids, exp) for ids, exp in self._ink_items if not old_set.intersection(ids)]
+            self._cursor_item_ids.clear()
+        self._cursor_expiry = 0.0
+
+    def _move_virtual_cursor(self, px: int, py: int, verb: str = "move") -> None:
+        if not self.virtual_cursor_enabled:
+            return
+        tx = float(max(0, min(self.screen_w - 1, int(px))))
+        ty = float(max(0, min(self.screen_h - 1, int(py))))
+        self._cursor_target = (tx, ty)
+        self._cursor_verb = verb
+        self._cursor_expiry = time.monotonic() + 3.2
+        self._render_virtual_cursor_step()
+
+    def _render_virtual_cursor_step(self) -> None:
+        if getattr(self, "_rich_ui", False):
+            self._render_rich_cursor_step()
+            return
+        if not self.virtual_cursor_enabled or self._cursor_expiry <= 0.0:
+            return
+        cx, cy = self._cursor_pos
+        tx, ty = self._cursor_target
+        nx = cx + (tx - cx) * 0.45
+        ny = cy + (ty - cy) * 0.45
+        if abs(tx - nx) < 1.0 and abs(ty - ny) < 1.0:
+            nx, ny = tx, ty
+        self._cursor_pos = (nx, ny)
+        ix, iy = int(round(nx)), int(round(ny))
+
+        if self._cursor_item_ids:
+            old_set = set(self._cursor_item_ids)
+            for cid in self._cursor_item_ids:
+                self.canvas.delete(cid)
+            self._ink_items = [(ids, exp) for ids, exp in self._ink_items if not old_set.intersection(ids)]
+            self._cursor_item_ids.clear()
+
+        is_click = self._cursor_verb in ("click", "double_click", "right_click", "drag")
+        col = "#22D3EE" if is_click else "#38BDF8"
+        # Vector pointer chevron + shaft using `create_line` + `"AI"` callout badge
+        l1 = self.canvas.create_line(ix, iy, ix + 5, iy + 16, fill=col, width=3)
+        l2 = self.canvas.create_line(ix, iy, ix + 15, iy + 6, fill=col, width=3)
+        l3 = self.canvas.create_line(ix, iy, ix + 13, iy + 13, fill=col, width=2)
+        tid = self.canvas.create_text(ix + 16, iy + 14, text="AI", fill="#FFFFFF", font=("Segoe UI", 8, "bold"), anchor="nw")
+        bbox = self.canvas.bbox(tid) or (ix + 16, iy + 14, ix + 34, iy + 28)
+        rid = self.canvas.create_rectangle(
+            bbox[0] - 5, bbox[1] - 2, bbox[2] + 5, bbox[3] + 2,
+            fill="#0284C7" if not is_click else "#0EA5E9",
+            outline=col,
+            width=1,
+        )
+        self.canvas.tag_lower(rid, tid)
+        ids = [l1, l2, l3, rid, tid]
+        self._cursor_item_ids = ids
+        self._ink_items.append((ids, self._cursor_expiry))
 
     def _show_caption(self, text: str, ttl_ms: int = 6500) -> None:
+        if getattr(self, "_rich_ui", False):
+            self._show_rich_caption(text, ttl_ms)
+            return
         for cid in self._caption_ids:
             self.canvas.delete(cid)
         self._caption_ids.clear()
@@ -703,8 +1100,11 @@ class MiniSkydiveWindowsClient:
                 kind, payload = self.ui_queue.get_nowait()
             except queue.Empty:
                 break
-            if kind == "status":
-                self._apply_status_badge(str(payload))
+            if kind == "ui_callback":
+                payload()
+            elif kind == "status":
+                label, detail = payload if isinstance(payload, tuple) else (str(payload), None)
+                self._apply_status_badge(detail or label, label)
             elif kind == "live_state":
                 if isinstance(payload, dict):
                     self._apply_live_state(bool(payload.get("on", False)), status_hint=payload.get("status_hint"))
@@ -713,25 +1113,70 @@ class MiniSkydiveWindowsClient:
             elif kind == "ink":
                 self._apply_ink(payload)
             elif kind == "say":
-                self._show_caption(str(payload), 7000)
+                say_txt = str(payload)
+                if getattr(self, "_rich_ui", False) and not getattr(self, "route_replies_to_captions", True):
+                    self._show_reply_card(say_txt, is_warning=("UIPI" in say_txt))
+                else:
+                    self._show_caption(say_txt, 7000)
+            elif kind == "uipi_warn":
+                if getattr(self, "_rich_ui", False):
+                    self._show_reply_card(str(payload), is_warning=True)
+                else:
+                    self._show_caption(str(payload), 8000)
+            elif kind == "session_started":
+                if getattr(self, "_rich_ui", False):
+                    self._end_stale_tasks()
+            elif kind == "task":
+                if isinstance(payload, dict):
+                    self._record_task(
+                        str(payload.get("title") or payload.get("goal") or ""),
+                        state=str(payload.get("state") or "active"),
+                        note=str(payload.get("note") or payload.get("detail") or "") or None,
+                        task_id=_session_task_id(payload), notes=payload.get("notes"),
+                    )
             elif kind == "ripple":
                 self._show_ripple(int(payload[0]), int(payload[1]))
+            elif kind == "cursor":
+                self._move_virtual_cursor(int(payload[0]), int(payload[1]), str(payload[2]))
 
-        # Auto-expire on-screen drawings & captions
+        # Auto-expire on-screen drawings, virtual cursor & captions
         if self._ink_items:
             keep: list[tuple[list[int], float]] = []
+            cursor_set = set(self._cursor_item_ids)
             for ids, exp in self._ink_items:
                 if now >= exp:
                     for cid in ids:
                         self.canvas.delete(cid)
+                    if cursor_set and cursor_set.intersection(ids):
+                        self._cursor_item_ids.clear()
+                        self._cursor_expiry = 0.0
                 else:
                     keep.append((ids, exp))
             self._ink_items = keep
 
-        if self._caption_ids and now >= self._caption_expiry:
+        if self._cursor_item_ids and now < self._cursor_expiry:
+            cx, cy = self._cursor_pos
+            tx, ty = self._cursor_target
+            if abs(tx - cx) >= 1.0 or abs(ty - cy) >= 1.0:
+                self._render_virtual_cursor_step()
+        elif self._cursor_item_ids and now >= self._cursor_expiry:
+            self._clear_virtual_cursor()
+
+        if (self._caption_ids or getattr(self, "_caption_win", None) is not None) and now >= self._caption_expiry:
             for cid in self._caption_ids:
                 self.canvas.delete(cid)
             self._caption_ids.clear()
+            if getattr(self, "_rich_ui", False):
+                self._clear_rich_caption()
+
+        if getattr(self, "_rich_ui", False):
+            self._tick_rich_waveform()
+            reply_win = getattr(self, "_reply_win", None)
+            if reply_win is not None and now >= getattr(self, "_reply_expiry", 0.0):
+                self._clear_reply()
+
+        if sys.platform != "win32":
+            self._refresh_overlay_platform_mask()
 
         if not self.stop_flag.is_set():
             self.root.after(40, self._ui_tick)
@@ -742,19 +1187,33 @@ class MiniSkydiveWindowsClient:
             return
         http_base = self._http_base()
         cfg_payload: dict[str, Any] = {}
+        if saved.get("dialect"):
+            cfg_payload["dialect"] = str(saved["dialect"])
         if saved.get("url"):
             cfg_payload["url"] = _clean_ascii_field(str(saved["url"]))
         if saved.get("model"):
             cfg_payload["model"] = _clean_ascii_field(str(saved["model"]))
         if saved.get("token"):
             cfg_payload["token"] = _clean_ascii_field(str(saved["token"]))
+        if "virtual_cursor" in saved:
+            cfg_payload["virtual_cursor"] = bool(saved["virtual_cursor"])
         asr_sec: dict[str, Any] = {}
         if saved.get("asr_mode"):
             asr_sec["mode"] = str(saved["asr_mode"])
+        for key in ("endpoint", "model"):
+            if saved.get(f"asr_{key}"):
+                asr_sec[key] = _clean_ascii_field(str(saved[f"asr_{key}"]))
         if saved.get("asr_api_key"):
             asr_sec["api_key"] = _clean_ascii_field(str(saved["asr_api_key"]))
         if asr_sec:
             cfg_payload["asr"] = asr_sec
+        cap_sec: dict[str, Any] = {}
+        if saved.get("capture_max_edge") is not None:
+            cap_sec["max_edge"] = saved["capture_max_edge"]
+        if saved.get("capture_jpeg_quality") is not None:
+            cap_sec["jpeg_quality"] = saved["capture_jpeg_quality"]
+        if cap_sec:
+            cfg_payload["capture"] = cap_sec
         try:
             if cfg_payload:
                 req1 = urllib.request.Request(
@@ -775,19 +1234,45 @@ class MiniSkydiveWindowsClient:
         except Exception as exc:
             print(f"[WIN-SETTINGS] Startup hydrate warning: {exc}", flush=True)
 
+    def _sync_runtime_config_from_backend(self) -> None:
+        """Apply `/v1/config` runtime settings (`virtual_cursor`, `capture.max_edge` / `capture.jpeg_quality`)."""
+        http_base = self._http_base()
+        try:
+            with _NO_PROXY_OPENER.open(f"{http_base}/v1/config", timeout=2.0) as r:
+                cfg = json.loads(r.read())
+        except Exception as exc:
+            print(f"[WIN-CONFIG] config sync skipped: {exc}", flush=True)
+            return
+        if not isinstance(cfg, dict):
+            return
+        if isinstance(cfg.get("virtual_cursor"), bool):
+            self.virtual_cursor_enabled = bool(cfg["virtual_cursor"])
+        cap = cfg.get("capture")
+        if not isinstance(cap, dict):
+            return
+        try:
+            if cap.get("max_edge") is not None:
+                self.max_edge = max(640, min(3840, int(cap["max_edge"])))
+        except (TypeError, ValueError):
+            pass
+        try:
+            if cap.get("jpeg_quality") is not None:
+                self.jpeg_quality = max(30, min(95, int(cap["jpeg_quality"])))
+        except (TypeError, ValueError):
+            pass
+
     async def _network_main(self) -> None:
         import websockets
 
         _ensure_loopback_no_proxy()
         self.net_loop = asyncio.get_running_loop()
-        self.out_queue = asyncio.Queue()
         self._live_state_event = asyncio.Event()
-        seq = 0
         t0 = time.monotonic()
 
         while not self.stop_flag.is_set():
             try:
                 await asyncio.to_thread(self._hydrate_saved_settings_to_backend)
+                await asyncio.to_thread(self._sync_runtime_config_from_backend)
                 async with websockets.connect(self.ws_url, max_size=24 * 1024 * 1024) as ws:
                     self.ui_queue.put(("status", "Listening" if self.live_on else "Paused"))
                     await ws.send(json.dumps({
@@ -800,7 +1285,7 @@ class MiniSkydiveWindowsClient:
                             "modes": ["drive", "dry-run"],
                             "drive_consent": True,
                             "live": bool(self.live_on),
-                            "capabilities": ["fresh_frame"],
+                            "capabilities": ["fresh_frame", "virtual_cursor"],
                             "displays": [{
                                 "id": 1,
                                 "width_pt": self.screen_w,
@@ -814,27 +1299,28 @@ class MiniSkydiveWindowsClient:
                         await ws.send(json.dumps({"type": "live.start", "id": "win_live", "ts": 0.0, "data": {}}))
                     else:
                         await ws.send(json.dumps({"type": "live.stop", "id": "win_live_stop", "ts": 0.0, "data": {}}))
+                    # Keep pending input scoped to this socket.
+                    out_queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+                    self.out_queue = out_queue
 
-                    latest_sent_frame: dict[str, ScreenFrame | None] = {"frame": None}
+                    frames = _FramePublisher(ws, t0)
 
                     async def sender_loop() -> None:
-                        assert self.out_queue is not None
                         while not self.stop_flag.is_set():
-                            kind, payload = await self.out_queue.get()
+                            kind, payload = await out_queue.get()
                             if kind == "json":
                                 await ws.send(json.dumps(payload))
                             elif kind == "bytes":
                                 await ws.send(payload)
 
                     async def screen_loop() -> None:
-                        nonlocal seq
                         prev_gray: np.ndarray | None = None
                         last_emit = 0.0
                         while not self.stop_flag.is_set():
                             # When Live is paused, upload at most one silent baseline frame (`change_ratio=0.0`)
                             # so manual text tasks have an initial screen reference, then suspend passive capture
                             # until Live is resumed (on-demand `media.frame.request` remains active!).
-                            if not self.live_on and latest_sent_frame["frame"] is not None:
+                            if not self.live_on and frames.latest is not None:
                                 prev_gray = None
                                 assert self._live_state_event is not None
                                 self._live_state_event.clear()
@@ -849,8 +1335,8 @@ class MiniSkydiveWindowsClient:
                                 frame = await asyncio.to_thread(
                                     capture_windows_screen,
                                     max_edge=self.max_edge,
-                                    jpeg_quality=58,
-                                    seq=seq + 1,
+                                    jpeg_quality=self.jpeg_quality,
+                                    seq=0,  # Assigned by the publisher if the frame is sent.
                                 )
                             except Exception:
                                 continue
@@ -865,20 +1351,10 @@ class MiniSkydiveWindowsClient:
                                     continue
                             prev_gray = gray
                             last_emit = now
-                            seq += 1
-                            latest_sent_frame["frame"] = frame
-                            pkt = MEDIA_HEADER.pack(1, now - t0, seq) + frame.jpeg_bytes
-                            await ws.send(pkt)
-                            await ws.send(json.dumps({
-                                "type": "media.frame.meta",
-                                "data": {
-                                    "seq": seq,
-                                    "display": 1,
-                                    "width": frame.width,
-                                    "height": frame.height,
-                                    "change_ratio": round(ratio, 4),
-                                },
-                            }))
+                            await frames.publish(
+                                frame, "media.frame.meta", display=1, width=frame.width,
+                                height=frame.height, change_ratio=round(ratio, 4),
+                            )
 
                     async def mic_loop() -> None:
                         try:
@@ -955,7 +1431,7 @@ class MiniSkydiveWindowsClient:
                                 if not warned_unavailable:
                                     warned_unavailable = True
                                     print(f"[WIN-AUDIO] Microphone stream unavailable: {last_exc}", flush=True)
-                                    self.ui_queue.put(("say", "Microphone unavailable — check Windows Privacy → Microphone settings."))
+                                    self.ui_queue.put(("say", tr(resolve_language(self.ui_language_pref), "msg_mic_unavailable")))
                                 await asyncio.sleep(2.0)
 
                     tasks = [
@@ -972,6 +1448,9 @@ class MiniSkydiveWindowsClient:
                             d = msg.get("data") or {}
                             if etype == "session.created":
                                 self.session_id = str(d.get("session") or "")
+                                # A new /v1/session starts empty: tasks still active from an earlier
+                                # connection will never receive their final task.updated.
+                                self.ui_queue.put(("session_started", self.session_id))
                             elif etype == "live.state":
                                 on_val = bool(d.get("on", False))
                                 self.live_on = on_val
@@ -979,10 +1458,11 @@ class MiniSkydiveWindowsClient:
                                     self._live_state_event.set()
                                 self.ui_queue.put(("live_state", {"on": on_val, "status_hint": "Listening" if on_val else "Paused"}))
                             elif etype == "computer.label.updated":
-                                lbl = d.get("detail") or d.get("label") or ("Listening" if self.live_on else "Paused")
+                                label = str(d.get("label") or ("Listening" if self.live_on else "Paused"))
+                                lbl = d.get("detail") or label
                                 if not self.live_on and str(lbl).lower() in ("idle", "listening"):
                                     lbl = "Paused"
-                                self.ui_queue.put(("status", lbl))
+                                self.ui_queue.put(("status", (label, str(lbl))))
                             elif etype == "live.activity":
                                 if d.get("active"):
                                     self.ui_queue.put(("status", "Hearing"))
@@ -994,6 +1474,15 @@ class MiniSkydiveWindowsClient:
                                 self.ui_queue.put(("ink", d))
                             elif etype == "say":
                                 self.ui_queue.put(("say", d.get("text", "")))
+                            elif etype == "task.updated":
+                                self.ui_queue.put(("task", {**d, "session": self.session_id}))
+                            elif etype == "cursor.move":
+                                nx_val = d.get("nx")
+                                ny_val = d.get("ny")
+                                if isinstance(nx_val, (int, float)) and isinstance(ny_val, (int, float)):
+                                    cx = int(float(nx_val) * self.screen_w)
+                                    cy = int(float(ny_val) * self.screen_h)
+                                    self.ui_queue.put(("cursor", (cx, cy, str(d.get("verb") or "move"))))
                             elif etype == "error":
                                 err_msg = str(d.get("message") or "").strip()
                                 if err_msg:
@@ -1001,19 +1490,13 @@ class MiniSkydiveWindowsClient:
                             elif etype == "media.frame.request":
                                 req_id = d.get("request_id", "")
                                 try:
-                                    seq += 1
                                     fresh = await asyncio.to_thread(
                                         capture_windows_screen,
                                         max_edge=self.max_edge,
-                                        jpeg_quality=58,
-                                        seq=seq,
+                                        jpeg_quality=self.jpeg_quality,
+                                        seq=0,
                                     )
-                                    latest_sent_frame["frame"] = fresh
-                                    await ws.send(MEDIA_HEADER.pack(1, time.monotonic() - t0, seq) + fresh.jpeg_bytes)
-                                    await ws.send(json.dumps({
-                                        "type": "media.frame.result",
-                                        "data": {"request_id": req_id, "ok": True, "seq": seq},
-                                    }))
+                                    await frames.publish(fresh, "media.frame.result", request_id=req_id, ok=True)
                                 except Exception:
                                     await ws.send(json.dumps({
                                         "type": "media.frame.result",
@@ -1035,22 +1518,31 @@ class MiniSkydiveWindowsClient:
                                     t_exec0 = time.perf_counter()
                                     if parsed is not None:
                                         tgt = item.get("target")
-                                        f_ref = latest_sent_frame["frame"]
+                                        f_ref = frames.latest
                                         if tgt and f_ref and f_ref.width > 0:
                                             rx = int(float(tgt.get("x", 0)) / f_ref.width * self.screen_w)
                                             ry = int(float(tgt.get("y", 0)) / f_ref.height * self.screen_h)
-                                            self.ui_queue.put(("ripple", (rx, ry)))
-                                        res = await self.executor.execute(parsed, latest_sent_frame["frame"])
+                                            self.ui_queue.put(("cursor", (rx, ry, parsed.verb)))
+                                            if parsed.verb in ("click", "double_click", "right_click", "drag"):
+                                                self.ui_queue.put(("ripple", (rx, ry)))
+                                        res = await self.executor.execute(parsed, frames.latest)
                                         ok, err = res.ok, res.error
+                                        if not ok and err and "Windows UIPI" in str(err):
+                                            self.ui_queue.put(("uipi_warn", tr(resolve_language(self.ui_language_pref), "msg_uipi_toast")))
                                     exec_ms = round((time.perf_counter() - t_exec0) * 1000.0, 1)
                                     results.append({"cmd_id": cid, "ok": ok, "error": err, "exec_ms": exec_ms, "at": time.time()})
                                 await ws.send(json.dumps({"type": "computer.command.results", "data": {"results": results}}))
                     finally:
+                        self.out_queue = None
                         for t in tasks:
                             t.cancel()
                         await asyncio.gather(*tasks, return_exceptions=True)
             except Exception:
-                self.ui_queue.put(("status", "Offline"))
+                pass
+            finally:
+                self.out_queue = None
+            if not self.stop_flag.is_set():
+                self.ui_queue.put(("status", "Reconnecting"))
                 await asyncio.sleep(1.5)
 
     def run(self) -> None:

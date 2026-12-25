@@ -366,27 +366,37 @@ class SkydiveMCPServer:
         }
 
 
-async def _serve_stdio() -> None:
-    server = SkydiveMCPServer()
-    loop = asyncio.get_running_loop()
-    reader = asyncio.StreamReader(limit=16 * 1024 * 1024)
-    protocol = asyncio.StreamReaderProtocol(reader)
-    await loop.connect_read_pipe(lambda: protocol, sys.stdin)
+MAX_STDIO_LINE_BYTES = 16 * 1024 * 1024
 
+
+async def _read_stdio_lines_windows(stdin_obj: Any):
+    """Read newline-delimited bytes from a synchronous Windows stdin pipe without blocking ProactorEventLoop (Issue #25)."""
+    buf = getattr(stdin_obj, "buffer", None)
     while True:
-        raw = await reader.readline()
+        if buf is not None:
+            raw = await asyncio.to_thread(buf.readline, MAX_STDIO_LINE_BYTES)
+        else:
+            text_chunk = await asyncio.to_thread(stdin_obj.readline, MAX_STDIO_LINE_BYTES)
+            raw = text_chunk.encode("utf-8") if isinstance(text_chunk, str) else text_chunk
         if not raw:
             break
+        yield raw
+
+
+async def _serve_stdio() -> None:
+    server = SkydiveMCPServer()
+
+    async def _handle_raw_line(raw: bytes) -> None:
         line = raw.decode("utf-8", errors="replace").strip()
         if not line:
-            continue
+            return
         try:
             msg = json.loads(line)
         except json.JSONDecodeError as exc:
             err = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": f"Parse error: {exc}"}}
             sys.stdout.write(json.dumps(err, ensure_ascii=False) + "\n")
             sys.stdout.flush()
-            continue
+            return
 
         try:
             reply = await server.handle_message(msg)
@@ -401,8 +411,30 @@ async def _serve_stdio() -> None:
             sys.stdout.write(json.dumps(reply, ensure_ascii=False) + "\n")
             sys.stdout.flush()
 
+    if sys.platform == "win32":
+        async for raw in _read_stdio_lines_windows(sys.stdin):
+            await _handle_raw_line(raw)
+        return
+
+    loop = asyncio.get_running_loop()
+    reader = asyncio.StreamReader(limit=MAX_STDIO_LINE_BYTES)
+    protocol = asyncio.StreamReaderProtocol(reader)
+    await loop.connect_read_pipe(lambda: protocol, sys.stdin)
+
+    while True:
+        raw = await reader.readline()
+        if not raw:
+            break
+        await _handle_raw_line(raw)
+
 
 def main() -> None:
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     try:
         asyncio.run(_serve_stdio())
     except KeyboardInterrupt:

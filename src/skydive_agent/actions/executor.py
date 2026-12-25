@@ -732,17 +732,21 @@ def capture_macos_screen(*, max_edge: int = 896, jpeg_quality: int = 65, seq: in
 
 
 def normalize_device_target(target: str = "auto", *, platform_override: str | None = None) -> str:
-    """Resolve configured target (`auto` | `macos` | `windows` | `android` | `phone`) to canonical backend."""
+    """Resolve configured target (`auto` | `macos` | `windows` | `linux` | `android` | `phone`) to canonical backend."""
     t = (target or "auto").strip().lower()
     if t in ("android", "phone", "mobile", "adb"):
         return "android"
     if t in ("windows", "win", "win32"):
         return "windows"
+    if t in ("linux", "x11", "wayland", "ubuntu"):
+        return "linux"
     if t in ("macos", "mac", "darwin"):
         return "macos"
     plat = platform_override or sys.platform
     if plat == "win32":
         return "windows"
+    if plat.startswith("linux"):
+        return "linux"
     return "macos"
 
 
@@ -754,7 +758,7 @@ def make_platform_executor(
     adb_serial: str = "",
     adb_path: str = "adb",
 ) -> ActionExecutor:
-    """Instantiate the appropriate `ActionExecutor` for macOS, Windows, or Android Phone."""
+    """Instantiate the appropriate `ActionExecutor` for macOS, Windows, Linux, or Android Phone."""
     if dry_run:
         return DryRunExecutor()
     resolved = normalize_device_target(target)
@@ -766,6 +770,10 @@ def make_platform_executor(
         from .windows_executor import WindowsExecutor
 
         return WindowsExecutor(coord_space=coord_space)
+    if resolved == "linux":
+        from .linux_executor import LinuxExecutor
+
+        return LinuxExecutor(coord_space=coord_space)
     return MacOSExecutor(coord_space=coord_space)
 
 
@@ -778,7 +786,7 @@ def capture_platform_screen(
     adb_serial: str = "",
     adb_path: str = "adb",
 ) -> ScreenFrame:
-    """Capture a screenshot from the resolved target device (macOS, Windows, or Android Phone via ADB)."""
+    """Capture a screenshot from the resolved target device (macOS, Windows, Linux, or Android Phone via ADB)."""
     resolved = normalize_device_target(target)
     if resolved == "android":
         from .android_executor import capture_android_screen
@@ -794,6 +802,10 @@ def capture_platform_screen(
         from .windows_executor import capture_windows_screen
 
         return capture_windows_screen(max_edge=max_edge, jpeg_quality=jpeg_quality, seq=seq)
+    if resolved == "linux":
+        from .linux_executor import capture_linux_screen
+
+        return capture_linux_screen(max_edge=max_edge, jpeg_quality=jpeg_quality, seq=seq)
     return capture_macos_screen(max_edge=max_edge, jpeg_quality=jpeg_quality, seq=seq)
 
 
@@ -803,7 +815,7 @@ def check_platform_permissions(
     adb_serial: str = "",
     adb_path: str = "adb",
 ) -> dict[str, Any]:
-    """Check screen/input permissions and display geometry for macOS, Windows, or Android Phone."""
+    """Check screen/input permissions and display geometry for macOS, Windows, Linux, or Android Phone."""
     resolved = normalize_device_target(target)
     if resolved == "android":
         from .android_executor import check_android_permissions
@@ -813,4 +825,8 @@ def check_platform_permissions(
         from .windows_executor import check_windows_permissions
 
         return check_windows_permissions()
+    if resolved == "linux":
+        from .linux_executor import check_linux_permissions
+
+        return check_linux_permissions()
     return check_macos_permissions()

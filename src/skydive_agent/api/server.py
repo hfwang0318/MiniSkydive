@@ -21,6 +21,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 from starlette.applications import Starlette
+from starlette.middleware import Middleware
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response
 from starlette.routing import Route, WebSocketRoute
@@ -31,7 +32,9 @@ from ..actions.executor import check_platform_permissions, normalize_device_targ
 from ..agent.runtime import SkyDiveRuntime
 from ..config import AppConfig, sanitize_ascii_field
 from ..context.history_store import HistoryStore
+from ..llm.realtime_bridge import resolve_realtime_provider
 from .console_ui import CONSOLE_HTML
+from .security import LocalOriginGuard
 from .skydive_session import SkydiveAppSession
 
 _SAFE_SID_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -191,17 +194,24 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 "model": rt.cfg.llm.model,
                 "has_token": bool(rt.cfg.llm.api_key()),
                 "asr_has_token": bool(rt.cfg.asr.api_key()),
+                "virtual_cursor": bool(rt.cfg.agent.virtual_cursor),
+                "realtime_provider": resolve_realtime_provider(rt.cfg.llm),
                 "llm": {
                     "dialect": rt.cfg.llm.dialect,
                     "base_url": rt.cfg.llm.base_url,
                     "model": rt.cfg.llm.model,
                     "has_api_key": bool(rt.cfg.llm.api_key()),
+                    "realtime_provider": resolve_realtime_provider(rt.cfg.llm),
                 },
                 "asr": {
                     "mode": rt.cfg.asr.mode,
                     "endpoint": rt.cfg.asr.endpoint,
                     "model": rt.cfg.asr.model,
                     "has_api_key": bool(rt.cfg.asr.api_key()),
+                },
+                "capture": {
+                    "max_edge": int(rt.cfg.agent.watch_max_edge),
+                    "jpeg_quality": int(rt.cfg.agent.jpeg_quality),
                 },
             }
         )
@@ -242,8 +252,30 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         if "api_key" not in asr_in and isinstance(asr_in.get("token"), str):
             asr_in["api_key"] = asr_in["token"]
 
+        vcur_in = body.get("virtual_cursor")
+        if vcur_in is None and isinstance(body.get("agent"), dict):
+            vcur_in = body["agent"].get("virtual_cursor")
+
+        cap_in = dict(body.get("capture")) if isinstance(body.get("capture"), dict) else {}
+        if "max_edge" not in cap_in and body.get("watch_max_edge") is not None:
+            cap_in["max_edge"] = body.get("watch_max_edge")
+        if "jpeg_quality" not in cap_in and body.get("jpeg_quality") is not None:
+            cap_in["jpeg_quality"] = body.get("jpeg_quality")
+
         all_rts = [rt, *sessions._sessions.values(), *(s.runtime for s in sessions._app_sessions.values())]
         for r in all_rts:
+            if isinstance(vcur_in, bool):
+                r.cfg.agent.virtual_cursor = vcur_in
+            if cap_in.get("max_edge") is not None:
+                try:
+                    r.cfg.agent.watch_max_edge = max(640, min(3840, int(cap_in["max_edge"])))
+                except (TypeError, ValueError):
+                    pass
+            if cap_in.get("jpeg_quality") is not None:
+                try:
+                    r.cfg.agent.jpeg_quality = max(30, min(95, int(cap_in["jpeg_quality"])))
+                except (TypeError, ValueError):
+                    pass
             if isinstance(llm_in.get("dialect"), str) and llm_in["dialect"].strip():
                 r.cfg.llm.dialect = llm_in["dialect"].strip()
             if isinstance(llm_in.get("base_url"), str) and _clean_ascii_field(llm_in["base_url"]):
@@ -268,6 +300,8 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 val = asr_in["api_key"].strip()
                 r.cfg.asr.api_key_value = val
                 r.cfg.asr.api_key_cleared = val == ""
+        for sess in list(sessions._app_sessions.values()):
+            await sess.notify_config_updated()
         if rt.cfg.asr.mode.strip().lower() == "local" and hasattr(rt.asr, "prewarm"):
             asyncio.create_task(_safe_prewarm(rt.asr))
         return await get_config(req)
@@ -478,16 +512,18 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             val = body["device_target"].strip().lower()
             if val == "phone":
                 val = "android"
-            if val in ("auto", "macos", "windows", "android"):
+            if val in ("auto", "macos", "windows", "linux", "android"):
                 rt.cfg.agent.device_target = val
         if "adb_serial" in body and isinstance(body["adb_serial"], str):
             rt.cfg.agent.adb_serial = body["adb_serial"].strip()
         if not rt._custom_executor:
             rt.executor = rt._build_default_executor()
+        rt.sync_target_prompt()
         # Propagate updated target/serial to all live app/console sessions
         for sess in list(sessions._app_sessions.values()):
             sess.runtime.cfg.agent.device_target = rt.cfg.agent.device_target
             sess.runtime.cfg.agent.adb_serial = rt.cfg.agent.adb_serial
+            sess.runtime.sync_target_prompt()
             sess._local_watch_prev_gray = None
             if rt._resolved_target() == "android":
                 sess.latest_app_frame = None
@@ -579,6 +615,15 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             WebSocketRoute("/v1/session", skydive_session_ws),
         ],
         lifespan=lifespan,
+        # Must wrap every route (HTTP and WebSocket): rejects cross-site browser requests and
+        # DNS-rebinding Host headers before they can change the config or submit instructions.
+        middleware=[
+            Middleware(
+                LocalOriginGuard,
+                allowed_hosts=rt.cfg.server.allowed_hosts,
+                allowed_origins=rt.cfg.server.allowed_origins,
+            )
+        ],
     )
     app.state.runtime = rt
     app.state.sessions = sessions

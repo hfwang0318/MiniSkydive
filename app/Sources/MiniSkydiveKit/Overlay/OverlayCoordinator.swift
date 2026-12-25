@@ -42,6 +42,9 @@ public final class OverlayController {
     private var expiryTimer: Timer?
     private var screenObserver: NSObjectProtocol?
     private var screen: NSScreen?
+    private var virtualCursorLayer: CALayer?
+    private var virtualCursorHideWork: DispatchWorkItem?
+    public var virtualCursorEnabled: Bool = true
 
     public init(model: OverlayModel = OverlayModel()) {
         self.model = model
@@ -180,6 +183,94 @@ public final class OverlayController {
         CATransaction.begin()
         CATransaction.setCompletionBlock { ring.removeFromSuperlayer() }
         ring.add(group, forKey: "ripple")
+        CATransaction.commit()
+    }
+
+    /// Smoothly glide a non-intrusive glowing AI virtual cursor arrow + badge across the click-through overlay.
+    public func showVirtualCursor(atDisplayPoint globalTopLeft: CGPoint, verb: String = "move") {
+        guard virtualCursorEnabled, let root = rootView, let rootLayer = root.layer, let scr = screen else { return }
+        let localX = globalTopLeft.x - scr.frame.minX
+        let localY = scr.frame.height - (globalTopLeft.y - scr.frame.minY)
+        guard localX >= -30, localY >= -30, localX <= scr.frame.width + 30, localY <= scr.frame.height + 30 else { return }
+
+        let targetPt = CGPoint(x: localX, y: localY)
+        let cursor: CALayer
+        if let existing = virtualCursorLayer {
+            cursor = existing
+            let moveAnim = CABasicAnimation(keyPath: "position")
+            moveAnim.fromValue = existing.presentation()?.position ?? existing.position
+            moveAnim.toValue = targetPt
+            moveAnim.duration = 0.14
+            moveAnim.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            existing.position = targetPt
+            existing.add(moveAnim, forKey: "glide")
+        } else {
+            let container = CALayer()
+            container.bounds = CGRect(x: 0, y: 0, width: 54, height: 34)
+            container.anchorPoint = CGPoint(x: 0, y: 1) // tip of cursor arrow at (0, height) in AppKit bottom-left coords
+            container.position = targetPt
+
+            let arrow = CAShapeLayer()
+            let p = CGMutablePath()
+            p.move(to: CGPoint(x: 0, y: 34))
+            p.addLine(to: CGPoint(x: 0, y: 15))
+            p.addLine(to: CGPoint(x: 5, y: 20))
+            p.addLine(to: CGPoint(x: 10, y: 12))
+            p.addLine(to: CGPoint(x: 13, y: 14))
+            p.addLine(to: CGPoint(x: 8, y: 22))
+            p.addLine(to: CGPoint(x: 14, y: 22))
+            p.closeSubpath()
+            arrow.path = p
+            arrow.fillColor = NSColor(hex: 0x0EA5E9).cgColor
+            arrow.strokeColor = NSColor.white.cgColor
+            arrow.lineWidth = 1.4
+            arrow.shadowColor = NSColor(hex: 0x22D3EE).cgColor
+            arrow.shadowOpacity = 0.55
+            arrow.shadowRadius = 4
+            arrow.shadowOffset = .zero
+            container.addSublayer(arrow)
+
+            let pill = CALayer()
+            pill.frame = CGRect(x: 16, y: 4, width: 24, height: 15)
+            pill.backgroundColor = NSColor(hex: 0x4F46E5, alpha: 0.92).cgColor
+            pill.cornerRadius = 7.5
+            pill.borderColor = NSColor(hex: 0x38BDF8, alpha: 0.85).cgColor
+            pill.borderWidth = 1.0
+
+            let txt = CATextLayer()
+            txt.string = "AI"
+            txt.fontSize = 9.5
+            txt.font = NSFont.systemFont(ofSize: 9.5, weight: .bold)
+            txt.alignmentMode = .center
+            txt.foregroundColor = NSColor.white.cgColor
+            txt.contentsScale = scr.backingScaleFactor
+            txt.frame = CGRect(x: 0, y: 1, width: 24, height: 13)
+            pill.addSublayer(txt)
+            container.addSublayer(pill)
+
+            rootLayer.addSublayer(container)
+            virtualCursorLayer = container
+            cursor = container
+        }
+
+        cursor.opacity = 1.0
+        virtualCursorHideWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.hideVirtualCursor()
+        }
+        virtualCursorHideWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.4, execute: work)
+    }
+
+    public func hideVirtualCursor() {
+        virtualCursorHideWork?.cancel()
+        virtualCursorHideWork = nil
+        guard let layer = virtualCursorLayer else { return }
+        virtualCursorLayer = nil
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(0.22)
+        CATransaction.setCompletionBlock { layer.removeFromSuperlayer() }
+        layer.opacity = 0.0
         CATransaction.commit()
     }
 

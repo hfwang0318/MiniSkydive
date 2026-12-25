@@ -7,7 +7,8 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 ROOT="$(cd "$APP_DIR/.." && pwd)"
 
-ARCH="$(uname -m)"
+HOST_ARCH="$(uname -m)"
+ARCH="${SKYDIVE_ARCH:-$HOST_ARCH}"
 VOL_NAME="${SKYDIVE_VOL_NAME:-MiniSkydive}"
 APP_NAME="${SKYDIVE_APP_NAME:-MiniSkydive.app}"
 OUT_DIR="$ROOT/dist"
@@ -30,19 +31,20 @@ PBS_URL="https://github.com/astral-sh/python-build-standalone/releases/download/
 CACHE_DIR="${SKYDIVE_BUILD_CACHE:-$HOME/.cache/miniskydive-build}"
 CACHED_PBS="$CACHE_DIR/$PBS_TARBALL"
 
-echo "==> Step 1/5: Building Release app bundle"
-"$SCRIPT_DIR/bundle.sh"
-
 mkdir -p "$OUT_DIR" "$CACHE_DIR"
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/miniskydive-dmg.XXXXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
 
+echo "==> Step 1/5: Building Release app bundle (arch=$ARCH)"
+APP_BUILD_DIR="$STAGE/app_build"
+SKYDIVE_ARCH="$ARCH" SKYDIVE_SKIP_BRAIN_JSON=1 SKYDIVE_BUNDLE_OUT="$APP_BUILD_DIR" "$SCRIPT_DIR/bundle.sh"
+
 DMG_ROOT="$STAGE/dmg"
 mkdir -p "$DMG_ROOT"
 
-echo "==> Step 2/5: Staging $APP_NAME with self-contained relocatable Python 3.12 runtime"
+echo "==> Step 2/5: Staging $APP_NAME with self-contained relocatable Python 3.12 runtime ($PBS_TRIPLE)"
 DEST_APP="$DMG_ROOT/$APP_NAME"
-cp -R "$APP_DIR/build/MiniSkydive.app" "$DEST_APP"
+cp -R "$APP_BUILD_DIR/MiniSkydive.app" "$DEST_APP"
 
 BACKEND_DIR="$DEST_APP/Contents/Resources/backend"
 mkdir -p "$BACKEND_DIR" "$BACKEND_DIR/models"
@@ -88,6 +90,11 @@ fi
 
 tar -xzf "$CACHED_PBS" -C "$BACKEND_DIR"
 EMBED_PY="$BACKEND_DIR/python/bin/python3"
+if [ "$ARCH" = "x86_64" ] && [ "$HOST_ARCH" = "arm64" ]; then
+  RUN_PY=(arch -x86_64 "$EMBED_PY")
+else
+  RUN_PY=("$EMBED_PY")
+fi
 
 # Build & install clean non-editable skydive_agent + runtime wheels into bundled site-packages
 PKG_SRC="$STAGE/pkg_src"
@@ -97,19 +104,19 @@ rsync -a --exclude '__pycache__' --exclude '*.pyc' --exclude '*.pyo' --exclude '
   "$ROOT/src" "$PKG_SRC/"
 
 PYPI_FALLBACK="https://pypi.tuna.tsinghua.edu.cn/simple"
-"$EMBED_PY" -m pip install --quiet --disable-pip-version-check "$PKG_SRC" \
-  || "$EMBED_PY" -m pip install --quiet --disable-pip-version-check -i "$PYPI_FALLBACK" "$PKG_SRC"
+"${RUN_PY[@]}" -m pip install --quiet --disable-pip-version-check "$PKG_SRC" \
+  || "${RUN_PY[@]}" -m pip install --quiet --disable-pip-version-check -i "$PYPI_FALLBACK" "$PKG_SRC"
 
 if [ ! -f "$BACKEND_DIR/models/silero_vad.onnx" ]; then
-  "$EMBED_PY" -m pip install --quiet --no-deps silero-vad \
-    || "$EMBED_PY" -m pip install --quiet -i "$PYPI_FALLBACK" --no-deps silero-vad
-  SILERO_FOUND="$("$EMBED_PY" -c 'from skydive_agent.audio.vad import _locate_silero_onnx; print(_locate_silero_onnx())')"
+  "${RUN_PY[@]}" -m pip install --quiet --no-deps silero-vad \
+    || "${RUN_PY[@]}" -m pip install --quiet -i "$PYPI_FALLBACK" --no-deps silero-vad
+  SILERO_FOUND="$("${RUN_PY[@]}" -c 'from skydive_agent.audio.vad import _locate_silero_onnx; print(_locate_silero_onnx())')"
   cp "$SILERO_FOUND" "$BACKEND_DIR/models/silero_vad.onnx"
-  "$EMBED_PY" -m pip uninstall -y --quiet silero-vad || true
+  "${RUN_PY[@]}" -m pip uninstall -y --quiet silero-vad || true
 fi
 
 # Strip build-only packages, headers, Tcl/Tk, tests, and non-relocatable CLI script wrappers
-"$EMBED_PY" -m pip uninstall -y --quiet pip setuptools wheel 2>/dev/null || true
+"${RUN_PY[@]}" -m pip uninstall -y --quiet pip setuptools wheel 2>/dev/null || true
 rm -rf \
   "$BACKEND_DIR/python/include" \
   "$BACKEND_DIR/python/share" \
@@ -136,12 +143,23 @@ find "$BACKEND_DIR/python" -name '*.a' -delete
 
 # Pre-compile deterministic relative .pyc bytecode BEFORE codesign so startup is instant
 # and runtime (-B / PYTHONDONTWRITEBYTECODE=1) never mutates the signed .app bundle!
-"$EMBED_PY" -m compileall -q -f -p / "$BACKEND_DIR/python/lib/python3.12" || true
+"${RUN_PY[@]}" -m compileall -q -f -p / "$BACKEND_DIR/python/lib/python3.12" || true
 
-# Verify relocatability: ZERO Mach-O binary inside backend/python may link against /opt/homebrew, /usr/local, or /Users/*
-echo "==> Step 3/5: Auditing Mach-O relocatability & signing nested binaries"
+# Verify relocatability & target architecture: ZERO Mach-O binary may link against /opt/homebrew, /usr/local, or /Users/*,
+# and every Mach-O binary inside MiniSkydive.app MUST support target $ARCH.
+echo "==> Step 3/5: Auditing Mach-O architecture ($ARCH), relocatability & signing nested binaries"
+APP_MAIN_ARCHS="$(lipo -archs "$DEST_APP/Contents/MacOS/MiniSkydive")"
+if ! echo " $APP_MAIN_ARCHS " | grep -q " $ARCH "; then
+  echo "[ERR] Main executable $DEST_APP/Contents/MacOS/MiniSkydive has archs '$APP_MAIN_ARCHS', expected '$ARCH'" >&2
+  exit 1
+fi
 while IFS= read -r -d '' f; do
   if file -b "$f" | grep -q "Mach-O"; then
+    BIN_ARCHS="$(lipo -archs "$f" 2>/dev/null || true)"
+    if [ -n "$BIN_ARCHS" ] && ! echo " $BIN_ARCHS " | grep -q " $ARCH "; then
+      echo "[ERR] Mach-O binary $f has archs '$BIN_ARCHS', missing target '$ARCH'" >&2
+      exit 1
+    fi
     BAD_LINKS="$(otool -L "$f" | tail -n +2 | awk '{print $1}' | grep -E '^(/opt/homebrew|/usr/local|/Users/|/Library/Frameworks/Python)' || true)"
     if [ -n "$BAD_LINKS" ]; then
       echo "[ERR] Non-relocatable dylib link in $f:" >&2

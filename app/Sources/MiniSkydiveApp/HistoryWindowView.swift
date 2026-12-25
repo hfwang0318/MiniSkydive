@@ -23,11 +23,19 @@ struct HistoryWindowView: View {
             Divider()
 
             if vm.tasks.isEmpty {
-                ContentUnavailableView(
-                    "No Session History Yet",
-                    systemImage: "clock.arrow.circlepath",
-                    description: Text("Speak or enter a request in the Floating Bar to see live tasks, memory recalls, bash runs, and execution notes here.")
-                )
+#if swift(>=5.9)
+                if #available(macOS 14.0, *) {
+                    ContentUnavailableView(
+                        "No Session History Yet",
+                        systemImage: "clock.arrow.circlepath",
+                        description: Text("Speak or enter a request in the Floating Bar to see live tasks, memory recalls, bash runs, and execution notes here.")
+                    )
+                } else {
+                    historyEmptyStateFallback
+                }
+#else
+                historyEmptyStateFallback
+#endif
             } else {
                 List(vm.tasks) { task in
                     VStack(alignment: .leading, spacing: 6) {
@@ -71,6 +79,21 @@ struct HistoryWindowView: View {
             }
         }
         .frame(minWidth: 500, minHeight: 420)
+    }
+
+    private var historyEmptyStateFallback: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "clock.arrow.circlepath")
+                .font(.system(size: 34))
+                .foregroundStyle(.secondary)
+            Text("No Session History Yet")
+                .font(.system(size: 15, weight: .semibold))
+            Text("Speak or enter a request in the Floating Bar to see live tasks, memory recalls, bash runs, and execution notes here.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func badgeColor(_ state: String) -> Color {

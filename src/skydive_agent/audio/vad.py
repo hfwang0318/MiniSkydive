@@ -4,6 +4,7 @@ from __future__ import annotations
 import array
 import importlib.util
 import math
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Literal, Protocol, runtime_checkable
@@ -311,7 +312,19 @@ def make_vad(cfg: VADConfig | None = None) -> StreamingVAD:
     if b == "energy":
         return EnergyVAD(c)
     if b == "silero":
-        return SileroVAD(c)
+        try:
+            return SileroVAD(c)
+        except Exception as exc:
+            # A missing `silero-vad` package / model file must not stop the brain from starting
+            # (it used to crash every fresh Windows/Linux source install, whose config says "silero").
+            print(
+                f"[MiniSkydive] WARNING: Silero VAD unavailable ({exc}); using the built-in energy VAD instead. "
+                "Voice detection is less robust to background noise. To restore Silero run: "
+                "pip install --no-deps silero-vad",
+                file=sys.stderr,
+                flush=True,
+            )
+            return EnergyVAD(c)
     if b == "auto":
         try:
             return SileroVAD(c)

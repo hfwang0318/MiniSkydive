@@ -6,14 +6,19 @@ import ai.miniskydive.app.brain.LocalSpeechEngine
 import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.NoiseSuppressor
+import android.os.Build
 import android.os.PowerManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.nio.ByteBuffer
@@ -33,6 +38,7 @@ class VoiceInputController(
 ) {
     private val appContext = context.applicationContext
     private val powerManager = appContext.getSystemService(Context.POWER_SERVICE) as PowerManager
+    private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val localSpeech = LocalSpeechEngine(appContext.assets)
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val listeningEnabled = AtomicBoolean(false)
@@ -78,84 +84,161 @@ class VoiceInputController(
                 onStatusError("麦克风初始化失败，请检查录音权限")
                 return@launch
             }
-            val recorder = try {
-                AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
-                    sampleRate,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    (minBuf * 2).coerceAtLeast(sampleRate * 2)
-                )
-            } catch (e: Exception) {
-                onStatusError("无法打开麦克风: ${e.message}")
-                return@launch
-            }
-
-            if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-                recorder.release()
-                onStatusError("麦克风未授权或被其他应用占用")
-                return@launch
-            }
-
             val shortWin = ShortArray(512)
             val floatWin = FloatArray(512)
-            var voicedWindows = 0
-            var bargeInFired = false
+            var reopenBackoffMs = 350L
 
-            try {
-                recorder.startRecording()
-                while (isActive) {
-                    var offset = 0
-                    while (offset < 512 && isActive) {
-                        val n = recorder.read(shortWin, offset, 512 - offset)
-                        if (n <= 0) break
-                        offset += n
-                    }
-                    if (offset < 512) continue
-
-                    // Never process ambient audio or trigger screen actions while the phone screen is off/locked
-                    if (!powerManager.isInteractive) {
-                        if (voicedWindows > 0) {
-                            voicedWindows = 0
-                            bargeInFired = false
-                            localSpeech.resetVad()
-                        }
-                        continue
-                    }
-
-                    var sumSq = 0.0
-                    for (i in 0 until 512) {
-                        val f = shortWin[i] / 32768.0f
-                        floatWin[i] = f
-                        sumSq += (f * f).toDouble()
-                    }
-                    val winDbfs = rmsDbfsFromMeanSq(sumSq / 512.0)
-
-                    val (speaking, completedSegments) = localSpeech.feedWindow(floatWin)
-                    if (speaking && winDbfs >= -44.0) {
-                        voicedWindows++
-                        // Require >= ~224ms (7 windows) of near-field speech before interrupting a running task
-                        if (voicedWindows >= 7 && !bargeInFired && listeningEnabled.get()) {
-                            bargeInFired = true
-                            onSpeechStart()
-                        }
-                    } else if (!speaking) {
-                        voicedWindows = 0
-                        bargeInFired = false
-                    }
-
-                    for (seg in completedSegments) {
-                        if (listeningEnabled.get() && segmentRmsDbfs(seg) >= -44.0) {
-                            dispatchSegment(sessionScope, seg, sampleRate)
-                        }
-                    }
+            // Outer recovery loop: automatically re-acquires AudioRecord if a video/media app
+            // preempts or silences the background microphone stream on Android 10+.
+            while (isActive && listeningEnabled.get()) {
+                val recorder = try {
+                    AudioRecord(
+                        MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                        sampleRate,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        (minBuf * 2).coerceAtLeast(sampleRate * 2)
+                    )
+                } catch (e: Exception) {
+                    onStatusError("无法打开麦克风: ${e.message}")
+                    delay(reopenBackoffMs)
+                    reopenBackoffMs = (reopenBackoffMs * 2).coerceAtMost(2500L)
+                    continue
                 }
-            } finally {
+
+                if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+                    recorder.release()
+                    delay(reopenBackoffMs)
+                    reopenBackoffMs = (reopenBackoffMs * 2).coerceAtMost(2500L)
+                    continue
+                }
+
+                // Attach hardware Acoustic Echo Cancellation (AEC) & Noise Suppression (NS)
+                // without switching AudioManager mode so loudspeaker video playback stays normal.
+                var aec: AcousticEchoCanceler? = null
+                var ns: NoiseSuppressor? = null
                 try {
-                    recorder.stop()
+                    if (AcousticEchoCanceler.isAvailable()) {
+                        aec = AcousticEchoCanceler.create(recorder.audioSessionId)?.apply { enabled = true }
+                    }
                 } catch (_: Exception) {
                 }
-                recorder.release()
+                try {
+                    if (NoiseSuppressor.isAvailable()) {
+                        ns = NoiseSuppressor.create(recorder.audioSessionId)?.apply { enabled = true }
+                    }
+                } catch (_: Exception) {
+                }
+
+                var voicedWindows = 0
+                var bargeInFired = false
+                var consecutiveReadErrors = 0
+                var consecutiveZeroWindows = 0
+                var needReopen = false
+
+                try {
+                    recorder.startRecording()
+                    reopenBackoffMs = 350L
+                    localSpeech.resetVad()
+
+                    while (isActive && listeningEnabled.get()) {
+                        var offset = 0
+                        var readFailed = false
+                        while (offset < 512 && isActive) {
+                            val n = recorder.read(shortWin, offset, 512 - offset)
+                            if (n <= 0) {
+                                readFailed = true
+                                break
+                            }
+                            offset += n
+                        }
+                        if (readFailed || offset < 512) {
+                            consecutiveReadErrors++
+                            if (consecutiveReadErrors >= 12) {
+                                needReopen = true
+                                break
+                            }
+                            delay(40L)
+                            continue
+                        }
+                        consecutiveReadErrors = 0
+
+                        // Never process ambient audio or trigger screen actions while the phone screen is off/locked
+                        if (!powerManager.isInteractive) {
+                            if (voicedWindows > 0) {
+                                voicedWindows = 0
+                                bargeInFired = false
+                                localSpeech.resetVad()
+                            }
+                            continue
+                        }
+
+                        var sumSq = 0.0
+                        for (i in 0 until 512) {
+                            val f = shortWin[i] / 32768.0f
+                            floatWin[i] = f
+                            sumSq += (f * f).toDouble()
+                        }
+
+                        // Detect Android OS privacy silencing (e.g. after video/call app preempts mic):
+                        // 120 consecutive all-zero windows (~3.8s) while interactive -> re-open AudioRecord.
+                        if (sumSq == 0.0) {
+                            consecutiveZeroWindows++
+                            if (consecutiveZeroWindows >= 120) {
+                                needReopen = true
+                                break
+                            }
+                            continue
+                        }
+                        consecutiveZeroWindows = 0
+
+                        val winDbfs = rmsDbfsFromMeanSq(sumSq / 512.0)
+                        val mediaPlaying = audioManager.isMusicActive
+                        // During video playback, require closer/louder user speech to barge-in and interrupt tasks
+                        val bargeInThreshold = if (mediaPlaying) -30.0 else -44.0
+                        val segmentThreshold = if (mediaPlaying) -38.0 else -44.0
+
+                        val (speaking, completedSegments) = localSpeech.feedWindow(floatWin)
+                        if (speaking && winDbfs >= bargeInThreshold) {
+                            voicedWindows++
+                            // Require >= ~224ms (7 windows) of near-field speech before interrupting a running task
+                            if (voicedWindows >= 7 && !bargeInFired && listeningEnabled.get()) {
+                                bargeInFired = true
+                                onSpeechStart()
+                            }
+                        } else if (!speaking) {
+                            voicedWindows = 0
+                            bargeInFired = false
+                        }
+
+                        for (seg in completedSegments) {
+                            if (listeningEnabled.get() && segmentRmsDbfs(seg) >= segmentThreshold) {
+                                dispatchSegment(sessionScope, seg, sampleRate)
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                    needReopen = true
+                } finally {
+                    try {
+                        aec?.release()
+                    } catch (_: Exception) {
+                    }
+                    try {
+                        ns?.release()
+                    } catch (_: Exception) {
+                    }
+                    try {
+                        recorder.stop()
+                    } catch (_: Exception) {
+                    }
+                    recorder.release()
+                }
+
+                if (needReopen && isActive && listeningEnabled.get()) {
+                    delay(reopenBackoffMs)
+                    reopenBackoffMs = (reopenBackoffMs * 2).coerceAtMost(2000L)
+                }
             }
         }
     }

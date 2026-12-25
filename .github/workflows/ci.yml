@@ -1,0 +1,210 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+      - "fix/**"
+      - "chore/**"
+  pull_request:
+    branches:
+      - main
+      - "feat/**"
+      - "fix/**"
+      - "chore/**"
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  python-linux:
+    name: Python & Linux Xvfb Suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Linux desktop & audio test libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libportaudio2 \
+            python3-tk \
+            x11-xserver-utils \
+            xdotool \
+            xvfb
+
+      - name: Install Python dependencies (offline ONNX VAD, zero external LLM calls)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+          pip install --no-deps silero-vad
+          pip install mss
+
+      - name: Run full pytest suite under Xvfb
+        run: xvfb-run -a pytest -q
+
+      - name: Audit core algorithm diff scope
+        if: always()
+        run: |
+          BASE_REF="${{ github.event.pull_request.base.sha || 'origin/main' }}"
+          CORE_LINES=$(git diff "$BASE_REF"...HEAD -- \
+            src/skydive_agent/agent/ \
+            src/skydive_agent/context/ \
+            src/skydive_agent/actions/parser.py \
+            src/skydive_agent/llm/ 2>/dev/null | wc -l | tr -d ' ')
+          {
+            echo "### Core Reasoning / Memory / Parser / LLM Diff Audit"
+            if [ "${CORE_LINES:-0}" -eq 0 ]; then
+              echo "- **0 lines** modified in core algorithm modules (\`agent/\`, \`context/\`, \`parser.py\`, \`llm/\`)."
+            else
+              echo "- **${CORE_LINES} diff lines** touch core algorithm modules — requires maintainer review & live VLM regression check before merge."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  python-windows:
+    name: Windows Companion & Win32 Suite
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Set up Go 1.24
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+          pip install --no-deps silero-vad
+
+      - name: Run full pytest suite on Windows
+        run: pytest -q
+
+      - name: Build MiniSkydive.exe & verify Windows Go launcher + port-conflict live boot
+        working-directory: windows/launcher
+        shell: pwsh
+        run: |
+          $env:MINISKYDIVE_TEST_PYTHON = (python -c "import sys; print(sys.executable)").Trim()
+          go test -v ./...
+          go build -trimpath -ldflags="-s -w -H=windowsgui" -o "$env:RUNNER_TEMP\MiniSkydive.exe" ./cmd/launcher
+          if (!(Test-Path "$env:RUNNER_TEMP\MiniSkydive.exe")) { throw "MiniSkydive.exe build failed" }
+
+  macos-app:
+    name: macOS Swift App & Python Suite
+    runs-on: macos-15-intel
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build MiniSkydiveApp & run MiniSkydiveKit Swift tests
+        working-directory: app
+        run: |
+          swift build
+          swift test
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Python dependencies & run macOS pytest suite
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+          pip install --no-deps silero-vad
+          pytest -q
+
+  android-app:
+    name: Android Kotlin Build & Unit Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Ensure Android SDK platform 34 & build-tools
+        run: |
+          SDKMGR="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMGR" ]; then
+            SDKMGR=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager | head -n 1)
+          fi
+          yes | "$SDKMGR" --licenses >/dev/null || true
+          "$SDKMGR" "platforms;android-34" "build-tools;34.0.0" >/dev/null
+
+      - name: Cache sherpa-onnx Android AAR
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/sherpa-onnx-aar
+          key: sherpa-onnx-aar-v2.0.4
+
+      - name: Stage sherpa-onnx AAR
+        run: |
+          mkdir -p ~/.cache/sherpa-onnx-aar android/app/libs
+          AAR_CACHE=~/.cache/sherpa-onnx-aar/sherpa-onnx-static-link-onnxruntime-2.0.4.aar
+          if [ ! -s "$AAR_CACHE" ]; then
+            curl -fL --retry 4 -o "$AAR_CACHE" \
+              "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-static-link-onnxruntime-2.0.4.aar"
+          fi
+          cp "$AAR_CACHE" android/app/libs/sherpa-onnx-static-link-onnxruntime-2.0.4.aar
+
+      - name: Set up Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+
+      - name: Compile Kotlin & run Android unit tests
+        working-directory: android
+        run: gradle :app:compileDebugKotlin :app:testDebugUnitTest --no-daemon
+
+  arena-smoke:
+    name: SkyDive Arena Offline Smoke Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install Playwright Chromium
+        run: |
+          python -m pip install --upgrade pip
+          pip install playwright
+          playwright install --with-deps chromium
+
+      - name: Build portable SkyDive-Arena bundle & run 13-game EN/ZH offline smoke test
+        run: |
+          python skydive-arena/build.py
+          python skydive-arena/check.py skydive-arena/index.html SkyDive-Arena.html

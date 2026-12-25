@@ -31,14 +31,22 @@ find_python() {
   return 1
 }
 
+# Silero VAD ONNX weights, installed WITHOUT the 2 GB PyTorch. Optional: if the download fails the
+# brain falls back to its built-in energy VAD, so warn and keep installing instead of aborting.
+install_silero_vad() {
+  if ! "$@" --no-deps silero-vad; then
+    echo "[WARN] silero-vad could not be installed; MiniSkydive will fall back to the built-in energy VAD." >&2
+    echo "       Retry later with: $* --no-deps silero-vad" >&2
+  fi
+}
+
 if command -v uv >/dev/null 2>&1; then
   echo "[..] Setting up Python virtualenv via uv..."
   if [ ! -x "$ROOT/.venv/bin/python" ]; then
     uv venv --python 3.12 "$ROOT/.venv" || uv venv "$ROOT/.venv"
   fi
   uv pip install --python "$ROOT/.venv/bin/python" -e "$ROOT"
-  # Install Silero VAD ONNX weights WITHOUT pulling 2GB PyTorch
-  uv pip install --python "$ROOT/.venv/bin/python" --no-deps silero-vad
+  install_silero_vad uv pip install --python "$ROOT/.venv/bin/python"
 else
   PY_BIN="$(find_python || true)"
   if [ -z "$PY_BIN" ]; then
@@ -51,8 +59,7 @@ else
   fi
   "$ROOT/.venv/bin/python" -m pip install --upgrade pip wheel setuptools
   "$ROOT/.venv/bin/python" -m pip install -e "$ROOT"
-  # Install Silero VAD ONNX weights WITHOUT pulling 2GB PyTorch
-  "$ROOT/.venv/bin/python" -m pip install --no-deps silero-vad
+  install_silero_vad "$ROOT/.venv/bin/python" -m pip install
 fi
 
 # 3. Verify local Silero ONNX VAD + Quartz bindings

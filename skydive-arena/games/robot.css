@@ -1,0 +1,35 @@
+/* E5 Conveyor Robot. Everything lives inside the 1000x560 #stage. */
+.rb{position:absolute;inset:0;background:#0f1a28;color:#e8eef6;font:14px/1.35 system-ui,sans-serif;overflow:hidden}
+.rb-gl{position:absolute;inset:0;width:1000px;height:560px;display:block;cursor:crosshair;touch-action:none}
+.rb-gl{z-index:1}
+.rb-cap{position:absolute;z-index:3;font-size:11px;font-weight:700;letter-spacing:.04em;padding:2px 7px;border-radius:6px;background:#0f1a28b8;color:#cfe0f2;pointer-events:none}
+.rb-cap-main{left:12px;bottom:40px}
+.rb-cap-wrist{left:728px;top:6px}
+.rb-cap-top{left:728px;top:206px}
+.rb-hud{position:absolute;z-index:3;left:12px;top:10px;display:flex;gap:8px;align-items:center;pointer-events:none}
+.rb-hud>*{background:#0f1a28d0;border-radius:9px;padding:5px 10px;font-weight:700}
+.rb-lv{background:#3a6df0!important;color:#fff}
+.rb-clock{font-variant-numeric:tabular-nums;min-width:54px;text-align:center}
+.rb-clock.low{color:#ff8f8f}
+.rb-voice{animation:rb-pulse .6s ease-in-out infinite alternate}
+@keyframes rb-pulse{to{transform:scale(1.18);background:#3a6df0}}
+.rb-toast{position:absolute;z-index:4;left:360px;top:12px;transform:translateX(-50%);background:#0f1a28e6;border-radius:10px;padding:7px 14px;font-weight:700;pointer-events:none;white-space:nowrap}
+.rb-toast.ok{color:#7ff0b2}.rb-toast.bad{color:#ffb0a0}
+.rb-card{position:absolute;z-index:5;left:160px;top:120px;width:400px;background:#fffffff2;color:#18253a;border-radius:18px;padding:18px 22px;box-shadow:0 14px 40px #0005;text-align:center;pointer-events:none}
+.rb-card h3{margin:0 0 12px;font-size:20px}
+.rb-card p{margin:12px 0 10px;color:#4c5b70;font-size:13px}
+.rb-card .rb-chip{background:#eef2f7;color:#18253a;font-size:18px;padding:6px 12px}
+.rb-bar{height:6px;border-radius:3px;background:#dfe6ef;overflow:hidden}.rb-bar i{display:block;height:100%;width:100%;background:#3a6df0}
+.rb-chips{display:flex;flex-wrap:wrap;gap:6px;justify-content:center}
+.rb-chip{display:inline-flex;align-items:center;gap:6px;background:#1c2a3d;border-radius:8px;padding:4px 9px;font-weight:600}
+.rb-chip i{width:14px;height:14px;border-radius:50%;display:inline-block;box-shadow:0 0 0 2px #fff8}
+.rb-side{position:absolute;z-index:3;left:720px;top:400px;width:280px;height:160px;box-sizing:border-box;padding:10px 12px;background:#132235fe;border-top:1px solid #2b3d55;display:flex;flex-direction:column;gap:8px}
+.rb-side h4{margin:0 0 6px;font-size:12px;color:#9fb4cc;letter-spacing:.06em}
+.rb-side p{margin:4px 0 0;font-size:12px;color:#a9bbd0}
+.rb-side .rb-chips{justify-content:flex-start}
+.rb-hidden{color:#ffd27a!important;font-weight:700;font-size:13px!important}
+.rb-grip{margin-top:auto;font-size:12px;font-weight:700;color:#bcd3ea;background:#0f1a28;border-radius:8px;padding:5px 9px}
+.rb-grip.hold{color:#fbbf24}
+.rb-keys{position:absolute;z-index:3;left:0;bottom:0;width:720px;box-sizing:border-box;padding:7px 12px;background:#0f1a28d8;font-size:12.5px;color:#d3e0ee;text-align:center;pointer-events:none}
+.rb-guide{position:absolute;z-index:9;inset:0;background:#0f1a28;color:#cfdded;padding:80px;box-sizing:border-box;text-align:center;font-size:18px;line-height:1.65}
+.rb-guide:not([hidden]){display:grid;place-content:center}

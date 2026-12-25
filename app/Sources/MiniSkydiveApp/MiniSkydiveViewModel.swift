@@ -58,8 +58,18 @@ final class MiniSkydiveViewModel: ObservableObject {
             overlay.model.routeRepliesToCaptions = routeRepliesToCaptions
         }
     }
+    @Published var virtualCursorEnabled: Bool {
+        didSet {
+            defaults.set(virtualCursorEnabled, forKey: "ms.virtualCursor")
+            overlay.virtualCursorEnabled = virtualCursorEnabled
+            if !virtualCursorEnabled {
+                overlay.hideVirtualCursor()
+            }
+        }
+    }
 
-    // Vision LLM + ASR API config
+    // Vision LLM / Realtime API + ASR API config
+    @Published var llmDialect: String = "deepseek" // "deepseek" (HTTP VLM) | "openai_realtime" | "gemini_live"
     @Published var llmBaseURL: String = ""
     @Published var llmModel: String = ""
     @Published var llmTokenInput: String = ""
@@ -102,6 +112,8 @@ final class MiniSkydiveViewModel: ObservableObject {
         self.driveMode = defaults.object(forKey: "ms.driveMode") == nil ? true : defaults.bool(forKey: "ms.driveMode")
         self.letModelSeeOwnWindow = defaults.bool(forKey: "ms.seeOwnWindow")
         self.routeRepliesToCaptions = defaults.bool(forKey: "ms.routeCaptions")
+        self.virtualCursorEnabled = defaults.object(forKey: "ms.virtualCursor") == nil ? true : defaults.bool(forKey: "ms.virtualCursor")
+        self.llmDialect = defaults.string(forKey: "ms.saved.llmDialect") ?? "deepseek"
         self.llmBaseURL = defaults.string(forKey: "ms.saved.llmBaseURL") ?? ""
         self.llmModel = defaults.string(forKey: "ms.saved.llmModel") ?? ""
         self.asrMode = defaults.string(forKey: "ms.saved.asrMode") ?? "local"
@@ -115,6 +127,7 @@ final class MiniSkydiveViewModel: ObservableObject {
         self.session.delegate = self
 
         overlay.model.routeRepliesToCaptions = routeRepliesToCaptions
+        overlay.virtualCursorEnabled = virtualCursorEnabled
         overlay.model.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
@@ -197,6 +210,9 @@ final class MiniSkydiveViewModel: ObservableObject {
         connectionNote = "Starting local runtime..."
 
         var env: [String: String] = [:]
+        if let savedDialect = defaults.string(forKey: "ms.saved.llmDialect"), !savedDialect.isEmpty {
+            env["SKYDIVE_DS_LLM_DIALECT"] = savedDialect
+        }
         if let savedURL = defaults.string(forKey: "ms.saved.llmBaseURL"), !savedURL.isEmpty {
             env["SKYDIVE_API_BASE_URL"] = savedURL
         }
@@ -230,7 +246,7 @@ final class MiniSkydiveViewModel: ObservableObject {
                 wsURL: wsURL,
                 extraEnv: env,
                 onProgress: { [weak self] msg in
-                    Task { @MainActor in self?.connectionNote = msg }
+                    Task { @MainActor [weak self] in self?.connectionNote = msg }
                 }
             )
             switch outcome {
@@ -252,13 +268,16 @@ final class MiniSkydiveViewModel: ObservableObject {
     func syncConfigFromBackend() async {
         Task { await syncDeviceFromBackend(scanADB: false) }
         guard let cfg = await SkydiveSessionClient.fetchRuntimeConfig(wsURL: parsedWSURL) else { return }
+        llmDialect = cfg.llmDialect
         llmBaseURL = cfg.llmBaseURL
         llmModel = cfg.llmModel
         hasSavedLLMToken = cfg.llmHasToken || (KeychainStore.load(account: llmKeyAccount) != nil)
+        virtualCursorEnabled = cfg.virtualCursor
         asrMode = cfg.asrMode
         asrEndpoint = cfg.asrEndpoint
         asrModel = cfg.asrModel
         hasSavedASRToken = cfg.asrHasToken || (KeychainStore.load(account: asrKeyAccount) != nil)
+        session.screenCapture.updateCaptureQuality(maxEdge: cfg.captureMaxEdge, jpegQuality: cfg.captureJpegQuality)
     }
 
     private var backendHTTPBase: URL {
@@ -354,10 +373,12 @@ final class MiniSkydiveViewModel: ObservableObject {
         Task {
             let result = await SkydiveSessionClient.postRuntimeConfig(
                 wsURL: parsedWSURL,
+                llmDialect: llmDialect,
                 llmBaseURL: llmBaseURL,
                 llmModel: llmModel,
                 llmToken: effectiveLLMTok,
                 clearLLMToken: clearLLMToken,
+                virtualCursor: virtualCursorEnabled,
                 asrMode: asrMode,
                 asrEndpoint: asrEndpoint,
                 asrModel: asrModel,
@@ -367,13 +388,16 @@ final class MiniSkydiveViewModel: ObservableObject {
             self.isSavingConfig = false
             switch result {
             case .success(let updated):
+                self.llmDialect = updated.llmDialect
                 self.llmBaseURL = updated.llmBaseURL
                 self.llmModel = updated.llmModel
+                self.virtualCursorEnabled = updated.virtualCursor
                 self.asrMode = updated.asrMode
                 self.asrEndpoint = updated.asrEndpoint
                 self.asrModel = updated.asrModel
                 self.hasSavedLLMToken = updated.llmHasToken
                 self.hasSavedASRToken = updated.asrHasToken
+                self.defaults.set(updated.llmDialect, forKey: "ms.saved.llmDialect")
                 self.defaults.set(updated.llmBaseURL, forKey: "ms.saved.llmBaseURL")
                 self.defaults.set(updated.llmModel, forKey: "ms.saved.llmModel")
                 self.defaults.set(updated.asrMode, forKey: "ms.saved.asrMode")
@@ -463,7 +487,7 @@ final class MiniSkydiveViewModel: ObservableObject {
     private func startPermissionWatchdog() {
         permissionTimer?.invalidate()
         permissionTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
-            Task { @MainActor in
+            Task { @MainActor [weak self] in
                 self?.pollPermissionsAndRecover()
             }
         }
@@ -483,7 +507,7 @@ final class MiniSkydiveViewModel: ObservableObject {
                 await MainActor.run { self.refreshPermissions() }
             }
         }
-        if liveEnabled && hasMicPermission && !session.micCapture.isRunning {
+        if liveEnabled && hasMicPermission && !session.micCapture.isRunning && !session.micCapture.isRestarting {
             session.micCapture.start()
         }
     }
@@ -549,13 +573,13 @@ final class MiniSkydiveViewModel: ObservableObject {
 
     private func wireHotkeys() {
         hotkeys.onToggleVoiceMute = { [weak self] in
-            Task { @MainActor in self?.toggleLive() }
+            Task { @MainActor [weak self] in self?.toggleLive() }
         }
         hotkeys.onToggleFloatingBar = { [weak self] in
-            Task { @MainActor in self?.onToggleBarRequested?() }
+            Task { @MainActor [weak self] in self?.onToggleBarRequested?() }
         }
         hotkeys.onToggleDrawMode = { [weak self] in
-            Task { @MainActor in self?.overlay.toggleDrawMode() }
+            Task { @MainActor [weak self] in self?.overlay.toggleDrawMode() }
         }
         hotkeys.onEscapePressed = { [weak self] isDouble in
             Task { @MainActor in
@@ -703,6 +727,12 @@ extension MiniSkydiveViewModel: SkydiveSessionDelegate {
     nonisolated func sessionDidExecuteClick(atDisplayPoint point: CGPoint) {
         Task { @MainActor in
             self.overlay.showClickRipple(atDisplayPoint: point)
+        }
+    }
+
+    nonisolated func sessionDidMoveVirtualCursor(atDisplayPoint point: CGPoint, verb: String) {
+        Task { @MainActor in
+            self.overlay.showVirtualCursor(atDisplayPoint: point, verb: verb)
         }
     }
 

@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreAudio
 import Foundation
 
 /// Clean-room AVAudioEngine microphone streamer outputting 24 kHz mono PCM16 chunks
@@ -23,9 +24,68 @@ public final class MicCaptureEngine {
     private var consecutiveZeroBuffers: Int = 0
     private var aecDisabledByFallback: Bool = false
     private var configChangeObserver: NSObjectProtocol?
+    private var lastEngineStartAt: TimeInterval = 0
+    private var recentRouteChangeTimestamps: [TimeInterval] = []
+    private var restartGeneration: UInt64 = 0
+    private var isRestartScheduled: Bool = false
+    private let defaultInputDeviceAvailable: () -> Bool
     private let lock = NSLock()
 
-    public init() {
+    public var isRestarting: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return isRestartScheduled
+    }
+
+    /// Query CoreAudio for a valid system default audio input device with at least one input channel.
+    /// Prevents uncatchable ObjC NSExceptions in `AVAudioIONode.setVoiceProcessingEnabled(true)`
+    /// (`AUInterfaceBaseV3: _auv3 != nil`) on Macs without a default microphone (e.g. Mac mini, Issue #27).
+    public static func systemHasDefaultAudioInputDevice() -> Bool {
+        var deviceID = AudioDeviceID(kAudioObjectUnknown)
+        var dataSize = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = AudioObjectGetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &addr,
+            0,
+            nil,
+            &dataSize,
+            &deviceID
+        )
+        guard status == noErr, deviceID != kAudioObjectUnknown else {
+            return false
+        }
+
+        // Also confirm the default input device exposes at least one input channel.
+        var streamAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreamConfiguration,
+            mScope: kAudioDevicePropertyScopeInput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var streamSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(deviceID, &streamAddr, 0, nil, &streamSize) == noErr,
+              streamSize > 0 else {
+            return false
+        }
+        let rawBuf = UnsafeMutableRawPointer.allocate(
+            byteCount: Int(streamSize),
+            alignment: MemoryLayout<AudioBufferList>.alignment
+        )
+        defer { rawBuf.deallocate() }
+        guard AudioObjectGetPropertyData(deviceID, &streamAddr, 0, nil, &streamSize, rawBuf) == noErr else {
+            return false
+        }
+        let bufferList = UnsafeMutableAudioBufferListPointer(rawBuf.assumingMemoryBound(to: AudioBufferList.self))
+        let totalInputChannels = bufferList.reduce(0) { $0 + Int($1.mNumberChannels) }
+        return totalInputChannels > 0
+    }
+
+    public init(defaultInputDeviceAvailable: @escaping () -> Bool = MicCaptureEngine.systemHasDefaultAudioInputDevice) {
+        self.defaultInputDeviceAvailable = defaultInputDeviceAvailable
         self.targetFormat = AVAudioFormat(
             commonFormat: .pcmFormatInt16,
             sampleRate: 24_000,
@@ -44,6 +104,14 @@ public final class MicCaptureEngine {
         lock.lock()
         if isRunning {
             lock.unlock()
+            return
+        }
+
+        guard defaultInputDeviceAvailable() else {
+            isRunning = false
+            lock.unlock()
+            NSLog("MiniSkydive: No default audio input device available; skipping microphone capture")
+            onError?("No default microphone input device found — voice input disabled (check System Settings → Sound → Input)")
             return
         }
 
@@ -96,12 +164,33 @@ public final class MicCaptureEngine {
             NotificationCenter.default.removeObserver(obs)
             configChangeObserver = nil
         }
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
+        isRestartScheduled = false
+        guard defaultInputDeviceAvailable() else {
+            if engine.isRunning {
+                engine.stop()
+            }
+            isRunning = false
+            return false
+        }
 
-        // Always allocate a fresh AVAudioEngine so stale/broken CoreAudio graphs never persist
-        let freshEngine = AVAudioEngine()
-        self.engine = freshEngine
+        let inputNode = engine.inputNode
+        inputNode.removeTap(onBus: 0)
+        if engine.isRunning {
+            engine.stop()
+        }
+        // Disable VoiceProcessingIO before reset when switching to raw mic, and REUSE `self.engine`
+        // rather than reallocating a new AVAudioEngine — deallocating a VoiceProcessingIO AVAudioEngine
+        // on macOS with USB/virtual audio devices can throw an uncatchable ObjC NSException in
+        // AUGraphNodeIOV3::DeallocateInputBlock() (Issue #21).
+        if !useAEC && voiceProcessingActive {
+            do {
+                try inputNode.setVoiceProcessingEnabled(false)
+            } catch {
+                NSLog("MiniSkydive: Warning disabling VoiceProcessingIO (%@)", error.localizedDescription)
+            }
+        }
+        engine.reset()
+
         self.converter = nil
         self.monoSourceFormat = nil
         self.activeInputFormat = nil
@@ -109,16 +198,31 @@ public final class MicCaptureEngine {
         self.consecutiveZeroBuffers = 0
         self.isDeliveringZeroSilence = false
 
-        let inputNode = freshEngine.inputNode
+        // Guard against missing/disconnected input device before invoking VoiceProcessingIO or installTap,
+        // both of which can raise an uncatchable ObjC NSException when hardware format is 0 Hz / 0 ch (Issue #27).
+        let rawInputFmt = inputNode.inputFormat(forBus: 0)
+        guard rawInputFmt.sampleRate > 0 && rawInputFmt.channelCount > 0 else {
+            NSLog("MiniSkydive: Input node has invalid hardware format (%.0f Hz, %d ch); skipping engine start",
+                  rawInputFmt.sampleRate, rawInputFmt.channelCount)
+            isRunning = false
+            return false
+        }
+
         if useAEC {
             do {
                 try inputNode.setVoiceProcessingEnabled(true)
                 inputNode.isVoiceProcessingBypassed = false
                 inputNode.isVoiceProcessingAGCEnabled = true
-                inputNode.voiceProcessingOtherAudioDuckingConfiguration = AVAudioVoiceProcessingOtherAudioDuckingConfiguration(
-                    enableAdvancedDucking: false,
-                    duckingLevel: .min
-                )
+#if swift(>=5.9)
+                if #available(macOS 14.0, *) {
+                    inputNode.voiceProcessingOtherAudioDuckingConfiguration = AVAudioVoiceProcessingOtherAudioDuckingConfiguration(
+                        enableAdvancedDucking: false,
+                        duckingLevel: .min
+                    )
+                }
+#endif
+                // Swift < 5.9 / macOS 13 lacks the macOS 14-only ducking configuration API;
+                // AEC voice processing itself stays enabled.
                 voiceProcessingActive = true
             } catch {
                 voiceProcessingActive = false
@@ -127,24 +231,28 @@ public final class MicCaptureEngine {
         }
 
         let hwFormat = inputNode.outputFormat(forBus: 0)
-        let tapFormat: AVAudioFormat? = (hwFormat.sampleRate > 0 && hwFormat.channelCount > 0) ? hwFormat : nil
-        if let tf = tapFormat {
-            configureConverter(for: tf)
+        guard hwFormat.sampleRate > 0 && hwFormat.channelCount > 0 else {
+            NSLog("MiniSkydive: Input node output format invalid after setup (%.0f Hz, %d ch); skipping tap",
+                  hwFormat.sampleRate, hwFormat.channelCount)
+            isRunning = false
+            return false
         }
+        configureConverter(for: hwFormat)
 
-        let tapBufferFrames = AVAudioFrameCount(max(512, Int((tapFormat?.sampleRate ?? 48_000) * 0.04)))
+        let tapBufferFrames = AVAudioFrameCount(max(512, Int(hwFormat.sampleRate * 0.04)))
         inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: tapBufferFrames, format: tapFormat) { [weak self] buffer, _ in
+        inputNode.installTap(onBus: 0, bufferSize: tapBufferFrames, format: hwFormat) { [weak self] buffer, _ in
             self?.processInputBuffer(buffer)
         }
 
         do {
-            freshEngine.prepare()
-            try freshEngine.start()
+            engine.prepare()
+            try engine.start()
             isRunning = true
+            lastEngineStartAt = ProcessInfo.processInfo.systemUptime
             configChangeObserver = NotificationCenter.default.addObserver(
                 forName: .AVAudioEngineConfigurationChange,
-                object: freshEngine,
+                object: engine,
                 queue: .main
             ) { [weak self] _ in
                 self?.handleAudioRouteChange()
@@ -152,7 +260,7 @@ public final class MicCaptureEngine {
             return true
         } catch {
             inputNode.removeTap(onBus: 0)
-            freshEngine.stop()
+            engine.stop()
             isRunning = false
             return false
         }
@@ -160,13 +268,50 @@ public final class MicCaptureEngine {
 
     private func handleAudioRouteChange() {
         lock.lock()
-        let wasRunning = isRunning
+        guard isRunning else {
+            lock.unlock()
+            return
+        }
+        let now = ProcessInfo.processInfo.systemUptime
+        // Ignore immediate self-triggered configuration-change notifications fired right as the engine starts
+        if (now - lastEngineStartAt) < 0.75 {
+            lock.unlock()
+            return
+        }
+        recentRouteChangeTimestamps = recentRouteChangeTimestamps.filter { (now - $0) <= 8.0 }
+        recentRouteChangeTimestamps.append(now)
+
+        if voiceProcessingActive && !aecDisabledByFallback && recentRouteChangeTimestamps.count >= 2 {
+            NSLog("MiniSkydive: Repeated audio configuration changes with VoiceProcessingIO; falling back to raw microphone")
+            aecDisabledByFallback = true
+            recentRouteChangeTimestamps.removeAll()
+        }
+
+        let delay: TimeInterval = recentRouteChangeTimestamps.count >= 4 ? 2.0 : 0.40
+        restartGeneration &+= 1
+        let gen = restartGeneration
+        isRestartScheduled = true
+        if let obs = configChangeObserver {
+            NotificationCenter.default.removeObserver(obs)
+            configChangeObserver = nil
+        }
+        engine.inputNode.removeTap(onBus: 0)
+        if engine.isRunning {
+            engine.stop()
+        }
+        isRunning = false
         lock.unlock()
-        guard wasRunning else { return }
-        NSLog("MiniSkydive: Audio hardware configuration changed; restarting microphone stream")
-        stop()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-            self?.start()
+
+        NSLog("MiniSkydive: Audio hardware configuration changed; restarting microphone stream in %.2fs", delay)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            let shouldProceed = self.isRestartScheduled && (self.restartGeneration == gen)
+            self.isRestartScheduled = false
+            self.lock.unlock()
+            if shouldProceed {
+                self.start()
+            }
         }
     }
 
@@ -189,6 +334,8 @@ public final class MicCaptureEngine {
     public func stop() {
         lock.lock()
         defer { lock.unlock() }
+        restartGeneration &+= 1
+        isRestartScheduled = false
         if let obs = configChangeObserver {
             NotificationCenter.default.removeObserver(obs)
             configChangeObserver = nil

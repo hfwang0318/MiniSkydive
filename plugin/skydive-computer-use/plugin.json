@@ -2,7 +2,7 @@
   "name": "skydive-computer-use",
   "displayName": "MiniSkydive Computer Use",
   "version": "0.1.0",
-  "description": "macOS computer-use MCP server and skill: live screenshots, precision mouse/keyboard/drawing control, app launching, and desktop task delegation.",
+  "description": "Cross-platform computer-use MCP server and skill (macOS, Windows, Linux, and Android): live screenshots, precision mouse/keyboard/drawing control, app launching, and desktop task delegation.",
   "logo": "assets/logo.png",
   "repository": "https://github.com/MiG-NJU/MiniSkydive",
   "suggestedPrompts": [

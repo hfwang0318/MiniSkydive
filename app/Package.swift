@@ -24,7 +24,7 @@ let testLinkerSettings: [LinkerSetting] = hasCLTTesting
 
 let package = Package(
     name: "MiniSkydive",
-    platforms: [.macOS(.v14)],
+    platforms: [.macOS(.v13)],
     products: [
         .library(name: "MiniSkydiveKit", targets: ["MiniSkydiveKit"]),
         .executable(name: "MiniSkydiveApp", targets: ["MiniSkydiveApp"]),

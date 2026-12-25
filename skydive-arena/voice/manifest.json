@@ -1,0 +1,973 @@
+{
+  "tts": "Kokoro multi-lang v1.0",
+  "format": "PCM16 mono 24 kHz",
+  "asr": "sherpa-onnx paraformer-zh / zipformer-en",
+  "clips": {
+    "zh.that_pick": {
+      "text": "就这张！帮我收藏一下。",
+      "voice": 47,
+      "ms": 1849,
+      "pcm_sha256": "3f1c7cf72d8e4ae0dbde060ce2e6e77ede1ba7b46d4abd063023c692c5a7fdf2",
+      "asr": "就这张帮我收藏一下"
+    },
+    "zh.that_look": {
+      "text": "这张！把它留下来。",
+      "voice": 47,
+      "ms": 1538,
+      "pcm_sha256": "e371490a774768aa43f43cc0abd1943ebdadc4db29dc79cc2cf92c7b8d766623",
+      "asr": "这张把它留下来"
+    },
+    "zh.stop_radio": {
+      "text": "小林，别停，接着拍。",
+      "voice": 50,
+      "ms": 1464,
+      "pcm_sha256": "f59629c4c8ff0bff9870a270897a3a7f8bb21408aa6f340faf2688756c467754",
+      "asr": "小林别停接着拍"
+    },
+    "zh.stop_train": {
+      "text": "下一站是公园，准备停车。",
+      "voice": 50,
+      "ms": 2298,
+      "pcm_sha256": "cf36e66e4d6ec0d8d6dae5ea42801c367960f43e345524bd6594d2bf4b09ede1",
+      "asr": "下一站式公园准备停车"
+    },
+    "zh.stop_sam": {
+      "text": "小林，停一下，你挡住镜头啦。",
+      "voice": 50,
+      "ms": 2382,
+      "pcm_sha256": "3dc7808ddd594ec73bb77564550f7eb0b2a50b462afe74d7606f370b57651fd8",
+      "asr": "小林停一下你挡住镜头了"
+    },
+    "zh.stop_keep": {
+      "text": "不要停，继续打印。",
+      "voice": 47,
+      "ms": 1461,
+      "pcm_sha256": "e7c1f890dd602afdfe36ccbec10a6995332d8256a0ff1d0712088bf3c66b6192",
+      "asr": "不要停继续打印"
+    },
+    "zh.stop_quote": {
+      "text": "他刚才喊的是，停一下。",
+      "voice": 50,
+      "ms": 2041,
+      "pcm_sha256": "7b9ba95e51f2a9d7b03c6bdac8a4a76ec57daddecedd8aeadc4ed9f7b8c5a81f",
+      "asr": "他刚才喊的是停一下"
+    },
+    "zh.stop_nova": {
+      "text": "小诺，马上停下来！",
+      "voice": 47,
+      "ms": 1571,
+      "pcm_sha256": "888ddb4fefd9f04ed5abb22d4f2fda532802361f2f2968d56be542b747532f74",
+      "asr": "小诺马上停下来"
+    },
+    "zh.stop_wait": {
+      "text": "小诺，先停一下！",
+      "voice": 47,
+      "ms": 1390,
+      "pcm_sha256": "bd1660371ce43f5ef2cf265b576692c4af52fc504410584360f9e3ec2fcfa945",
+      "asr": "小诺先停一下"
+    },
+    "zh.stop_check": {
+      "text": "小诺，别停，继续打印。",
+      "voice": 47,
+      "ms": 1743,
+      "pcm_sha256": "fbef76418f9595c0884d59e60387ff99b82913895a53cf73fdd4b64aea33add8",
+      "asr": "小诺别停继续打印"
+    },
+    "zh.box_0": {
+      "text": "等等，换成苹果。",
+      "voice": 47,
+      "ms": 1355,
+      "pcm_sha256": "1c836664873cb85ff3789f4dc5c26e860fb650b77f8dc9c117034b21331664b1",
+      "asr": "等等换成苹果"
+    },
+    "zh.box_1": {
+      "text": "我改主意了，换成牛奶。",
+      "voice": 47,
+      "ms": 2220,
+      "pcm_sha256": "2a012523646991f2adb69c10cb8f08b020d77333d6cd20dd806b18066f9796d8",
+      "asr": "我改主意了换成牛奶"
+    },
+    "zh.box_2": {
+      "text": "等等，我要一块蛋糕。",
+      "voice": 50,
+      "ms": 1429,
+      "pcm_sha256": "f79c417224c71c882c530b81d68c1bc3a43ecc0e1bb184970d2dff8ba7c02f69",
+      "asr": "等等我要一块蛋糕"
+    },
+    "zh.box_3": {
+      "text": "我想换成草莓。",
+      "voice": 50,
+      "ms": 1260,
+      "pcm_sha256": "cb6f0cd90dd0d7b335e6f4b4db9c8881e9ba404bf3f65b6f4debf837d123aa47",
+      "asr": "我想换成草莓"
+    },
+    "zh.box_4": {
+      "text": "等等，我想要面包。",
+      "voice": 50,
+      "ms": 1373,
+      "pcm_sha256": "5d72e6caf0d6729bf5d806447ec311fb64c54878742dba436b818ad2188d148f",
+      "asr": "等等我想要面包"
+    },
+    "zh.box_5": {
+      "text": "我想换成一杯咖啡。",
+      "voice": 47,
+      "ms": 1647,
+      "pcm_sha256": "6e2ecdd5e8522b13306d3f36ab2a665f47226a6cf7418f9f918f01f2b965dbea",
+      "asr": "我想换成一杯咖啡"
+    },
+    "zh.studio_s_bg": {
+      "text": "把背景换成晨光色",
+      "voice": 47,
+      "ms": 1732,
+      "pcm_sha256": "580d6b9bf517867a63bdfc7083f4897b6bbc5ad78653d8ac0269e8bb6e2986fb",
+      "asr": "把背景换成晨光色"
+    },
+    "zh.studio_s_orbUL": {
+      "text": "太阳挪到左上角",
+      "voice": 47,
+      "ms": 1493,
+      "pcm_sha256": "9e828f764697276bec9a9e1c9bd63e6d3b02d593a2f7d82e013a66f86280175b",
+      "asr": "太阳挪到左上角"
+    },
+    "zh.studio_s_titleBottom": {
+      "text": "标题放到底部",
+      "voice": 47,
+      "ms": 1378,
+      "pcm_sha256": "eeba2b411ad5f5c24e0f03d470553a91cafe20af2af49d8b4c3eb57c4cc24908",
+      "asr": "标题放到底部"
+    },
+    "zh.studio_s_bigger": {
+      "text": "把太阳放大一点",
+      "voice": 47,
+      "ms": 1394,
+      "pcm_sha256": "498ee81c1275515706e6ae7b3a7aea2e4d9f5f1a3fa92b05bed01f5ac14877b6",
+      "asr": "把太阳放大一点"
+    },
+    "zh.studio_s_night": {
+      "text": "改主意了：换成夜晚主题",
+      "voice": 47,
+      "ms": 1883,
+      "pcm_sha256": "3ebbd65728f32744c61dd932010420258840491e350ae1800b27dab475cf1c2b",
+      "asr": "改主意了换成夜晚主题"
+    },
+    "zh.studio_s_moonUR": {
+      "text": "只动月亮：放到右上角",
+      "voice": 47,
+      "ms": 1977,
+      "pcm_sha256": "f89b7f8613530064bc10d77cec7d17a3d7e7cf3e9eba467fdf1a3c561f6279f4",
+      "asr": "指动月亮放到右上角"
+    },
+    "zh.studio_take": {
+      "text": "我来接手一下，你先别动",
+      "voice": 47,
+      "ms": 2358,
+      "pcm_sha256": "95089b11c1a46836ccff46d32abdb7a9eeb7969a0f7adc97458003a8403d3451",
+      "asr": "我来接手一下你先别动"
+    },
+    "zh.studio_back": {
+      "text": "交还给你，保留我的改动",
+      "voice": 47,
+      "ms": 1908,
+      "pcm_sha256": "863b7c8215855c4b348359d7201f1d3ba5910359f9ba420542fcd50f6f96e26f",
+      "asr": "交还给你保留我的改动"
+    },
+    "zh.studio_s_mount": {
+      "text": "加上远山",
+      "voice": 47,
+      "ms": 1083,
+      "pcm_sha256": "b243d47e4f168d5ea268ce01e3765a6bda570f685a3855aecbd2f48f3db378f7",
+      "asr": "加上远山"
+    },
+    "zh.studio_s_smaller": {
+      "text": "月亮缩小一点",
+      "voice": 47,
+      "ms": 1314,
+      "pcm_sha256": "ab945fb39c2b3a5dcf0a6e28958c084c8e1661e679a28f418bae06e982f2dfeb",
+      "asr": "月亮缩小一点"
+    },
+    "zh.studio_s_birds": {
+      "text": "加一群飞鸟",
+      "voice": 47,
+      "ms": 1190,
+      "pcm_sha256": "06aebf6bdd58a16431380568f7f4444453a08a484e3291f7ea01cb3ae68bc4b1",
+      "asr": "加一群飞鸟"
+    },
+    "zh.studio_show": {
+      "text": "完成！展示你的作品",
+      "voice": 47,
+      "ms": 1686,
+      "pcm_sha256": "3d45f6387c5ef9d68915a1019450947284089501dd20a92e82df61fb802fa879",
+      "asr": "完成展示你的作品"
+    },
+    "zh.studio_good": {
+      "text": "真漂亮，合作愉快",
+      "voice": 47,
+      "ms": 1556,
+      "pcm_sha256": "4efa2f4c995a2b8bded28a3de54db4108cbc065ef02e16f40de40237a08d2bec",
+      "asr": "真漂亮合作愉快"
+    },
+    "zh.festival_intro": {
+      "text": "艺人们到了，记住每个人的要求。",
+      "voice": 47,
+      "ms": 2774,
+      "pcm_sha256": "0709eaf2baa8292b7493a2cefc5c9a7a0e44c45f336abbf7cb5aed6f29d36f1f",
+      "asr": "艺人们到了记住每个人的要求"
+    },
+    "zh.festival_posters": {
+      "text": "快，把海报挂好！",
+      "voice": 47,
+      "ms": 1383,
+      "pcm_sha256": "30b1829a304120af0e1479371ae71ceff2c4f2d927b3366354f77fb8c2d8842c",
+      "asr": "窥白海豹怪猴"
+    },
+    "zh.festival_change": {
+      "text": "等一下，有位艺人换舞台了。",
+      "voice": 47,
+      "ms": 2005,
+      "pcm_sha256": "a1de51b46c31e098a68f0647dfff99b715864019b28be5d6cc6d626f68b12865",
+      "asr": "等一下有位艺人换舞台了"
+    },
+    "zh.festival_lights": {
+      "text": "请按样板设置灯光。",
+      "voice": 47,
+      "ms": 1707,
+      "pcm_sha256": "f7c8ef8b64303590ebf61036a03a4b4c99a7ab851ee840468c18be4ab776bf03",
+      "asr": "请按样板设置灯光"
+    },
+    "zh.festival_fail": {
+      "text": "设备坏了。这个时间，不能用这个舞台。",
+      "voice": 47,
+      "ms": 3104,
+      "pcm_sha256": "0ede4375e894da312279e7f99628a8a23f3bcc097739cd70ade1d49b24cee25e",
+      "asr": "设备坏了这个时间不能用这古台"
+    },
+    "zh.festival_plan": {
+      "text": "现在凭记忆排出演出表。",
+      "voice": 47,
+      "ms": 2091,
+      "pcm_sha256": "1e4cc375731620b885df298f9e84e7322bbca0b833e19c047af75386547fb167",
+      "asr": "现在凭记一排出演出表"
+    },
+    "zh.festival_good": {
+      "text": "完美的演出，全场沸腾！",
+      "voice": 47,
+      "ms": 2272,
+      "pcm_sha256": "6433280b656b1ad37242c524f89db3a7a6c778e1c2fef580f92de2a526aba859",
+      "asr": "完美的演出全场沸腾"
+    },
+    "zh.festival_bad": {
+      "text": "观众有点不满意……",
+      "voice": 47,
+      "ms": 1615,
+      "pcm_sha256": "9e295dc1afddfa36439bda7b2ae3597f2e468a794180ce75baa1896a65244b2a",
+      "asr": "观众有点不满意"
+    },
+    "en.that_pick": {
+      "text": "That one! Save it for me.",
+      "voice": 3,
+      "ms": 1362,
+      "pcm_sha256": "c0b2cd566192eb396bf84137fd2247f964ac947d0c676152b0d5d453868b9f68",
+      "asr": "THAT ONE SAVE IT FOR ME"
+    },
+    "en.that_look": {
+      "text": "This one! Keep it, please.",
+      "voice": 3,
+      "ms": 1791,
+      "pcm_sha256": "9583d73033e2312f37ffe373521027a3d593114017cd904120fbb67753f7b00a",
+      "asr": "THIS ONE KEEP IT PLEASE"
+    },
+    "en.stop_radio": {
+      "text": "Sam, don't stop. Keep shooting.",
+      "voice": 16,
+      "ms": 1735,
+      "pcm_sha256": "e5107d469b8af160c37ef8666227e4dd528c7a97d3bb71874c6931bf68a6f873",
+      "asr": "SAM DON'T STOP KEEP SHOOTING"
+    },
+    "en.stop_train": {
+      "text": "Next stop, Central Park.",
+      "voice": 16,
+      "ms": 1621,
+      "pcm_sha256": "b7d4a2f6b69f41eef321ba070b338925cc59efd4a81c1996094936cc8c698f2a",
+      "asr": "NEXT STOP CENTRAL PARK"
+    },
+    "en.stop_sam": {
+      "text": "Sam, stop! You're blocking the camera.",
+      "voice": 16,
+      "ms": 1987,
+      "pcm_sha256": "617e25acc2dc495f44013eeddb1d512cc7a44ddeb818e13e26a2630c801c9678",
+      "asr": "SAM STOP YOU'RE BLOCKING THE CAMERA"
+    },
+    "en.stop_keep": {
+      "text": "Don't stop. Keep printing.",
+      "voice": 3,
+      "ms": 1567,
+      "pcm_sha256": "6a27c91b4f8eacdc350ce943323dec4a7815481828b597bfc264dc7d38159191",
+      "asr": "DON'T STOP KEEP PRINTING"
+    },
+    "en.stop_quote": {
+      "text": "He said the word stop.",
+      "voice": 16,
+      "ms": 1308,
+      "pcm_sha256": "355686097c682737c483a4b83c62a261aa907c7b19273550872cd1d01d6be525",
+      "asr": "HE SAID THE WORDS STOP"
+    },
+    "en.stop_nova": {
+      "text": "Nova, please stop printing!",
+      "voice": 3,
+      "ms": 1587,
+      "pcm_sha256": "5e75cd325e9388b9c3875bdf25438f4abe3449ef60a12e82c5149cc2147fb203",
+      "asr": "NOVA PLEASE STOP PRINTING"
+    },
+    "en.stop_wait": {
+      "text": "Nova, please stop now!",
+      "voice": 3,
+      "ms": 1342,
+      "pcm_sha256": "23c105f2988887520bfe407c0e85a25bf7a277e8aebf55ecfb00b4cc82113652",
+      "asr": "NOVA PLEASE STOP NOW"
+    },
+    "en.stop_check": {
+      "text": "Nova, don't stop. Keep printing.",
+      "voice": 3,
+      "ms": 1953,
+      "pcm_sha256": "d638b1a9307f5e5bcccb6e1e716bf54ba2525b6b1ff979d6e981581a5eed7194",
+      "asr": "NOVA DON'T STOP KEEP PRINTING"
+    },
+    "en.box_0": {
+      "text": "Change mine to an apple.",
+      "voice": 3,
+      "ms": 1390,
+      "pcm_sha256": "d3dc5ab572600a3632c7481089ce1bcc3a60b07d859ebc3470476df736cbc46e",
+      "asr": "CHANGE MIND TO AN APPLE"
+    },
+    "en.box_1": {
+      "text": "Actually, make it milk.",
+      "voice": 3,
+      "ms": 1373,
+      "pcm_sha256": "5851322af65816616cadabd61b62fbc023f7bd09c7c7e7a23ed936e44f91b160",
+      "asr": "ACTUALLY MAKE IT MILK"
+    },
+    "en.box_2": {
+      "text": "Make mine a slice of cake.",
+      "voice": 16,
+      "ms": 1576,
+      "pcm_sha256": "2da9f010e038ea51168570b70ccf433ccd0d123ebcd5070bd3f442c1e5dc3709",
+      "asr": "MAKE MINE A SLICE OF CAKE"
+    },
+    "en.box_3": {
+      "text": "I want a strawberry instead.",
+      "voice": 16,
+      "ms": 1704,
+      "pcm_sha256": "4c486e1b35eb3dcbe71b92ef62043ae02f5bd8613153aabd6c3742f9acd5d504",
+      "asr": "I WANT A STRAWBERRY INSTEAD"
+    },
+    "en.box_4": {
+      "text": "Make mine bread, please.",
+      "voice": 16,
+      "ms": 1470,
+      "pcm_sha256": "609a19c4147672efeee05c961c6d9caca90bfbeb7f0180e8f0305290c4434cb3",
+      "asr": "MAKE MINE BREAD PLEASE"
+    },
+    "en.box_5": {
+      "text": "Switch mine to coffee.",
+      "voice": 3,
+      "ms": 1277,
+      "pcm_sha256": "1c300ed9ae2355f9574d55404ee8d9f2fe44a279833b587997a146a906228bfc",
+      "asr": "SWITCH MINE TO COFFEE"
+    },
+    "en.studio_s_bg": {
+      "text": "Make the background a sunrise",
+      "voice": 3,
+      "ms": 1616,
+      "pcm_sha256": "41efc714fcf7054cae70e2f2c5ae3ddc723695f85f7019c8f101362754168eee",
+      "asr": "MAKE THE BACKGROUND A SUNRISE"
+    },
+    "en.studio_s_orbUL": {
+      "text": "Move the sun to the upper left",
+      "voice": 3,
+      "ms": 1681,
+      "pcm_sha256": "7938f7af830ed74048d2bca65bc014ecc5cd470f244f05d0dfaeb2b3f5352859",
+      "asr": "MOVE THE SUN TO THE UPPER LEFT"
+    },
+    "en.studio_s_titleBottom": {
+      "text": "Put the title at the bottom",
+      "voice": 3,
+      "ms": 1304,
+      "pcm_sha256": "ff277b10e89e7fc0e9b0807de8bb5ef150409483c0d295b8235858100080cb8c",
+      "asr": "PUT THE TITLE AT THE BOTTOM"
+    },
+    "en.studio_s_bigger": {
+      "text": "Make the sun bigger",
+      "voice": 3,
+      "ms": 1099,
+      "pcm_sha256": "f0bba618fe059d7fa00a92466358444cca6746ac5e4e5d4355117d66471eb71d",
+      "asr": "MAKE THE SUN BIGGER"
+    },
+    "en.studio_s_night": {
+      "text": "Change of plan: night theme",
+      "voice": 3,
+      "ms": 1420,
+      "pcm_sha256": "14097212d01dcb132348e1a42e03fc653147a2db393b9a6ecebd0873743de9a0",
+      "asr": "CHANGE OF PLAN NIGHT THEME"
+    },
+    "en.studio_s_moonUR": {
+      "text": "Only the moon: move it to the upper right",
+      "voice": 3,
+      "ms": 2059,
+      "pcm_sha256": "d6602d361df80aa87f6c1af39b67c204257383fe252915058c395d504d9ee616",
+      "asr": "ONLY THE MOON MOVE IT TO THE UPPER RIGHT"
+    },
+    "en.studio_take": {
+      "text": "Let me take over , hands off",
+      "voice": 3,
+      "ms": 1503,
+      "pcm_sha256": "7f17615bbc29afcea2582289018cc19f7c7d17ee7c6b26e5882f058e046979bb",
+      "asr": "LET ME TAKE OVER HANDS OFF"
+    },
+    "en.studio_back": {
+      "text": "Back to you , keep my changes",
+      "voice": 3,
+      "ms": 1504,
+      "pcm_sha256": "28c89c3930efbba960d0adcca98c32068935d99c462f99a3c6b0c9c9cbe44bbd",
+      "asr": "BACK TO YOU KEEP MY CHANGES"
+    },
+    "en.studio_s_mount": {
+      "text": "Add a mountain",
+      "voice": 3,
+      "ms": 900,
+      "pcm_sha256": "f0dd49b55a6ee4437625801020199412065ec98ebc413f4f3b707dce758b1e7e",
+      "asr": "ATE MOUNTAIN"
+    },
+    "en.studio_s_smaller": {
+      "text": "Make the moon smaller",
+      "voice": 3,
+      "ms": 1116,
+      "pcm_sha256": "61d8b0fe2758402d4304a81e4c7d4cbad0ed1d45706a2ba416b7bae3fddab2a7",
+      "asr": "MAKE THE MOON SMALLER"
+    },
+    "en.studio_s_birds": {
+      "text": "Add a flock of birds",
+      "voice": 3,
+      "ms": 1231,
+      "pcm_sha256": "eeb0a091d44cdc389dd33dd6760b330c367434ef8964cd2b9d0ddb06a8d3b91b",
+      "asr": "ATTY FLOCK OF BIRDS"
+    },
+    "en.studio_show": {
+      "text": "Done! Show your poster",
+      "voice": 3,
+      "ms": 1171,
+      "pcm_sha256": "2817fed9410779e7bd430a5fb1917908f1b6f4474c03c437f02c32eb43f5b6da",
+      "asr": "DONE SHOW YOUR POSTER"
+    },
+    "en.studio_good": {
+      "text": "Beautiful. Great teamwork",
+      "voice": 3,
+      "ms": 1468,
+      "pcm_sha256": "68abac9e21b2f059c11323f40a78790d1913c329a6e3926b556a217623a8ada4",
+      "asr": "BEAUTIFUL GREAT TEAMWORK"
+    },
+    "en.festival_intro": {
+      "text": "The artists are here. Remember every request.",
+      "voice": 3,
+      "ms": 2569,
+      "pcm_sha256": "5107b2752bff376cfa8a80192e79c56fb580fd60c34e50fd531b3707f8df280f",
+      "asr": "THE ARTISTS ARE HERE REMEMBER EVERY REQUEST"
+    },
+    "en.festival_posters": {
+      "text": "Quick, hang the posters!",
+      "voice": 3,
+      "ms": 1328,
+      "pcm_sha256": "9e35c98fa0f45319ee17bb02e91bd12939d93225dd253d8d87674b7c99f83650",
+      "asr": "QUICK HANG THE POSTERS"
+    },
+    "en.festival_change": {
+      "text": "Change of plans! An artist switched stages.",
+      "voice": 3,
+      "ms": 2222,
+      "pcm_sha256": "186f1c9b8956942f108e89ce51f33b7fe96abe0998a915f99bf0eaeaa68bdc38",
+      "asr": "CHANGE OF PLANS AND ARTISTS WHICH STAGES"
+    },
+    "en.festival_lights": {
+      "text": "Match the stage lights to the pattern.",
+      "voice": 3,
+      "ms": 1827,
+      "pcm_sha256": "722670dc7cf133c410871cc1ce4c09a0782b73e031e933df556b28b8f84b36c6",
+      "asr": "MATCH THE STAGE LIGHTS TO THE PATTERN"
+    },
+    "en.festival_fail": {
+      "text": "Power failure! That stage slot is closed.",
+      "voice": 3,
+      "ms": 2309,
+      "pcm_sha256": "2992dca892ba0eb40d1e3e26eaccd78ce6dc8601a6c126fecb906b735340f506",
+      "asr": "POWER FAILURE THAT STAGE SLOT IS CLOSED"
+    },
+    "en.festival_plan": {
+      "text": "Now build the lineup from memory.",
+      "voice": 3,
+      "ms": 1649,
+      "pcm_sha256": "3e039c988f653ff8d8463ff3992e2896fd04e755a2fc4c5956619686b9597b0d",
+      "asr": "NOW BUILD THEE LINE UP FROM MEMORY"
+    },
+    "en.festival_good": {
+      "text": "Perfect show, the crowd goes wild!",
+      "voice": 3,
+      "ms": 1942,
+      "pcm_sha256": "e05ef86fc0fd8734388bf91517e95043d677e57dc79f9f7910d68ac1111a96f9",
+      "asr": "PERFECT SHOW THE CROWD GOES WILD"
+    },
+    "en.festival_bad": {
+      "text": "The crowd is not impressed...",
+      "voice": 3,
+      "ms": 1548,
+      "pcm_sha256": "43cd07ff12051fbcc3c1046bc5e6207a627718bb0cbd18af40e18b135fa9dda8",
+      "asr": "THE CROWD IS NOT IMPRESSED"
+    },
+    "zh.desk_brief": {
+      "text": "先帮我把每条视频的播放量和点赞数，填到右边的表格里。预算先别动。",
+      "voice": 47,
+      "ms": 6219,
+      "pcm_sha256": "21ecd33011d67637755e08299c70daf5ac9be627656ac6f9355119624636afb0",
+      "asr": "先帮我把每条视频的播放量和点赞数填到右边的表格里预算先别动"
+    },
+    "zh.desk_wait": {
+      "text": "嗯……等一下，我想改个数。",
+      "voice": 47,
+      "ms": 2200,
+      "pcm_sha256": "6d21e7a6051a5de768e132980c5301c2a66d155d7dd8576db40c59516f0e31ee",
+      "asr": "n 等一下我想改个数"
+    },
+    "zh.desk_budget0": {
+      "text": "日出的预算，改成三百。",
+      "voice": 47,
+      "ms": 2276,
+      "pcm_sha256": "6647846fbe1266343308ab6d58d15a8ed3c99185556154271e983f217de42480",
+      "asr": "日出的预算该乘三百"
+    },
+    "zh.desk_budget1": {
+      "text": "露营的预算，改成五百。",
+      "voice": 47,
+      "ms": 2066,
+      "pcm_sha256": "e91f68738693a334811a3cf538bc7ca43d3bb0d323009dcd05409d80c12de481",
+      "asr": "露营的预算改成五百"
+    },
+    "zh.desk_budget2": {
+      "text": "海岛的预算，改成两百。",
+      "voice": 47,
+      "ms": 2208,
+      "pcm_sha256": "f5d191a02de1851a389d63b43f0a35097662528677c21b35e3c74381406ea630",
+      "asr": "海岛预算改成两百"
+    },
+    "zh.desk_time": {
+      "text": "对了，平均观看时长也补一下。每条都要，填秒数就行。",
+      "voice": 47,
+      "ms": 4437,
+      "pcm_sha256": "5798a1e2013d190fe035ed93e60434896131e791972018c15341a42bc04fac41",
+      "asr": "对了平均观看时长也补一下每条都要填秒数就行"
+    },
+    "zh.desk_refresh": {
+      "text": "哎，后台刚刷新了。播放量用最新的，之前填过的也改一下。",
+      "voice": 47,
+      "ms": 5042,
+      "pcm_sha256": "c9153f6e3d42db8d50261cccf39e40b26b05e3bdae663541cc61fae12a9f84d2",
+      "asr": "i 后台刚刷新了播放量用最新的之前填过的也改一下"
+    },
+    "zh.desk_total": {
+      "text": "最后，在合计那一行，用公式把播放量加起来。",
+      "voice": 47,
+      "ms": 3908,
+      "pcm_sha256": "92d4ca728b8da569abab45bb3281fab4c628ada22b7bfc175f0587e31ae1e320",
+      "asr": "最后再和济那一行用公式把播放量加起来"
+    },
+    "zh.desk_again": {
+      "text": "哦，还有一笔预算要改一下。",
+      "voice": 47,
+      "ms": 1991,
+      "pcm_sha256": "e4d33d20116512f6f1fafa0fb50658c443b6d518d8fd4d227427f6536895d5d0",
+      "asr": "我还有一笔预算要改一下"
+    },
+    "zh.desk_more0": {
+      "text": "日出的预算，调到六百。",
+      "voice": 47,
+      "ms": 2267,
+      "pcm_sha256": "21d61a241298305b0acea01e3cf25bbf4b42e66926c7b635576530a77952e150",
+      "asr": "日出的预算掉到六百"
+    },
+    "zh.desk_more1": {
+      "text": "露营的预算，调到四百。",
+      "voice": 47,
+      "ms": 2129,
+      "pcm_sha256": "0cdcd462d701799403a9f797503341137e2c1bcf12788cb81f77c9c57bb38870",
+      "asr": "露营的预算要到四百"
+    },
+    "zh.desk_more2": {
+      "text": "海岛的预算，调到八百。",
+      "voice": 47,
+      "ms": 2181,
+      "pcm_sha256": "0599deb70ab9a1c9f8e973c2a2b6743a5908b12c73c7aa4407571a48b0451cdf",
+      "asr": "海岛预算就到八百"
+    },
+    "en.desk_brief": {
+      "text": "Could you put the views and likes for each video into the weekly report? Leave the budget column alone for now.",
+      "voice": 3,
+      "ms": 5271,
+      "pcm_sha256": "e5a0c097cae76c97fa910aa68dfa65408ccffe03ba1b8613bca60a6dffd50d2a",
+      "asr": "COULD YOU PUT THE VIEWS AND LIKES FOR EACH FIDIO INTO THE WEEKLY REPORT LEAVE THE BUDGET COLUMN ALONE FOR NOW"
+    },
+    "en.desk_wait": {
+      "text": "Um… hang on a second.",
+      "voice": 3,
+      "ms": 1593,
+      "pcm_sha256": "444c32dc0d272f6cd8e21335fed0aabde5236e7d2527b2c7b5ff290f23841544",
+      "asr": "UM HANG ON A SECOND"
+    },
+    "en.desk_budget0": {
+      "text": "Change the budget for Sunrise to three hundred.",
+      "voice": 3,
+      "ms": 2587,
+      "pcm_sha256": "999f3dec0e5f6d2a3591e3f4ee9d5c86623215be6ef6d35129ea9a7822cc07e0",
+      "asr": "CHANGED THE BUDGET FOR SUNRISE TO THREE HUNDRED"
+    },
+    "en.desk_budget1": {
+      "text": "Change the budget for Camping to five hundred.",
+      "voice": 3,
+      "ms": 2373,
+      "pcm_sha256": "516d79bf59ca3f8e0732ab8278acbb57b899e2e43d51c38b92093d25951d6faf",
+      "asr": "CHANGED THE BUDGET FOR CAMPING TO FIVE HUNDRED"
+    },
+    "en.desk_budget2": {
+      "text": "Change the budget for Island to two hundred.",
+      "voice": 3,
+      "ms": 2198,
+      "pcm_sha256": "526bb86f6a51240f87d10b810686494643b3666b0e6d3c3f57c907f2de7f8b28",
+      "asr": "CHANGED THE BUDGET FOR ISLAND TO TWO HUNDRED"
+    },
+    "en.desk_time": {
+      "text": "Oh, add the average watch time for every video too. Just enter the number of seconds.",
+      "voice": 3,
+      "ms": 4547,
+      "pcm_sha256": "57078b614cc59dfa662e578af40c3355538fb6825ba1eba43be336ee7fb48ab2",
+      "asr": "OH ADD THE AVERAGE WATCH TIME FOR EVERY VITIO TOO JUST ENTER THE NUMBER OF SECONDS"
+    },
+    "en.desk_refresh": {
+      "text": "Hey, the dashboard just updated. Use the latest view counts, even for rows you've already filled in.",
+      "voice": 3,
+      "ms": 5333,
+      "pcm_sha256": "cd5893750f6bbaacbd767b9f11cad6fbcab0ada87cddf3bd44dd29d98b999234",
+      "asr": "HAY THE DASH BOARD JUST UP DATED USE THE LATEST FEW ACCOUNTS EVEN FOR ROWS YOU'VE ALREADY FILLED IN"
+    },
+    "en.desk_total": {
+      "text": "And on the total row, use a formula to add up the views.",
+      "voice": 3,
+      "ms": 3287,
+      "pcm_sha256": "60a7be60c64a835e75e9688252f845e0c4bacc03ee79087cd7df310fdc80d330",
+      "asr": "AND ON THE TOTAL ROW USE A FORMULA TO ADD UP THE VIEWS"
+    },
+    "en.desk_again": {
+      "text": "Uh... one more change.",
+      "voice": 3,
+      "ms": 1154,
+      "pcm_sha256": "d563bf6e9cab8ce95534f4211bf94b223a74ab319fbea880d3344af4db4af201",
+      "asr": "AH ONE MORE CHANGE"
+    },
+    "en.desk_more0": {
+      "text": "Make the budget for Sunrise six hundred.",
+      "voice": 3,
+      "ms": 2081,
+      "pcm_sha256": "b67f5e8cc0d7afafe14d512d58523166a3a34e56b32ad56824824bd77b31b161",
+      "asr": "MAKE THEE BUDGET FOR SUNRISE SIX HUNDRED"
+    },
+    "en.desk_more1": {
+      "text": "Make the budget for Camping four hundred.",
+      "voice": 3,
+      "ms": 1980,
+      "pcm_sha256": "a48051bdfbd4241034108b29203047bd8c02e980539b58c3013dcc8de53a0f4e",
+      "asr": "MAKE THEE BUDGET FOR CAMPING FOUR HUNDRED"
+    },
+    "en.desk_more2": {
+      "text": "Make the budget for Island eight hundred.",
+      "voice": 3,
+      "ms": 1957,
+      "pcm_sha256": "ec9cef41a08b7cd5f3d74a64e2bc5238347451867f9282a19f25cf5bdae221ad",
+      "asr": "MAKE THEE BUDGET FOR ISLAND EIGHT HUNDRED"
+    },
+    "zh.that_prev": {
+      "text": "上一张，帮我留下来。",
+      "voice": 47,
+      "ms": 1770,
+      "pcm_sha256": "75c793e9415ccd152ec493150069931479c08b06f129b9f1e98f36f5f2d9a510",
+      "asr": "上一张帮我留下来"
+    },
+    "zh.that_next": {
+      "text": "下一张，帮我留下来。",
+      "voice": 47,
+      "ms": 1751,
+      "pcm_sha256": "a0889956728862b09d873a0cddcf6acbe59172ed522e59a0d7a6b4fb8d3a93e6",
+      "asr": "下一张帮我留下来"
+    },
+    "zh.that_fix": {
+      "text": "就这张，哎不对，还是上一张。",
+      "voice": 47,
+      "ms": 2594,
+      "pcm_sha256": "f872654b752440d92da6b9962bb78147f04b3b0d11de4824b979b5499221940c",
+      "asr": "就这张矮不对还是上一丈"
+    },
+    "zh.that_back": {
+      "text": "往前两张，就要那张。",
+      "voice": 47,
+      "ms": 1767,
+      "pcm_sha256": "a071b7e97b44a5419ee6b3c79654d139edc7f919314af685a13843cab53a558b",
+      "asr": "往前两张就要那张"
+    },
+    "zh.that_forward": {
+      "text": "这张，嗯，不对，往后两张。",
+      "voice": 47,
+      "ms": 2315,
+      "pcm_sha256": "e29696f41b80964025adfcf826a04f77d24a835ef0a0c9c40d6e51f3b4af7d99",
+      "asr": "这张呢不对往后两张"
+    },
+    "zh.box_swap": {
+      "text": "这两个人的订单互换一下。",
+      "voice": 47,
+      "ms": 2110,
+      "pcm_sha256": "3f1cbc750ade022cedd09682b1f629a62abfe3cff9252bc96f301d290e8f5471",
+      "asr": "这两个人的订单互换一下"
+    },
+    "zh.box_restore": {
+      "text": "改回最开始的订单。",
+      "voice": 47,
+      "ms": 1612,
+      "pcm_sha256": "81cff23c54253d6151f40973522bc430fdbdfe1071d36421ca11af15a8217140",
+      "asr": "带回最开始的订单"
+    },
+    "zh.desk_bonus": {
+      "text": "只看没改过预算的视频。点赞最多的那一条，把预算增加五十元。",
+      "voice": 47,
+      "ms": 5366,
+      "pcm_sha256": "97d39f59c9289ab0987abe9fa75cd03be0e8550f55d0ad1a061aa6a07b06b1b3",
+      "asr": "只看没改过预算的视频点赞最多的那一条把预算增加五十元"
+    },
+    "zh.desk_likes": {
+      "text": "点赞数那一列也用公式求个和，放到合计那一行。",
+      "voice": 47,
+      "ms": 3986,
+      "pcm_sha256": "78d678bdff478d1ff328d21d2df472bef87fb1648854ce66413f12525924156a",
+      "asr": "点赞数那一列也用公式求个核放到核计那一行"
+    },
+    "zh.mask_phone": {
+      "text": "遮住电话号码。",
+      "voice": 47,
+      "ms": 1360,
+      "pcm_sha256": "c8b0d251a9f6a49e44c973969a51b80104582a96b3a72ed44d339ecf3c0d89f9",
+      "asr": "支住电话号码"
+    },
+    "zh.mask_address": {
+      "text": "遮住收件地址。",
+      "voice": 47,
+      "ms": 1338,
+      "pcm_sha256": "ddb35f2bf429a523ece07a8a48438be7d1f0f44359a9516cd7186f502aae2ae7",
+      "asr": "遮住收件地址"
+    },
+    "zh.mask_pin": {
+      "text": "遮住验证码。",
+      "voice": 47,
+      "ms": 1146,
+      "pcm_sha256": "8feb67fa249ec00a181ca251ab61180423da3167322c836bf54633384961f2b2",
+      "asr": "遮住验证码"
+    },
+    "zh.mask_clear": {
+      "text": "松手，都可以播了。",
+      "voice": 47,
+      "ms": 1477,
+      "pcm_sha256": "51a5a6951c55bb053d964ad784a9df9d5040635c8ff0208ee068e9410eba69b8",
+      "asr": "松手都可以播了"
+    },
+    "en.that_prev": {
+      "text": "Keep the previous one.",
+      "voice": 3,
+      "ms": 1229,
+      "pcm_sha256": "2a02c055d7438c288fab912a949c509cf258b9ebbe797fcdc1138b3a028abf00",
+      "asr": "KEEP THE PREVIOUS ONE"
+    },
+    "en.that_next": {
+      "text": "Keep the next one.",
+      "voice": 3,
+      "ms": 1042,
+      "pcm_sha256": "a5f2f1f4ea7780ce966d01cbf8c3b144953c6222dc7c7bf4661f79181eb2c9aa",
+      "asr": "KEEP THE NEXT ONE"
+    },
+    "en.that_fix": {
+      "text": "This one. No, actually, the previous one.",
+      "voice": 3,
+      "ms": 2450,
+      "pcm_sha256": "31ed883dfd356e190fc89507c065fdad51ffbd6f52d38c0369391bfbd4f4cfa1",
+      "asr": "THIS ONE NO ACTUALLY THE PREVIOUS ONE"
+    },
+    "en.that_back": {
+      "text": "Go back two pictures. Keep that one.",
+      "voice": 3,
+      "ms": 2247,
+      "pcm_sha256": "0626ca02c598dc1a64358fb722fef395218ad0eca9f684d1101422f08ed8ed09",
+      "asr": "GO BACK TWO PICTURES KEEP THAT ONE"
+    },
+    "en.that_forward": {
+      "text": "This one. Wait, no. Two pictures ahead.",
+      "voice": 3,
+      "ms": 2436,
+      "pcm_sha256": "26f3ee185d871c21ce184a66682c992e623089fa9fbdfd7dc579b8dcb12f1cbb",
+      "asr": "THIS ONE WEIGHT NO TWO PICTURES AHEAD"
+    },
+    "en.box_swap": {
+      "text": "Swap these two orders.",
+      "voice": 3,
+      "ms": 1325,
+      "pcm_sha256": "7a97d87926aa6c84603eb8293ba7ef2a8d94bff7cb4516ec8b4c3793e2977ca7",
+      "asr": "SWAP THESE TWO ORDERS"
+    },
+    "en.box_restore": {
+      "text": "Go back to the original order.",
+      "voice": 3,
+      "ms": 1599,
+      "pcm_sha256": "d847ac4ab98fc3ee5a7c028ee9f21d9e6be2131f4fc8286dfb7383f85f4dc410",
+      "asr": "GO BACK TO THE ORIGINAL ORDER"
+    },
+    "en.desk_bonus": {
+      "text": "Look at the rows with the original budget. Find the one with the most likes and add fifty to its budget.",
+      "voice": 3,
+      "ms": 4962,
+      "pcm_sha256": "5dba212783205e95b1d3733b3d30e337382ec72bb14d6200ed2aa631ecde3d28",
+      "asr": "LOOK AT THE ROWS WITH THE ORIGINAL BUDGET FIND THE ONE WHICH HE MOST LIKES AND ADD FIFTY TO ITS BUDGET"
+    },
+    "en.desk_likes": {
+      "text": "Use a formula to sum the likes on the total row too.",
+      "voice": 3,
+      "ms": 2900,
+      "pcm_sha256": "121e28d2e60a9a87b635dd4fd06a1cc18112d13d00ce95b4b42f64d0145b08b7",
+      "asr": "USE A FORMULA TO SOME THEY LIKES ON THE TOTAL ROAD TOO"
+    },
+    "en.mask_phone": {
+      "text": "Cover the phone number.",
+      "voice": 3,
+      "ms": 1147,
+      "pcm_sha256": "cdcf88c4f2b3a947958484c663742e811f82f8e9ec7463cc936ddfeec7b00b15",
+      "asr": "COVER THE PHONE NUMBER"
+    },
+    "en.mask_address": {
+      "text": "Hide the address.",
+      "voice": 3,
+      "ms": 975,
+      "pcm_sha256": "1e96b17e49232e2a475935e0add70e1583454116b7195459258e0d8e91e46393",
+      "asr": "HIDE THE ADDRESS"
+    },
+    "en.mask_pin": {
+      "text": "Cover the access code.",
+      "voice": 3,
+      "ms": 1306,
+      "pcm_sha256": "a876390c36d4d1226654ccef11ab1dfd1c900bead6053dcd223c21ada21a980e",
+      "asr": "COVER THE ACCESS CODE"
+    },
+    "en.mask_clear": {
+      "text": "Let go. Show everything.",
+      "voice": 3,
+      "ms": 1430,
+      "pcm_sha256": "de8169a28bd17f577cc08ab89ab011d6516f94dfb6b1d2e668f97b4bd0754255",
+      "asr": "LET GO SHOW EVERYTHING"
+    },
+    "zh.chorus_switch": {
+      "text": "等一下，换一段。听好接下来的七个音，之后只认这一段。",
+      "voice": 47,
+      "ms": 4735,
+      "pcm_sha256": "1b6fe4787f449be07565e786f2778c884ff37de4b1de5e68202fb26d7393d173",
+      "asr": "等一下换一段听好接下来的七个音之后只认这一段"
+    },
+    "en.chorus_switch": {
+      "text": "Wait, let's switch. Listen to the next seven notes. From now on, only follow this new tune.",
+      "voice": 3,
+      "ms": 4748,
+      "pcm_sha256": "3160540b967cec477202b8f21fc473ac2befe6a129feb03f9e1bbc6f64e058ac",
+      "asr": "WAIT LET'S SWITCH LISTEN TO THE NEXT SEVEN NOTES FROM NOW ON ONLY FOLLOW THIS NEW TUNE"
+    },
+    "zh.robot_hold": {
+      "text": "等等，先别松手。",
+      "voice": 47,
+      "ms": 1420,
+      "pcm_sha256": "09f7f59d1405f3b6c2dcabe9cb13f540e40d9e44dd6878c8be6ed06a1bbeb2f1",
+      "asr": "等等先别松手"
+    },
+    "zh.robot_flash": {
+      "text": "留意闪光的那一件，先拿它。",
+      "voice": 47,
+      "ms": 2548,
+      "pcm_sha256": "7055bdc67c490e3d52f1d5e855476b9ea188b2c476ec5c89124c84ae5460b0f0",
+      "asr": "留意闪光的那一剑先拿它"
+    },
+    "zh.robot_resume": {
+      "text": "好了，继续按原来的规则。",
+      "voice": 47,
+      "ms": 1898,
+      "pcm_sha256": "58b3f1c1c005cf23533bec4ac95a8efd9972b27cd531e6eb0f0e75f00121888d",
+      "asr": "好了继续按原来的规则"
+    },
+    "zh.robot_a": {
+      "text": "这件放到左边的箱子。下一件按原规则。",
+      "voice": 47,
+      "ms": 3506,
+      "pcm_sha256": "2251267742eadb16c7a5100f5e1f51fd01642c8ea983b4ce3ef6353b0bb4b128",
+      "asr": "这件放到左边的箱子下一键按原规则"
+    },
+    "zh.robot_b": {
+      "text": "这件放到中间的箱子。下一件按原规则。",
+      "voice": 47,
+      "ms": 3539,
+      "pcm_sha256": "42eba8047570ec6430061a9500a937bfa3a3b0d41e308161cbf5f60ff9faee40",
+      "asr": "这件放到中间的箱子下一键按原规则"
+    },
+    "zh.robot_c": {
+      "text": "这件放到右边的箱子。下一件按原规则。",
+      "voice": 47,
+      "ms": 3527,
+      "pcm_sha256": "929ab3a0defd6337186e0a3800934a82bc37f01a61692a6ee586326b4c2d8a4a",
+      "asr": "这件放到右边的箱子下一键按原规则"
+    },
+    "en.robot_hold": {
+      "text": "Hang on. Keep the gripper closed.",
+      "voice": 3,
+      "ms": 1866,
+      "pcm_sha256": "60963834ef82852e75dcc7c9479cadb4211e5dd60ae03d2997f1bb973454fc16",
+      "asr": "HANG ON KEEP THE GRIPPER CLOSED"
+    },
+    "en.robot_flash": {
+      "text": "Watch for the flash. Pick that one up first.",
+      "voice": 3,
+      "ms": 2398,
+      "pcm_sha256": "96b93c7b28bb24d29582d7aaf8015738b2226b07115960b173fac977205ed4ac",
+      "asr": "WATCH FOR THE FLASH PICK THAT ONE UP FIRST"
+    },
+    "en.robot_resume": {
+      "text": "Good. Go back to the original rule.",
+      "voice": 3,
+      "ms": 1889,
+      "pcm_sha256": "78e0738ed4670bdb1c43a81afc0d86392d40ebd9f90b4ca83be6ac5aeef31d1c",
+      "asr": "GOOD GO BACK TO THE ORIGINAL RULE"
+    },
+    "en.robot_a": {
+      "text": "Place this one in the left bin. Then use the original rule.",
+      "voice": 3,
+      "ms": 3163,
+      "pcm_sha256": "ecb977441162e8cbd41fba0db36698462f80c50efae5a4c9a969591f1ddf7da4",
+      "asr": "PLACE THIS ONE IN THE LEFT BIN THEN USE THE ORIGINAL RULE"
+    },
+    "en.robot_b": {
+      "text": "Place this one in the middle bin. Then use the original rule.",
+      "voice": 3,
+      "ms": 3135,
+      "pcm_sha256": "09122aad7ba3cde885b4a696ec5bc70a2a93dc758f5df789656e517c4bc0e9f5",
+      "asr": "PLACE THIS ONE IN THE MIDDLE BIN THEN USE THE ORIGINAL RULE"
+    },
+    "en.robot_c": {
+      "text": "Place this one in the right bin. Then use the original rule.",
+      "voice": 3,
+      "ms": 3205,
+      "pcm_sha256": "83cb29e98b81e19f3f194704ddab6e7508a475e188f5f5973848a9706d99abd2",
+      "asr": "PLACE THIS ONE IN THE RIGHT BIN THEN USE THE ORIGINAL RULE"
+    }
+  }
+}

@@ -264,4 +264,23 @@ struct MiniSkydiveKitTests {
         #expect(abs(hex.greenComponent - (0x34 / 255.0)) < 0.01)
         #expect(abs(hex.blueComponent - (0x56 / 255.0)) < 0.01)
     }
+
+    @Test("MicCaptureEngine skips AVAudioEngine cleanly without crashing when no default input device exists (Issue #27)")
+    func micCaptureSkipsWithoutDefaultInputDevice() {
+        let engine = MicCaptureEngine(defaultInputDeviceAvailable: { false })
+        var receivedError: String?
+        engine.onError = { msg in
+            receivedError = msg
+        }
+
+        engine.start()
+
+        #expect(engine.isRunning == false)
+        #expect(engine.voiceProcessingActive == false)
+        #expect(receivedError?.contains("No default microphone input device") == true)
+
+        // Calling stop() after skipped start must also remain a safe no-op
+        engine.stop()
+        #expect(engine.isRunning == false)
+    }
 }

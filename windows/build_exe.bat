@@ -2,7 +2,7 @@
 setlocal
 cd /d "%~dp0"
 
-echo ==> Building standalone MiniSkydive.exe with PyInstaller...
+echo [MiniSkydive] Building standalone MiniSkydive.exe with PyInstaller...
 if exist ".venv\Scripts\python.exe" (
     set "PY=.venv\Scripts\python.exe"
 ) else if exist "..\.venv\Scripts\python.exe" (

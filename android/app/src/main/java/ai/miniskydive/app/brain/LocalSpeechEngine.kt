@@ -22,17 +22,20 @@ class LocalSpeechEngine(private val assets: AssetManager) {
     @Volatile
     private var recognizerInstance: OfflineRecognizer? = null
 
-    private val lock = Any()
+    private val initLock = Any()
+    private val vadLock = Any()
+    private val asrLock = Any()
 
     fun ensureInitialized() {
         if (vadInstance != null && recognizerInstance != null) return
-        synchronized(lock) {
+        synchronized(initLock) {
             if (vadInstance == null) {
                 val silero = SileroVadModelConfig().apply {
                     model = "models/silero_vad.onnx"
                     threshold = 0.58f
                     minSilenceDuration = 0.40f
                     minSpeechDuration = 0.18f
+                    maxSpeechDuration = 8.0f
                     windowSize = 512
                 }
                 val vadCfg = VadModelConfig().apply {
@@ -42,7 +45,9 @@ class LocalSpeechEngine(private val assets: AssetManager) {
                     provider = "cpu"
                     debug = false
                 }
-                vadInstance = Vad(assets, vadCfg)
+                synchronized(vadLock) {
+                    vadInstance = Vad(assets, vadCfg)
+                }
             }
             if (recognizerInstance == null) {
                 val sv = OfflineSenseVoiceModelConfig().apply {
@@ -60,13 +65,15 @@ class LocalSpeechEngine(private val assets: AssetManager) {
                 val recCfg = OfflineRecognizerConfig().apply {
                     modelConfig = modelCfg
                 }
-                recognizerInstance = OfflineRecognizer(assets, recCfg)
+                synchronized(asrLock) {
+                    recognizerInstance = OfflineRecognizer(assets, recCfg)
+                }
             }
         }
     }
 
     fun resetVad() {
-        synchronized(lock) {
+        synchronized(vadLock) {
             vadInstance?.reset()
             vadInstance?.clear()
         }
@@ -78,7 +85,7 @@ class LocalSpeechEngine(private val assets: AssetManager) {
      */
     fun feedWindow(samples512: FloatArray): Pair<Boolean, List<FloatArray>> {
         ensureInitialized()
-        synchronized(lock) {
+        synchronized(vadLock) {
             val vad = vadInstance ?: return (false to emptyList())
             vad.acceptWaveform(samples512)
             val speaking = vad.isSpeechDetected()
@@ -98,7 +105,7 @@ class LocalSpeechEngine(private val assets: AssetManager) {
     fun decodeFloatSamples(samples: FloatArray, sampleRate: Int = 16000): String {
         if (samples.size < 1600) return ""
         ensureInitialized()
-        synchronized(lock) {
+        synchronized(asrLock) {
             val rec = recognizerInstance ?: return ""
             val stream = rec.createStream()
             return try {
@@ -112,12 +119,14 @@ class LocalSpeechEngine(private val assets: AssetManager) {
     }
 
     fun close() {
-        synchronized(lock) {
+        synchronized(vadLock) {
             try {
                 vadInstance?.release()
             } catch (_: Exception) {
             }
             vadInstance = null
+        }
+        synchronized(asrLock) {
             try {
                 recognizerInstance?.release()
             } catch (_: Exception) {

@@ -168,8 +168,12 @@ WINDOWS_APP_ALIASES: dict[str, str] = {
     "paint": "mspaint.exe",
     "mspaint": "mspaint.exe",
     "画图": "mspaint.exe",
+    "画板": "mspaint.exe",
+    "白板": "mspaint.exe",
+    "freeform": "mspaint.exe",
     "explorer": "explorer.exe",
     "finder": "explorer.exe",
+    "访达": "explorer.exe",
     "文件资源管理器": "explorer.exe",
     "文件管理器": "explorer.exe",
     "cmd": "cmd.exe",
@@ -185,6 +189,7 @@ WINDOWS_APP_ALIASES: dict[str, str] = {
     "task manager": "taskmgr.exe",
     "任务管理器": "taskmgr.exe",
     "settings": "ms-settings:",
+    "system settings": "ms-settings:",
     "系统设置": "ms-settings:",
     "设置": "ms-settings:",
     "control panel": "control.exe",
@@ -193,6 +198,7 @@ WINDOWS_APP_ALIASES: dict[str, str] = {
     "微信": "WeChat",
     "qq": "QQ",
     "feishu": "Feishu",
+    "lark": "Feishu",
     "飞书": "Feishu",
     "dingtalk": "DingTalk",
     "钉钉": "DingTalk",
@@ -245,6 +251,355 @@ class _INPUT(ctypes.Structure):
         ("type", ctypes.c_uint32),
         ("u", _INPUT_UNION),
     ]
+
+
+class _POINT(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+class _SID_AND_ATTRIBUTES(ctypes.Structure):
+    _fields_ = [("Sid", ctypes.c_void_p), ("Attributes", ctypes.c_uint32)]
+
+
+class _TOKEN_MANDATORY_LABEL(ctypes.Structure):
+    _fields_ = [("Label", _SID_AND_ATTRIBUTES)]
+
+
+class WindowsUIPIError(RuntimeError):
+    """Raised before calling `SendInput` when Windows UIPI would silently drop input to a higher-integrity window."""
+
+
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+TOKEN_QUERY = 0x0008
+TOKEN_INFORMATION_INTEGRITY_LEVEL = 25
+TOKEN_INFORMATION_UIACCESS = 26
+GA_ROOT = 2
+ERROR_ACCESS_DENIED = 5
+SECURITY_MANDATORY_LOW_RID = 0x1000
+SECURITY_MANDATORY_MEDIUM_RID = 0x2000
+SECURITY_MANDATORY_HIGH_RID = 0x3000
+SECURITY_MANDATORY_SYSTEM_RID = 0x4000
+
+
+def _integrity_label(rid: int | None) -> str:
+    if rid is None:
+        return "Unknown"
+    if rid >= SECURITY_MANDATORY_SYSTEM_RID:
+        return f"System ({rid})"
+    if rid >= SECURITY_MANDATORY_HIGH_RID:
+        return f"High/Admin ({rid})"
+    if rid >= SECURITY_MANDATORY_MEDIUM_RID:
+        return f"Medium ({rid})"
+    if rid >= SECURITY_MANDATORY_LOW_RID:
+        return f"Low ({rid})"
+    return f"Untrusted ({rid})"
+
+
+_UIPI_DLL_CACHE: tuple[Any, Any, Any, Any] | None = None
+
+
+def _configure_uipi_dll_prototypes(kernel32: Any, advapi32: Any, user32: Any, shell32: Any) -> None:
+    """Declare explicit 64-bit safe argtypes/restype on private WinDLL instances (Issue #24)."""
+    if hasattr(kernel32, "GetCurrentProcess"):
+        kernel32.GetCurrentProcess.argtypes = []
+        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+    if hasattr(kernel32, "OpenProcess"):
+        kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+    if hasattr(kernel32, "CloseHandle"):
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+    if hasattr(kernel32, "QueryFullProcessImageNameW"):
+        kernel32.QueryFullProcessImageNameW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_wchar_p,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        kernel32.QueryFullProcessImageNameW.restype = ctypes.c_int
+
+    if hasattr(advapi32, "OpenProcessToken"):
+        advapi32.OpenProcessToken.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        advapi32.OpenProcessToken.restype = ctypes.c_int
+    if hasattr(advapi32, "GetTokenInformation"):
+        advapi32.GetTokenInformation.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        advapi32.GetTokenInformation.restype = ctypes.c_int
+    if hasattr(advapi32, "GetSidSubAuthorityCount"):
+        advapi32.GetSidSubAuthorityCount.argtypes = [ctypes.c_void_p]
+        advapi32.GetSidSubAuthorityCount.restype = ctypes.c_void_p
+    if hasattr(advapi32, "GetSidSubAuthority"):
+        advapi32.GetSidSubAuthority.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        advapi32.GetSidSubAuthority.restype = ctypes.c_void_p
+
+    if hasattr(user32, "WindowFromPoint"):
+        user32.WindowFromPoint.argtypes = [_POINT]
+        user32.WindowFromPoint.restype = ctypes.c_void_p
+    if hasattr(user32, "GetForegroundWindow"):
+        user32.GetForegroundWindow.argtypes = []
+        user32.GetForegroundWindow.restype = ctypes.c_void_p
+    if hasattr(user32, "GetAncestor"):
+        user32.GetAncestor.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        user32.GetAncestor.restype = ctypes.c_void_p
+    if hasattr(user32, "GetWindowThreadProcessId"):
+        user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+        user32.GetWindowThreadProcessId.restype = ctypes.c_uint32
+    if hasattr(user32, "GetWindowTextW"):
+        user32.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+        user32.GetWindowTextW.restype = ctypes.c_int
+
+    if hasattr(shell32, "ShellExecuteW"):
+        shell32.ShellExecuteW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_wchar_p,
+            ctypes.c_wchar_p,
+            ctypes.c_wchar_p,
+            ctypes.c_wchar_p,
+            ctypes.c_int,
+        ]
+        shell32.ShellExecuteW.restype = ctypes.c_void_p
+
+
+def _get_uipi_dlls() -> tuple[Any, Any, Any, Any, bool]:
+    """Return `(kernel32, advapi32, user32, shell32, use_ctypes_last_error)`.
+
+    On real Windows, lazily creates private `ctypes.WinDLL(..., use_last_error=True)`
+    instances with explicit 64-bit safe `argtypes`/`restype` so `HANDLE`/`HWND`/`PSID`
+    pointers are never truncated to 32-bit `c_int`. In unit tests where `ctypes.windll`
+    is monkeypatched to a fake object, transparently uses that fake object.
+    """
+    global _UIPI_DLL_CACHE
+    windll = getattr(ctypes, "windll", None)
+    win_dll_cls = getattr(ctypes, "WinDLL", None)
+    lib_loader_cls = getattr(ctypes, "LibraryLoader", None)
+    is_real_windll = (
+        win_dll_cls is not None
+        and lib_loader_cls is not None
+        and isinstance(windll, lib_loader_cls)
+    )
+    if is_real_windll:
+        if _UIPI_DLL_CACHE is None:
+            k32 = win_dll_cls("kernel32", use_last_error=True)
+            a32 = win_dll_cls("advapi32", use_last_error=True)
+            u32 = win_dll_cls("user32", use_last_error=True)
+            s32 = win_dll_cls("shell32", use_last_error=True)
+            _configure_uipi_dll_prototypes(k32, a32, u32, s32)
+            _UIPI_DLL_CACHE = (k32, a32, u32, s32)
+        k32, a32, u32, s32 = _UIPI_DLL_CACHE
+        return (k32, a32, u32, s32, True)
+
+    return (
+        getattr(windll, "kernel32", None),
+        getattr(windll, "advapi32", None),
+        getattr(windll, "user32", None),
+        getattr(windll, "shell32", None),
+        False,
+    )
+
+
+def _last_win32_error(kernel32: Any, use_ctypes_last_error: bool, default: int = 0) -> int:
+    if use_ctypes_last_error and hasattr(ctypes, "get_last_error"):
+        return int(ctypes.get_last_error())
+    if kernel32 is not None and hasattr(kernel32, "GetLastError"):
+        return int(kernel32.GetLastError())
+    return default
+
+
+def _read_token_integrity_and_uiaccess(
+    token_handle: int,
+    *,
+    kernel32: Any = None,
+    advapi32: Any = None,
+    use_ctypes_last_error: bool | None = None,
+) -> tuple[int | None, bool, int]:
+    """Return `(integrity_rid, uiaccess, last_error)` for an open Win32 process token."""
+    if kernel32 is None or advapi32 is None or use_ctypes_last_error is None:
+        k32, a32, _, _, use_le = _get_uipi_dlls()
+        kernel32 = k32 if kernel32 is None else kernel32
+        advapi32 = a32 if advapi32 is None else advapi32
+        use_ctypes_last_error = use_le if use_ctypes_last_error is None else use_ctypes_last_error
+    if advapi32 is None or kernel32 is None or not hasattr(advapi32, "GetTokenInformation"):
+        return (None, False, 0)
+
+    rid: int | None = None
+    uiaccess = False
+    needed = ctypes.c_uint32(0)
+    advapi32.GetTokenInformation(token_handle, TOKEN_INFORMATION_INTEGRITY_LEVEL, None, 0, ctypes.byref(needed))
+    if needed.value > 0:
+        buf = ctypes.create_string_buffer(needed.value)
+        ok = advapi32.GetTokenInformation(token_handle, TOKEN_INFORMATION_INTEGRITY_LEVEL, buf, needed.value, ctypes.byref(needed))
+        if ok:
+            label = ctypes.cast(buf, ctypes.POINTER(_TOKEN_MANDATORY_LABEL)).contents
+            sid_ptr = label.Label.Sid
+            if sid_ptr and hasattr(advapi32, "GetSidSubAuthorityCount") and hasattr(advapi32, "GetSidSubAuthority"):
+                cnt_ptr = advapi32.GetSidSubAuthorityCount(sid_ptr)
+                if cnt_ptr:
+                    cnt = ctypes.cast(cnt_ptr, ctypes.POINTER(ctypes.c_ubyte)).contents.value
+                    if cnt > 0:
+                        rid_ptr = advapi32.GetSidSubAuthority(sid_ptr, cnt - 1)
+                        if rid_ptr:
+                            rid = int(ctypes.cast(rid_ptr, ctypes.POINTER(ctypes.c_uint32)).contents.value)
+        else:
+            err = _last_win32_error(kernel32, use_ctypes_last_error, 0)
+            if err:
+                return (None, False, err)
+    else:
+        err = _last_win32_error(kernel32, use_ctypes_last_error, 0)
+        if err:
+            return (None, False, err)
+
+    ui_val = ctypes.c_uint32(0)
+    ui_len = ctypes.c_uint32(ctypes.sizeof(ui_val))
+    if advapi32.GetTokenInformation(
+        token_handle,
+        TOKEN_INFORMATION_UIACCESS,
+        ctypes.byref(ui_val),
+        ui_len,
+        ctypes.byref(ui_len),
+    ):
+        uiaccess = bool(ui_val.value)
+    return (rid, uiaccess, 0)
+
+
+def get_process_integrity_info(pid: int | None = None) -> tuple[int | None, bool, int, str]:
+    """Return `(integrity_rid, uiaccess, win32_err, exe_basename)` for `pid` (or current process when `pid is None`)."""
+    if sys.platform != "win32":
+        return (None, False, 0, "")
+    kernel32, advapi32, _, _, use_le = _get_uipi_dlls()
+    if kernel32 is None or advapi32 is None:
+        return (None, False, 0, "")
+    if not all(hasattr(kernel32, fn) for fn in ("OpenProcess", "CloseHandle", "GetCurrentProcess")) or not hasattr(advapi32, "OpenProcessToken"):
+        return (None, False, 0, "")
+
+    close_proc = False
+    if pid is None:
+        hproc = kernel32.GetCurrentProcess()
+    else:
+        hproc = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not hproc:
+            err = _last_win32_error(kernel32, use_le, ERROR_ACCESS_DENIED)
+            return (None, False, err, "")
+        close_proc = True
+
+    exe_name = ""
+    htok = ctypes.c_void_p(0)
+    try:
+        if hasattr(kernel32, "QueryFullProcessImageNameW"):
+            buf_len = ctypes.c_uint32(260)
+            name_buf = ctypes.create_unicode_buffer(260)
+            if kernel32.QueryFullProcessImageNameW(hproc, 0, name_buf, ctypes.byref(buf_len)):
+                raw_path = name_buf.value.strip()
+                if raw_path:
+                    exe_name = raw_path.replace("\\", "/").rsplit("/", 1)[-1]
+        if not advapi32.OpenProcessToken(hproc, TOKEN_QUERY, ctypes.byref(htok)):
+            err = _last_win32_error(kernel32, use_le, ERROR_ACCESS_DENIED)
+            return (None, False, err, exe_name)
+        rid, uiaccess, err = _read_token_integrity_and_uiaccess(
+            htok.value,
+            kernel32=kernel32,
+            advapi32=advapi32,
+            use_ctypes_last_error=use_le,
+        )
+        return (rid, uiaccess, err, exe_name)
+    finally:
+        if htok.value:
+            kernel32.CloseHandle(htok.value)
+        if close_proc and hproc:
+            kernel32.CloseHandle(hproc)
+
+
+def is_windows_admin_or_high_integrity() -> bool:
+    """Return True when running on Windows at High/System integrity (or with UIAccess=1)."""
+    if sys.platform != "win32":
+        return False
+    rid, uiaccess, _, _ = get_process_integrity_info(None)
+    if uiaccess:
+        return True
+    return rid is not None and rid >= SECURITY_MANDATORY_HIGH_RID
+
+
+def relaunch_windows_as_admin(executable: str | None = None, args: list[str] | None = None) -> bool:
+    """Prompt Windows UAC (`ShellExecuteW(..., 'runas', ...)`) to relaunch MiniSkydive elevated."""
+    if sys.platform != "win32":
+        return False
+    _, _, _, shell32, _ = _get_uipi_dlls()
+    if shell32 is None or not hasattr(shell32, "ShellExecuteW"):
+        return False
+    exe = executable or sys.executable
+    arg_list = list(sys.argv) if args is None else list(args)
+    params = subprocess.list2cmdline(arg_list) if arg_list else ""
+    rc = int(shell32.ShellExecuteW(None, "runas", exe, params, None, 1) or 0)
+    return rc > 32
+
+
+def check_windows_uipi_target(px: int | None = None, py: int | None = None) -> tuple[bool, str]:
+    """Check whether Windows UIPI would silently block `SendInput` to the target child/root window.
+
+    Checks both the hit child window (`WindowFromPoint`) and its top-level root window (`GetAncestor(..., GA_ROOT)`),
+    or the active foreground window for pure keyboard input when `(px, py)` is omitted.
+    """
+    if sys.platform != "win32":
+        return (True, "")
+    _, _, user32, _, _ = _get_uipi_dlls()
+    if user32 is None or not hasattr(user32, "GetWindowThreadProcessId"):
+        return (True, "")
+
+    self_rid, self_uiaccess, _, _ = get_process_integrity_info(None)
+    if self_uiaccess or self_rid is None or self_rid >= SECURITY_MANDATORY_HIGH_RID:
+        return (True, "")
+
+    hwnds: list[int] = []
+    if px is not None and py is not None and hasattr(user32, "WindowFromPoint"):
+        h_hit = int(user32.WindowFromPoint(_POINT(int(px), int(py))) or 0)
+        if h_hit:
+            hwnds.append(h_hit)
+    elif hasattr(user32, "GetForegroundWindow"):
+        h_fg = int(user32.GetForegroundWindow() or 0)
+        if h_fg:
+            hwnds.append(h_fg)
+
+    if hwnds and hasattr(user32, "GetAncestor"):
+        h_root = int(user32.GetAncestor(hwnds[0], GA_ROOT) or 0)
+        if h_root and h_root not in hwnds:
+            hwnds.append(h_root)
+
+    my_pid = os.getpid()
+    seen_pids: set[int] = set()
+    for hwnd in hwnds:
+        pid_val = ctypes.c_uint32(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_val))
+        pid = int(pid_val.value)
+        if not pid or pid == my_pid or pid in seen_pids:
+            continue
+        seen_pids.add(pid)
+        t_rid, _, err, exe_name = get_process_integrity_info(pid)
+        blocked = (err == ERROR_ACCESS_DENIED) or (t_rid is not None and t_rid > self_rid)
+        if blocked:
+            title = ""
+            if hasattr(user32, "GetWindowTextW"):
+                tbuf = ctypes.create_unicode_buffer(128)
+                if user32.GetWindowTextW(hwnd, tbuf, 128) > 0:
+                    title = tbuf.value.strip()
+            target_desc = exe_name or title or f"pid={pid}"
+            if exe_name and title and exe_name.lower() not in title.lower():
+                target_desc = f"{exe_name} ({title})"
+            t_lbl = "High/Admin (access denied)" if err == ERROR_ACCESS_DENIED and t_rid is None else _integrity_label(t_rid)
+            return (
+                False,
+                f"Windows UIPI blocked: target window '{target_desc}' runs at {t_lbl}, "
+                f"higher than MiniSkydive ({_integrity_label(self_rid)}, UIAccess=0). "
+                "Please take over this step manually or click 'Restart as Admin' in Settings.",
+            )
+    return (True, "")
 
 
 class _BITMAPINFOHEADER(ctypes.Structure):
@@ -301,6 +656,14 @@ def enable_windows_dpi_awareness() -> None:
 def get_windows_primary_bounds() -> tuple[int, int, int, int]:
     """Return `(0, 0, width, height)` of the primary Windows display in physical pixels."""
     if sys.platform != "win32":
+        sim = os.environ.get("MINISKYDIVE_PRIMARY_BOUNDS", "").strip().lower()
+        if "x" in sim:
+            try:
+                sw, sh = (int(p) for p in sim.split("x", 1))
+                if sw > 0 and sh > 0:
+                    return (0, 0, sw, sh)
+            except Exception:
+                pass
         return (0, 0, 1920, 1080)
     enable_windows_dpi_awareness()
     user32 = ctypes.windll.user32  # type: ignore[attr-defined]
@@ -353,7 +716,7 @@ def recent_synthetic_esc(window_s: float = 0.20) -> bool:
 
 def capture_windows_screen(*, max_edge: int = 1280, jpeg_quality: int = 65, seq: int = 0) -> ScreenFrame:
     """Capture the primary Windows display via `mss` (if installed) or native Win32 GDI `BitBlt`."""
-    if sys.platform != "win32":
+    if sys.platform != "win32" and os.environ.get("MINISKYDIVE_ALLOW_MSS_SIM") != "1":
         raise RuntimeError("capture_windows_screen is only available on Windows")
     enable_windows_dpi_awareness()
 
@@ -437,8 +800,10 @@ def map_windows_coords(
     ox, oy, pw, ph = primary_bounds
     pw, ph = max(1, pw), max(1, ph)
     if coord_space == "pixel" and frame is not None and frame.width > 0 and frame.height > 0:
-        nx = max(0.0, min(1.0, float(x) / float(frame.width)))
-        ny = max(0.0, min(1.0, float(y) / float(frame.height)))
+        # The wire protocol maps 1000 to the last pixel, not the frame extent.
+        # Use the same inclusive interval on both sides so 1:1 maps are exact.
+        nx = max(0.0, min(1.0, float(x) / max(1, frame.width - 1)))
+        ny = max(0.0, min(1.0, float(y) / max(1, frame.height - 1)))
     elif coord_space == "pixel":
         return (
             ox + max(0, min(pw - 1, int(round(float(x))))),
@@ -464,6 +829,19 @@ def normalize_to_win32_absolute(
     ax = int(round(((px - vx) * 65535.0) / float(vw - 1)))
     ay = int(round(((py - vy) * 65535.0) / float(vh - 1)))
     return (max(0, min(65535, ax)), max(0, min(65535, ay)))
+
+
+def scroll_pixels_to_ticks(delta_pixels: int) -> int:
+    """Convert a protocol pixel scroll delta into Windows wheel notches (1..20).
+
+    Mirrors the Linux executor's pixel->tick mapping (`agent/prompts.py` defines `scroll X Y DX DY`
+    in pixels). Small deltas (<= 20) are treated as one notch per unit; larger pixel deltas are
+    converted at ~60 px per notch and capped at 20 notches per event.
+    """
+    n = abs(int(delta_pixels))
+    if n == 0:
+        return 0
+    return max(1, min(20, n if n <= 20 else max(1, n // 60)))
 
 
 def resolve_windows_vk(key_name: str, *, in_combo: bool = False) -> int | None:
@@ -601,6 +979,11 @@ class WindowsExecutor:
         def _pt(rx: Any, ry: Any) -> tuple[int, int]:
             return map_windows_coords(rx, ry, frame=frame, primary_bounds=pbounds, coord_space=self.coord_space)
 
+        def _guard_uipi(tx: int | None = None, ty: int | None = None) -> None:
+            allowed, reason = check_windows_uipi_target(tx, ty)
+            if not allowed:
+                raise WindowsUIPIError(reason)
+
         if verb == "move":
             px, py = _pt(cmd.args["x"], cmd.args["y"])
             self._move_abs(px, py)
@@ -608,6 +991,7 @@ class WindowsExecutor:
 
         if verb in ("click", "right_click", "double_click"):
             px, py = _pt(cmd.args["x"], cmd.args["y"])
+            _guard_uipi(px, py)
             self._move_abs(px, py)
             time.sleep(0.01)
             btn = "right" if verb == "right_click" else str(cmd.args.get("button", "left")).lower()
@@ -625,12 +1009,14 @@ class WindowsExecutor:
 
         if verb == "mouse_down":
             px, py = _pt(cmd.args["x"], cmd.args["y"])
+            _guard_uipi(px, py)
             self._move_abs(px, py)
             self._send_inputs([self._mouse_input(MOUSEEVENTF_LEFTDOWN)])
             return
 
         if verb == "mouse_up":
             px, py = _pt(cmd.args["x"], cmd.args["y"])
+            _guard_uipi(px, py)
             self._move_abs(px, py)
             self._send_inputs([self._mouse_input(MOUSEEVENTF_LEFTUP)])
             return
@@ -638,6 +1024,7 @@ class WindowsExecutor:
         if verb == "drag":
             x1, y1 = _pt(cmd.args["x1"], cmd.args["y1"])
             x2, y2 = _pt(cmd.args["x2"], cmd.args["y2"])
+            _guard_uipi(x1, y1)
             self._move_abs(x1, y1)
             time.sleep(0.015)
             self._send_inputs([self._mouse_input(MOUSEEVENTF_LEFTDOWN)])
@@ -680,6 +1067,7 @@ class WindowsExecutor:
                     lx, ly = rx * math.cos(th), ry * math.sin(th)
                     pts.append((cx + lx * ca - ly * sa, cy + lx * sa + ly * ca))
             if len(pts) >= 2:
+                _guard_uipi(int(round(pts[0][0])), int(round(pts[0][1])))
                 self._move_abs(int(round(pts[0][0])), int(round(pts[0][1])))
                 time.sleep(0.015)
                 self._send_inputs([self._mouse_input(MOUSEEVENTF_LEFTDOWN)])
@@ -694,19 +1082,26 @@ class WindowsExecutor:
 
         if verb == "scroll":
             px, py = _pt(cmd.args["x"], cmd.args["y"])
+            _guard_uipi(px, py)
             self._move_abs(px, py)
             dx = int(cmd.args.get("dx", 0))
             dy = int(cmd.args.get("dy", 0))
             events: list[_INPUT] = []
+            # Protocol convention (agent/prompts.py): DY>0 scrolls DOWN, DY<0 scrolls UP, DX>0 scrolls RIGHT
+            # (pixels). Windows wheel deltas are positive for "rotated forward, away from the user"
+            # (= scroll UP), so the vertical sign is flipped; MOUSEEVENTF_HWHEEL positive = tilted right.
             if dy != 0:
-                events.append(self._mouse_input(MOUSEEVENTF_WHEEL, data=dy * WHEEL_DELTA))
+                ticks = scroll_pixels_to_ticks(dy)
+                events.append(self._mouse_input(MOUSEEVENTF_WHEEL, data=(-ticks if dy > 0 else ticks) * WHEEL_DELTA))
             if dx != 0:
-                events.append(self._mouse_input(MOUSEEVENTF_HWHEEL, data=dx * WHEEL_DELTA))
+                ticks = scroll_pixels_to_ticks(dx)
+                events.append(self._mouse_input(MOUSEEVENTF_HWHEEL, data=(ticks if dx > 0 else -ticks) * WHEEL_DELTA))
             if events:
                 self._send_inputs(events)
             return
 
         if verb == "type":
+            _guard_uipi(None, None)
             text = str(cmd.args.get("text", ""))
             events = self._unicode_inputs(text)
             # Chunk into batches of 64 events so large text pastes never overflow UIPI input queue
@@ -717,6 +1112,7 @@ class WindowsExecutor:
             return
 
         if verb in ("press", "hotkey"):
+            _guard_uipi(None, None)
             raw_keys = [str(k).strip() for k in cmd.args.get("keys", []) if str(k).strip()]
             if not raw_keys:
                 return
@@ -744,9 +1140,13 @@ class WindowsExecutor:
         cleaned = raw_name.strip().strip('"').strip("'")
         if not cleaned:
             return
+        if any(ch in cleaned for ch in "&|<>^;`\r\n\x00"):
+            raise ValueError(f"Unsafe Windows application name: {raw_name!r}")
         mapped = WINDOWS_APP_ALIASES.get(cleaned.lower(), WINDOWS_APP_ALIASES.get(cleaned, cleaned))
-        # Direct URI scheme (e.g. `ms-settings:`)
-        if mapped.endswith(":") or "://" in mapped:
+        if any(ch in mapped for ch in "&|<>^;`\r\n\x00"):
+            raise ValueError(f"Unsafe Windows application target: {mapped!r}")
+        # Direct URI scheme (e.g. `ms-settings:` or `ms-settings:privacy-microphone`, excluding `C:\...` drive paths)
+        if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", mapped) and not re.match(r"^[a-zA-Z]:[\\/]", mapped):
             os.startfile(mapped)  # type: ignore[attr-defined]
             if self.app_open_wait_ms > 0:
                 await asyncio.sleep(self.app_open_wait_ms / 1000.0)
@@ -758,21 +1158,11 @@ class WindowsExecutor:
         if not target:
             target = _find_windows_shortcut(mapped) or _find_windows_shortcut(cleaned)
 
-        if target:
-            os.startfile(target)  # type: ignore[attr-defined]
+        launch_target = target or mapped
+        if hasattr(os, "startfile"):
+            os.startfile(launch_target)  # type: ignore[attr-defined]
         else:
-            proc = await asyncio.create_subprocess_exec(
-                "cmd.exe",
-                "/c",
-                "start",
-                "",
-                mapped,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            rc = await proc.wait()
-            if rc != 0:
-                raise RuntimeError(f"Failed to open Windows application {raw_name!r}")
+            raise RuntimeError(f"Failed to open Windows application {raw_name!r}: os.startfile unavailable")
         if self.app_open_wait_ms > 0:
             await asyncio.sleep(self.app_open_wait_ms / 1000.0)
 

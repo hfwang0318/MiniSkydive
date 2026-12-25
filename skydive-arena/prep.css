@@ -1,0 +1,142 @@
+/* Shared preparation screen, derived from the cups entry and level picker. */
+body.preparing,body.inLobby{background:#0b101d;color:#f6f7fb}
+/* The cups overlay controls its own display through .overlay.show. */
+.prep:not(.overlay){display:flex}
+.prep{box-sizing:border-box;justify-content:center;align-items:center;padding:14px 20px;min-height:calc(100dvh - 62px);background:radial-gradient(ellipse at center,#133e4294,transparent 68%),#0b101d;font:16px/1.5 system-ui,-apple-system,"PingFang SC",sans-serif}
+#lobby.prep{min-height:0;overflow:auto;align-items:safe center;backdrop-filter:none}
+.prep .entry{position:relative;width:min(650px,100%);padding:18px 34px 19px;max-height:none;overflow:hidden;text-align:center;border:1px solid #ffffff1c;background:#10141e;border-radius:28px;box-shadow:0 28px 96px #0007,inset 0 1px 0 #ffffff0d}
+.prep .entry::before{content:"";position:absolute;inset:0 0 auto;width:auto;transform:none;height:180px;background:radial-gradient(closest-side at 50% 12%,#ffcc7226,transparent);pointer-events:none}
+.prep .entry-art{height:clamp(105px,19vh,182px);position:relative;margin:0 auto}
+.prep .entry-art svg{display:block;height:100%;width:auto;max-width:100%;overflow:visible;margin:auto}
+.prep .entry-art.cover svg{border-radius:20px;overflow:hidden;mask-image:radial-gradient(ellipse 68% 69%,#000 55%,transparent 100%)}
+.prep .entry h1{margin:4px 0 14px;font:900 clamp(31px,4.8vh,46px)/1.16 system-ui;letter-spacing:.025em;background:linear-gradient(180deg,#fff 20%,#f3d48a);background-clip:text;-webkit-background-clip:text;color:transparent}
+.prep .how-steps{margin:0 0 18px;padding:0;display:grid;gap:9px;font:500 17px/1.52 system-ui;text-align:left;color:#e0e5ef;list-style:none;counter-reset:line}
+.prep .how-steps li{display:flex;align-items:baseline;gap:12px;text-wrap:pretty}
+.prep .how-steps li::before{counter-increment:line;content:counter(line);flex:none;width:23px;font:750 13px/23px system-ui;text-align:center;background:#f3c56019;color:#ffda87;border-radius:8px}
+.prep .start{position:relative;width:100%;margin:0;padding:14px 10px;border:none;border-radius:16px;letter-spacing:.03em;color:#16110a;background:linear-gradient(180deg,#ffe29a,#f0b94a);box-shadow:0 10px 30px #f3c5602b,inset 0 1px 0 #ffffff99;font:800 19px/1.35 system-ui}
+.prep .start:hover{filter:brightness(1.06)}
+.prep .entry-row,.prep .cupHelp{display:flex;gap:10px;justify-content:center;margin-top:13px}
+.prep .entry-row button,.preparing .tools button{display:flex;align-items:center;justify-content:center;gap:6px;background:#ffffff0c;border:1px solid #ffffff20;border-radius:11px;color:#e5e9ef;font:600 14px/1.4 system-ui;min-width:115px;padding:9px 18px}
+.prep .entry-row button:hover,.preparing .tools button:hover{background:#ffffff19}
+.prep .cupHelp{gap:22px;margin:10px 0 5px}
+.prep .cupHelp button{border:0;border-bottom:1px dotted currentColor;background:none;padding:3px 0;color:#ffdc95;font:600 14px/1.4 system-ui}
+.prep .cupHelp button:hover{color:white}
+.prep .entry-sum{margin:0 auto;padding:3px 6px;color:#acb7ca;font:500 13px/1.4 system-ui;background:none;border:0;overflow-wrap:anywhere}
+.prep .entry-sum:hover{color:white}
+.preparing .top{height:62px;width:100%;padding:0 26px;background:linear-gradient(100deg,#101c29,#121823,#1b1729)}
+.preparing #home{font:700 16px/1.25 system-ui;letter-spacing:.02em;gap:12px;text-align:left}
+.preparing #home small{display:block;letter-spacing:.12em;color:#aab4c7;font:500 11px/1.4 system-ui}
+.preparing #home .logo{width:32px;height:32px;margin:0}
+.preparing .tools{gap:8px}
+.preparing .tools button{min-width:0;padding:8px 12px;font-size:13px;border-radius:10px}
+.preparing .tools #backHome{border:none;color:#acb7ca;background:none;min-width:0;padding:8px}
+#settings.config{width:min(1000px,95vw);max-height:calc(100dvh - 54px);background:#10141e;border:1px solid #ffffff20;padding:0;overflow:auto;border-radius:26px}
+.config .set-head{display:flex;align-items:center;justify-content:space-between;position:sticky;top:0;background:#10141efa;border-bottom:1px solid #ffffff1c;padding:18px 26px;z-index:2}
+.config .set-head h3{font-size:18px;margin:0}
+.config .set-head button{margin:0;background:linear-gradient(#ffe29a,#f0b94a);border:none;border-radius:12px;color:#16110a;font:700 15px/1.35 system-ui;padding:9px 19px;width:auto}
+.config .set-grid{display:grid;grid-template-columns:1fr 1fr}
+.config .setup,.config .sinfo{min-width:0;padding:20px 26px 24px}
+.config .setup{display:flex;flex-direction:column;gap:9px}
+.config .sinfo{border-left:1px solid #ffffff16}
+.config .fl{color:#acb6ca;margin:8px 0 0;font:700 12px/1.4 system-ui;letter-spacing:.1em;text-transform:uppercase}
+.config label.fl{display:block}
+.config .seg{display:flex;background:#0004;border:1px solid #ffffff17;border-radius:14px;padding:4px;gap:4px}
+.config .seg button{flex:1;border:0;background:transparent;padding:10px 6px;border-radius:10px;font:650 14px/1.3 system-ui;color:#aab2c4}
+.config .seg button.on{background:#ffffff16;color:#fff;box-shadow:inset 0 0 0 1px #ffffff1f}
+.config .seg button.on[data-value=human]{color:#47c4ff;background:#47c4ff28;box-shadow:inset 0 0 0 1px #47c4ff80}
+.config .seg button.on[data-value=agent]{color:#c5acff;background:#ad8cff30;box-shadow:inset 0 0 0 1px #ad8cff80}
+.config .inp{width:100%;background:#0004;border:1px solid #ffffff17;border-radius:12px;padding:10px 12px;color:white;font:14px/1.3 system-ui;margin:0}
+.config .modes{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.config .mode{display:flex;flex-direction:column;align-items:flex-start;gap:5px;text-align:left;min-width:0;background:#0004;border:1px solid #ffffff17;border-radius:14px;padding:12px;color:white}
+.config .mode b{font:700 14px/1.3 system-ui;margin:0}
+.config .mode span{font:12px/1.45 system-ui;color:#c3cde0}
+.config .mode.on{border-color:#f3c560aa;background:#f3c56014;box-shadow:0 0 0 1px #f3c56044}
+.config .chips{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
+.config .chips button{width:44px;height:36px;border-radius:10px;border:1px solid #ffffff17;background:#0004;font:800 13px system-ui;color:#b7bfd0}
+.config .chips button.on{background:#f3c560;color:#1b1406}
+.config .explain{font:13px/1.55 system-ui;color:#b5c0d3;margin:8px 0 0}
+.config .lvtable{width:100%;border-collapse:collapse;font:14px/1.45 system-ui;margin-top:12px;text-align:left}
+.config .lvtable td,.config .lvtable th{padding:9px 8px;border-bottom:1px solid #ffffff10}
+.config .lvtable th{font:650 12px/1.5 system-ui;color:#a3afc6;letter-spacing:0}
+.config .lvtable td:first-child{font-weight:750;white-space:nowrap}
+.config .lvtable tr.cur td{background:#f3c56012;color:#ffda88}
+.config .lvtable .tw{font-size:12px}
+.config .lvtable .sep td{white-space:normal}
+.config .seg button:hover,.config .mode:hover,.config .chips button:hover{border-color:#ffe3a4;filter:brightness(1.15)}
+@media(max-width:800px){
+ .config .set-grid{display:flex;flex-direction:column}
+ .config .sinfo{border:0;border-top:1px solid #ffffff18}
+ .config .setup,.config .sinfo{padding:16px}
+ .config .mode{padding:9px}
+ .prep{padding:10px}.prep .entry{padding:14px 17px}.prep .entry-art{height:118px}
+ .prep .how-steps{font-size:15px}.prep .entry h1{font-size:30px}
+ .prep .entry-row button{min-width:100px;padding:8px 12px}
+ .preparing .top{padding:0 14px}.preparing #home small{display:none}
+}
+@media(max-height:725px){
+ .prep .entry{padding-top:10px;padding-bottom:12px}
+ .prep .entry-art{height:clamp(70px,15vh,106px)}
+ .prep .entry h1{font-size:31px;margin:3px 0 10px}
+ .prep .how-steps{font-size:16px;gap:6px;margin-bottom:13px}
+ .prep .entry-row,.prep .cupHelp{margin-top:8px}.prep .start{padding:11px}
+ .config .setup{gap:6px}
+}
+
+.config .lvtable tr[data-level],.config .lvtable tr[data-l]:not([data-l="9"]){cursor:pointer}
+.config .lvtable tr[data-level]:hover,.config .lvtable tr[data-l]:not([data-l="9"]):hover{background:#ffffff0a}
+.prep .entry button:focus-visible{outline:3px solid #ffe29a;outline-offset:3px}
+.prep #copyNote:empty{display:none}
+.prep #copyNote{color:#ffd478;margin-top:6px}
+#settings:has(#prompt) .primary{background:linear-gradient(#ffe29a,#f0b94a)}
+@media(max-width:640px){
+ .preparing .top,.inLobby .topbar{padding:0 10px;gap:5px;height:58px}
+ .preparing #home,.inLobby .brand{font-size:14px;letter-spacing:0;white-space:nowrap}
+ .inLobby #brandSub{display:none}
+ .preparing #home .logo,.topbar .brand .logo{width:24px;height:24px}
+ .preparing #home,.topbar .brand{gap:6px}
+ .preparing .tools,.inLobby .tb-right{gap:4px}
+ .preparing .tools button,.inLobby .tbtn,.preparing .tools #backHome{font-size:12px;padding:7px;white-space:nowrap}
+ .prep .entry-row button{min-width:96px;padding:8px 10px}
+ .prep .how-steps{font-size:15px}
+ .prep .how-steps li{gap:8px}
+ .config .lvtable td,.config .lvtable th{padding:6px 4px;font-size:12px}
+ .config .lvtable .tw{font-size:11px}
+}
+@media(max-width:420px){
+ .preparing .top,.inLobby .topbar{padding:0 7px}
+ .preparing .tools button,.preparing .tools #backHome,.inLobby .tbtn{padding:6px 5px;font-size:11px}
+ .preparing.play #btnRecords{display:none}
+}
+@media(max-width:380px){
+ .preparing .top,.inLobby .topbar{flex-wrap:wrap;justify-content:center;gap:2px;height:66px}
+ .preparing .tools{width:100%;justify-content:center}
+}
+@media(max-height:530px) and (orientation:landscape){.preparing.play .top{height:40px}}
+/* Keep the cups header and the other pre-game headers identical. */
+.inLobby .topbar,.preparing .top{background:linear-gradient(100deg,#101c29,#121823,#1b1729)}
+.inLobby .tb-right .tbtn,.preparing .top .tools button{font:500 13px/1.4 system-ui;border-radius:10px;padding:8px 12px;min-width:0}
+.preparing .top .tools #backHome,.inLobby .tb-right #btnBack{font-weight:500;color:#acb7ca;background:none;border-color:transparent}
+.preparing .top .tools button:disabled{opacity:.55;cursor:default}
+.preparing #home small{letter-spacing:.1em;text-transform:uppercase}
+.prep .entry::before{border-radius:0}
+@media(max-width:640px){
+ .inLobby .tb-right .tbtn,.preparing .top .tools button{font-size:11px;padding:6px 5px}
+}
+/* The same scoring and prompt panel is used before every game. */
+#cupGuide,#settings.sheet{
+ width:min(540px,94vw);max-height:90vh;color:#f2f4fa;background:#141b2b;
+ padding:0;border:1px solid #ffffff1c;border-radius:24px;overflow:auto;
+ font:16px/1.6 system-ui;box-shadow:0 28px 90px #0006
+}
+#cupGuide .set-head,#settings.sheet .set-head{
+ position:sticky;top:0;background:#10141efc;border-bottom:1px solid #ffffff1a;
+ padding:16px 24px;display:flex;align-items:center;justify-content:space-between;gap:8px;z-index:3
+}
+#settings.sheet .set-head h3,#cupGuide .set-head h3{margin:0;font-size:18px}
+#settings.sheet .set-head button,#cupGuide .set-head button{width:auto;font:650 14px system-ui;background:#ffffff10;border:1px solid #ffffff20;border-radius:10px;color:white;padding:8px 14px}
+#settings.sheet .guideBody,#cupGuide .guideBody{padding:18px 24px 26px;font:16px/1.6 system-ui;color:#dce5f6;text-align:left}
+#settings.sheet .guideBody h3,#cupGuide .guideBody h3{font-size:15px;color:#ffdb87;margin:18px 0 5px}
+#settings.sheet .guideBody h3:first-child,#cupGuide .guideBody h3:first-child{margin-top:0}
+#settings.sheet .guideBody p,#cupGuide .guideBody p{margin:5px 0 10px}
+#settings.sheet #prompt,#cupGuide #prompt{width:100%;display:block;resize:vertical;height:min(370px,44vh);margin:15px 0 12px;padding:14px;font:15px/1.6 system-ui;color:#fff;background:#090e1b;border:1px solid #ffffff1a;border-radius:14px}
+#settings.sheet #copy,#cupGuide #copy{width:100%;margin:0;background:linear-gradient(#ffe29a,#f0b94a);border:none;color:#17120b;padding:13px 12px;font:700 15px system-ui;border-radius:13px}

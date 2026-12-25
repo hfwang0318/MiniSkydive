@@ -61,10 +61,16 @@ struct SettingsWindowView: View {
 
     private var apiTab: some View {
         Form {
-            Section("Vision Reasoning LLM (OpenAI-Compatible)") {
-                TextField("API Base URL", text: $vm.llmBaseURL)
+            Section("Vision Reasoning LLM & Realtime API") {
+                Picker("Protocol", selection: $vm.llmDialect) {
+                    Text("HTTP VLM").tag("deepseek")
+                    Text("OpenAI Realtime").tag("openai_realtime")
+                    Text("Gemini Live").tag("gemini_live")
+                }
+                .pickerStyle(.segmented)
+                TextField(vm.llmDialect == "deepseek" ? "API Base URL" : "Realtime WebSocket URL (optional)", text: $vm.llmBaseURL)
                     .font(.system(.body, design: .monospaced))
-                TextField("Vision Model", text: $vm.llmModel)
+                TextField(vm.llmDialect == "deepseek" ? "Vision Model" : "Realtime Model ID", text: $vm.llmModel)
                     .font(.system(.body, design: .monospaced))
                 HStack {
                     SecureField(
@@ -174,6 +180,7 @@ struct SettingsWindowView: View {
 
             Section("Behavior") {
                 Toggle("Allow desktop control (Drive mode)", isOn: $vm.driveMode)
+                Toggle("Show virtual AI cursor overlay", isOn: $vm.virtualCursorEnabled)
                 Toggle("Route short replies & transcripts to bottom captions", isOn: $vm.routeRepliesToCaptions)
                 Toggle("Let model see MiniSkydive's own windows", isOn: $vm.letModelSeeOwnWindow)
             }

@@ -289,6 +289,7 @@ class HistoryStore:
         self.history_path = self.session_dir / "history.txt"
         self.events_path = self.session_dir / "events.jsonl"
         self._event_seq = 0
+        self._event_writer_id = uuid.uuid4().hex
         self._entry_cache: dict[str, tuple[int, int, list[tuple[datetime, list[str], Path]]]] = {}
         self.last_frame_seq: int = 0
         if not self.history_path.exists():
@@ -324,6 +325,8 @@ class HistoryStore:
         t = ts if ts is not None else time.time()
         rec = {
             "idx": self._event_seq,
+            "event_id": uuid.uuid4().hex,
+            "writer_id": self._event_writer_id,
             "ts": round(t, 3),
             "ts_str": format_ts(t),
             "kind": kind,
