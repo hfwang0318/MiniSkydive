@@ -275,24 +275,17 @@ public final class OverlayController {
             arrow.contentsScale = scaleFactor
             container.addSublayer(arrow)
 
-            // "AI" badge is a glass capsule: indigo brand tint, hairline stroke, top highlight
-            // and a soft shadow applied through the shared CALayer surface helper.
+            // "AI" badge is a glass capsule: indigo brand tint, design-system hairline rim
+            // and top highlight, plus the shared badge shadow token.
             let pill = CALayer()
             pill.frame = CGRect(x: 16, y: 4, width: 24, height: 15)
             pill.contentsScale = scaleFactor
             let pillTint = resolvedTokenColor(LiquidGlassDesign.Accent.indigo, alpha: 0.90)
-            let pillShadow = LiquidGlassShadow(
-                color: LiquidGlassDesign.shadowColor, opacity: 0.24, radius: 4,
-                offset: CGSize(width: 0, height: -1.5)
-            )
             LiquidGlassDesign.applyLayerSurface(
                 to: pill,
                 cornerRadius: LiquidGlassDesign.Radius.capsule,
                 tint: pillTint,
-                stroke: NSColor.white.withAlphaComponent(0.62),
-                strokeWidth: 1,
-                showsHighlight: true,
-                shadow: pillShadow,
+                shadow: LiquidGlassDesign.Shadow.badge,
                 appearance: LiquidGlassDesign.darkAppearance
             )
 

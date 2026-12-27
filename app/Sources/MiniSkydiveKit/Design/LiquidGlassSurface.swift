@@ -87,13 +87,17 @@ final class LiquidGlassBackdropView: NSView {
         self.interactive = interactive
         self.appearanceOverride = appearance
         self.tint = tint
-        self.stroke = stroke
-        self.strokeWidth = strokeWidth
         self.dropShadow = shadow
         self.cornerRadius = max(0, cornerRadius)
-        // An explicit stroke replaces the default hairline and suppresses the top highlight
-        // so the rim is never doubled.
-        let highlightAllowed = showsHighlight && (stroke == nil || stroke === LiquidGlassDesign.stroke)
+        // Same rule as the SwiftUI modifiers: the default token (or nil) leans on the system
+        // glass rim on macOS 26+; the legacy path draws the token hairline and top highlight.
+        // An explicit custom stroke draws on both paths and suppresses the top highlight so
+        // the rim is never doubled.
+        let isDefaultStroke = stroke == nil || stroke === LiquidGlassDesign.stroke
+        let usesSystemRim = made.isSystem && isDefaultStroke
+        self.stroke = usesSystemRim ? nil : stroke
+        self.strokeWidth = strokeWidth
+        let highlightAllowed = !made.isSystem && showsHighlight && isDefaultStroke
         let resolving = appearance ?? NSAppearance(named: .aqua)
         self.highlightLayer = highlightAllowed ? makeHighlightLayer(appearance: resolving) : nil
         super.init(frame: frameRect)
@@ -332,9 +336,13 @@ public extension LiquidGlassDesign {
     ///   - style: `.regular` or `.clear` system glass style (fallback ignores it).
     ///   - tint: Glass tint; defaults to the adaptive `LiquidGlassDesign.tint`. Pass `nil` for untinted glass.
     ///   - stroke: Hairline border color; defaults to the adaptive `LiquidGlassDesign.stroke`.
-    ///     Pass `nil` to omit. An explicit custom stroke suppresses the top highlight.
+    ///     On macOS 26+ the default token (or `nil`) relies on the system glass rim and draws
+    ///     no extra border; on macOS 13–15 it draws the token hairline. Pass `nil` to omit the
+    ///     fallback border, or an explicit custom color to draw on both paths (which also
+    ///     suppresses the top highlight).
     ///   - strokeWidth: Border width in points.
-    ///   - showsHighlight: Draws the top-edge gradient rim (only with the default hairline).
+    ///   - showsHighlight: Draws the top-edge gradient rim on the fallback path (macOS 26+
+    ///     relies on the system rim) when using the default hairline.
     ///   - shadow: Optional drop shadow drawn outside the clipped glass; see `Shadow` presets.
     ///   - interactive: Enables `NSGlassEffectView.effectIsInteractive` on macOS 27+.
     ///   - appearance: Appearance override; `nil` (default) inherits the system/environment

@@ -40,11 +40,12 @@ import QuartzCore
 //   `LiquidGlassStroke` (e.g. a brand color/gradient) when a business border is required.
 //   An explicit stroke replaces the default hairline; it never stacks on top of it.
 // - `highlightTop` / `highlightMid` / `highlightBottom`: adaptive top-edge gradient rim
-//   (light = white 70% → 10% → clear, dark = white 40% → 6% → clear). AppKit draws it on
-//   both paths; SwiftUI draws it on the legacy fallback only (26+ relies on the system rim).
+//   (light = white 70% → 10% → clear, dark = white 40% → 6% → clear). Both the AppKit and
+//   SwiftUI paths draw it on the legacy fallback only; macOS 26+ relies on the system glass
+//   rim (the default token stroke and highlight are not stacked on top of it).
 //   The highlight is only layered when the surface uses the default hairline (or an
-//   unspecified stroke); passing an explicit stroke suppresses it so the top edge never
-//   shows a double rim.
+//   unspecified stroke); passing an explicit custom stroke suppresses it so the top edge
+//   never shows a double rim.
 // - `Shadow.card` / `Shadow.floating`: drop-shadow presets. Offsets use CALayer/AppKit
 //   coordinates (positive y is up), so a shadow under the surface has negative height;
 //   SwiftUI modifiers negate the height automatically. Shadows are applied to the glass
@@ -186,6 +187,11 @@ public enum LiquidGlassDesign {
         public static let card = LiquidGlassShadow(
             color: LiquidGlassDesign.shadowColor, opacity: 0.20, radius: 10,
             offset: CGSize(width: 0, height: -4)
+        )
+        /// Compact badge / pill shadow (black 24%, radius 4, offset y -1.5).
+        public static let badge = LiquidGlassShadow(
+            color: LiquidGlassDesign.shadowColor, opacity: 0.24, radius: 4,
+            offset: CGSize(width: 0, height: -1.5)
         )
         /// Explicitly no shadow; clears any existing shadow on `applyLayerSurface`.
         public static let none = LiquidGlassShadow(color: .black, opacity: 0, radius: 0, offset: .zero)

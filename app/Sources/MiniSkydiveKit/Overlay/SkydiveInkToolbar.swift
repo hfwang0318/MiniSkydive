@@ -29,7 +29,7 @@ final class SkydiveInkToolbar: NSPanel {
         ignoresMouseEvents = false
         animationBehavior = .none
         collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
-        appearance = NSAppearance(named: .darkAqua)
+        appearance = LiquidGlassDesign.darkAppearance
         let root = NSView(frame: NSRect(origin: .zero, size: frame.size))
         contentView = root
         root.addSubview(LiquidGlassDesign.makeBackdrop(
