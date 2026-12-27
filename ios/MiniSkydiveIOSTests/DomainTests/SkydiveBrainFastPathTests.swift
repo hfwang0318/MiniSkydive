@@ -376,7 +376,7 @@ final class SkydiveBrainFastPathTests: XCTestCase {
         )
         let failed = await failedBrain.speculativePartialStep(goal: "帮我打开微信看看")
         XCTAssertFalse(failed.acted)
-        XCTAssertEqual(failed.errorMessage, "找不到应用：微信")
+        XCTAssertEqual(failed.errorMessage, "执行失败（app_not_resolved）：找不到应用：微信")
         XCTAssertEqual(failedMemory.turnCount, 0, "执行失败不写记忆")
     }
 

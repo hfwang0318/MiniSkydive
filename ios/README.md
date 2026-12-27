@@ -12,7 +12,7 @@ App 与 runner 之间走 iCTRL 协议 v1：首次在本机回环上 `plain:true`
 
 ## 1. 概述与当前完成范围
 
-**当前状态（已验证）**：工程可在 Xcode 27.2 / iOS 27.2 模拟器上干净构建；基线 353 个单元测试曾全部通过，本轮新增/修改 22 个用例（共 375 个）尚未重新在模拟器上执行（测试用模拟器已在协调期间被移除，按要求不再启动模拟器），详见 [第 5 节](#5-构建与测试)。**真机链路已于 2026-12-27 在 iPhone 17 Pro（iOS 27.3）上验证**：Xcode 27.2 + 免费个人团队签名安装 App、经 `xcodebuild build-for-testing` / `test-without-building` 启动 iCTRL runner、完成 `plain:true` 配对、跑通一条真实任务（“Open the Settings app”，含步骤日志/字幕/错误显示）；iOS 自带语音识别实时监听（持续监听、说完一句自动续听、实时中间结果填入输入框）已验证，且在 App 退到后台（主屏幕）与锁屏状态下仍能继续识别；**语音说一句后自动开始任务**已验证（说“打开设置”→自动执行 `open_url App-Prefs:root` →打开系统设置→任务完成后回到 App 自动恢复监听）；**灵动岛 / 锁屏实时状态（Live Activity）**已验证（App 退到后台后灵动岛出现「聆听」→ 识别文本实时刷新 → 自动任务切「思考」→「执行」→ 打开设置后显示「完成」→ 约 1.2 s 自动回到「聆听」，无需回到 App；随后在后台连续说出第二条“打开微信”→ 灵动岛「思考」→ 多步「执行」→「完成」→ 再次自动回到「聆听」；**展开态「停止任务」按钮**：后台执行“等待20秒”任务时点按，旧任务在等待中立即停止、无需离开当前 App，灵动岛显示「已停止」后回到「聆听」；**任务执行中的新语音指令（barge-in）**：后台执行“等待20秒”期间说“打开备忘录”，旧任务被立即中止，灵动岛切到「思考」→「执行」`open_app "备忘录"` →「完成」→「聆听」，系统备忘录被打开；回到 App 即移除）。**本轮真机新增验证（2026-12-27）**：语音“打开备忘录/相机/设置/微信”均走零模型即时快路径（4 条步骤、约 1–3 s 完成、未进入模型与慢校验，部分在语音未说完时即由 partial 抢先执行），“打开安居客”（未命中离线目录、回退 App Store 解析）同样即时打开；修复微信被误选为企业微信的问题；实测揭示的冷启动自动监听偶发 `CoreAudio 2003329396` 已改为自动重试一次；barge-in、灵动岛状态/停止按钮与即时路径联动再次实测通过；**SideStore 侧载路线与后台保活长时间稳定性仍未验证**，详见 [第 7 节](#7-已知限制与未验证项)。
+**当前状态（已验证）**：工程可在 Xcode 27.2 / iOS 27.2 模拟器上干净构建，全量 375 个单元测试全部通过（2026-12-27 `MiniSkydive-iPhone17` 模拟器，含本轮新增/修改的 22 个用例），详见 [第 5 节](#5-构建与测试)。**真机链路已于 2026-12-27 在 iPhone 17 Pro（iOS 27.3）上验证**：Xcode 27.2 + 免费个人团队签名安装 App、经 `xcodebuild build-for-testing` / `test-without-building` 启动 iCTRL runner、完成 `plain:true` 配对、跑通一条真实任务（“Open the Settings app”，含步骤日志/字幕/错误显示）；iOS 自带语音识别实时监听（持续监听、说完一句自动续听、实时中间结果填入输入框）已验证，且在 App 退到后台（主屏幕）与锁屏状态下仍能继续识别；**语音说一句后自动开始任务**已验证（说“打开设置”→自动执行 `open_url App-Prefs:root` →打开系统设置→任务完成后回到 App 自动恢复监听）；**灵动岛 / 锁屏实时状态（Live Activity）**已验证（App 退到后台后灵动岛出现「聆听」→ 识别文本实时刷新 → 自动任务切「思考」→「执行」→ 打开设置后显示「完成」→ 约 1.2 s 自动回到「聆听」，无需回到 App；随后在后台连续说出第二条“打开微信”→ 灵动岛「思考」→ 多步「执行」→「完成」→ 再次自动回到「聆听」；**展开态「停止任务」按钮**：后台执行“等待20秒”任务时点按，旧任务在等待中立即停止、无需离开当前 App，灵动岛显示「已停止」后回到「聆听」；**任务执行中的新语音指令（barge-in）**：后台执行“等待20秒”期间说“打开备忘录”，旧任务被立即中止，灵动岛切到「思考」→「执行」`open_app "备忘录"` →「完成」→「聆听」，系统备忘录被打开；回到 App 即移除）。**本轮真机新增验证（2026-12-27）**：语音“打开备忘录/相机/设置/微信”均走零模型即时快路径（4 条步骤、约 1–3 s 完成、未进入模型与慢校验，部分在语音未说完时即由 partial 抢先执行），“打开安居客”（未命中离线目录、回退 App Store 解析）同样即时打开；修复微信被误选为企业微信的问题；实测揭示的冷启动自动监听偶发 `CoreAudio 2003329396` 已改为自动重试一次；barge-in、灵动岛状态/停止按钮与即时路径联动再次实测通过；**SideStore 侧载路线与后台保活长时间稳定性仍未验证**，详见 [第 7 节](#7-已知限制与未验证项)。
 
 ### MVP 必须项对应情况
 
@@ -288,7 +288,8 @@ xcodebuild -project ios/MiniSkydiveIOS.xcodeproj -scheme MiniSkydiveIOS \
 |---|---|---|
 | 工程可复现 | `xcodegen generate --spec ios/project.yml --project ios` | 成功生成 `ios/MiniSkydiveIOS.xcodeproj`，工程文件内无绝对路径/用户名，无 `xcuserdata`/`DerivedData`/`.xcresult` 产物 |
 | 干净构建 | `xcodebuild ... -derivedDataPath /tmp/dd-final clean build` | `** BUILD SUCCEEDED **` |
-| 全量单元测试（基线，2026-12-27 较早轮次） | `xcodebuild ... -derivedDataPath /tmp/dd-final test` | `Executed 353 tests, with 0 failures (0 unexpected)`，`** TEST SUCCEEDED **`，无跳过测试；本轮新增/修改的用例（partial 抢先、快慢请求参数、微信别名、冷启动监听重试、ASR 设置等）未能在该模拟器上重新执行（模拟器已移除、按要求不再启动模拟器） |
+| 全量单元测试（2026-12-27 最新） | 共享模拟器 `MiniSkydive-iPhone17` 上执行 `ios/Scripts/test.sh` | `Executed 375 tests, with 0 failures (0 unexpected)`，`** TEST SUCCEEDED **`，无跳过测试 |
+| 全量单元测试（基线，2026-12-27 较早轮次） | `xcodebuild ... -derivedDataPath /tmp/dd-final test` | `Executed 353 tests, with 0 failures (0 unexpected)`，`** TEST SUCCEEDED **`，无跳过测试 |
 | 构建产物 Info.plist | `plutil -p …/MiniSkydiveIOS.app/Info.plist` | `CFBundleIdentifier = ai.miniskydive.ios`、`MinimumOSVersion = 17.4`、`CFBundleDisplayName = MiniSkydive`、`UIBackgroundModes = [audio]`、`NSSupportsLiveActivities = true`、`CFBundleURLTypes` 含 `miniskydive`、`NSMicrophoneUsageDescription` 与 `NSSpeechRecognitionUsageDescription` 存在、`NSAppTransportSecurity` 含 `NSAllowsLocalNetworking = true` 及 `127.0.0.1`/`localhost` 的 `NSExceptionAllowsInsecureHTTPLoads = true` |
 | Domain 依赖边界 | `grep -rhn "^import " ios/MiniSkydiveIOS/Domain \| sort -u` | 仅 `CoreGraphics`、`Foundation`、`ImageIO` |
 | Liquid Glass 守卫 | `grep -rn "if #available(iOS 26" ios/MiniSkydiveIOS` + `grep -rn "glassEffect" …` | 3 处 `if #available(iOS 26.0, *)` 守卫；`glassEffect` 用于卡片/胶囊，`GlassEffectContainer` 用于控件组 |
@@ -301,7 +302,7 @@ xcodebuild -project ios/MiniSkydiveIOS.xcodeproj -scheme MiniSkydiveIOS \
 | 无 poki / fish-pocket 代码（含扩展） | `grep -rni "poki\|fish-pocket" ios/` | 无匹配（Shared 与 Widget 扩展同样为零第三方依赖） |
 | 灵动岛停止按钮元数据 | 检查 App 与 `.appex` 内 `Metadata.appintents/extract.actionsdata` | 两端均含 `StopTaskLiveActivityIntent`，`title = 停止任务`，`openAppWhenRun = false` |
 
-测试类明细（当前共 28 个测试类 / 375 个用例；其中带 * 的为本轮新增/扩充、尚未在模拟器重跑——基线 353 个用例此前已全部通过）：
+测试类明细（共 28 个测试类 / 375 个用例，全部通过；其中带 * 的为本轮新增/扩充）：
 
 | 目录 | 测试类（用例数） | 小计 |
 |---|---|---|
@@ -310,7 +311,7 @@ xcodebuild -project ios/MiniSkydiveIOS.xcodeproj -scheme MiniSkydiveIOS \
 | `LLMTests` | `ASRClientTests` (9)、`LiveSpeechRecognizerTests` (5)、`LlmClientReflectTests` (12*)、`LlmClientStreamTests` (17*)、`SettingsStoreTests` (6)、`SystemSpeechASRClientTests` (6)、`URLResolutionTests` (11) | 66 |
 | `AppTests` | `AppModelInstantTaskTests` (2)、`AppModelLiveActivityTests` (16)、`AppModelLiveVoiceTests` (22*)、`AppModelPartialPreemptTests` (7*)、`AppModelStatusTests` (18)、`AppModelTaskTests` (12)、`AppModelVoiceTests` (13)、`SilentAudioKeeperTests` (10) | 100 |
 
-> 单元测试全部在模拟器上以 mock / fake / `URLProtocol` / 内存存储运行，不访问真实网络与真实设备。本轮（2026-12-27 真机验证轮）因测试用模拟器被协调方移除且要求不再启动模拟器，新增/修改的 22 个用例未重新跑：较早一次模拟器运行中，旧版快慢请求参数断言有 3 个失败（已按新参数更新期望但未复跑），`AppModelPartialPreemptTests` 7 个用例有 2 个断言失败（已修正但未复跑）；其余新增用例也仅经过编译验证（App 真机构建 `** BUILD SUCCEEDED **`；测试 target 以 `-destination 'generic/platform=iOS' build-for-testing` 编译得到 `** TEST BUILD SUCCEEDED **`，未在模拟器/真机执行测试）。**提交 PR 前请在可用模拟器环境重跑全量 `ios/Scripts/test.sh`。** 测试日志里 `CVPixelBufferCreate returned err -6680` 是模拟器上 CoreGraphics/ImageIO 处理测试用小图（如 `CrosshairRendererTests`、`SkydiveBrainTests`）时的系统日志，不影响测试结果。
+> 单元测试全部在模拟器上以 mock / fake / `URLProtocol` / 内存存储运行，不访问真实网络与真实设备。2026-12-27 在重建后的共享模拟器 `MiniSkydive-iPhone17` 上执行 `ios/Scripts/test.sh`，`Executed 375 tests, with 0 failures`；此前首次复跑时 `SkydiveBrainFastPathTests.testSpeculativePartialRejectedOrFailedActionDoesNotCommitMemory` 有 1 处错误文案断言不匹配（实际为 `执行失败（app_not_resolved）：找不到应用：微信`），已修正后全量通过。真机 App target 另经 `** BUILD SUCCEEDED **` 验证，测试 target 以 `-destination 'generic/platform=iOS' build-for-testing` 编译得到 `** TEST BUILD SUCCEEDED **`。测试日志里 `CVPixelBufferCreate returned err -6680` 是模拟器上 CoreGraphics/ImageIO 处理测试用小图（如 `CrosshairRendererTests`、`SkydiveBrainTests`）时的系统日志，不影响测试结果。
 
 ## 6. 真机安装 iCTRL runner 与配对步骤要点
 
@@ -381,10 +382,10 @@ xcodebuild -project ios/MiniSkydiveIOS.xcodeproj -scheme MiniSkydiveIOS \
 **本轮真机验证记录（2026-12-27，iPhone 17 Pro / iOS 27.3，Debug 真机构建，DeepSeek 官方 `deepseek-flash`，iOS 自带中文实时 ASR，Mac `say -v Tingting` 朗读模拟语音）**：
 - **即时快路径语音实测（零模型、4 条步骤、无慢校验）**：说“打开备忘录”→ 约 2 s 内 `launch_app 备忘录 (com.apple.mobilenotes)`；说“打开相机”→ 约 2 s 内 `launch_app 相机 (com.apple.camera)`（打开瞬间 `device_info` 曾短暂报 `com.apple.mobileslideshow`，实际进入相机）；说“打开设置”→ 约 2 s 内 `open_url App-Prefs:root`，TTS 结束前（11.13 s vs 11.47 s）即完成前台切换，验证了 partial 抢先；说“打开微信”→ 修复前误选 `com.tencent.ww`（企业微信）导致 `launch_app` 失败，警告步骤显示 `即时执行失败：open_app "微信" → 执行失败（app_launch_failed）：无法启动应用 微信：Could not open 'com.tencent.ww'. The bundle_id is likely wrong or not installed. …，改用模型流程`，随后模型 17 步回退最终打开微信；修复别名等价后 `launch_app WeChat (com.tencent.xin)` 约 1 s 打开、无模型/无慢校验。
 - **iCTRL 目录与解析实测**：`resolve_app` 对备忘录/设置/微信约 0.22–0.24 s 走离线目录（备忘录返回 `Notepad com.katohapps.simplememo(learned)` 等排在前、`com.apple.mobilenotes` 排第三；设置返回 `Settings Companion` 等排在前、`Settings App` 在后；微信返回企业微信第一、WeChat 第二），相机约 1.07 s 走 App Store 搜索（`com.apple.camera` 排第二）。App 内置系统 App 别名表与 `chooseApp` 别名等价规避了这些错配。第三方 App 中支付宝/小红书/飞书/高德地图/爱奇艺/知乎/哔哩哔哩/抖音/网易云音乐/百度网盘离线目录命中；安居客/爱彼迎/阿里云盘/腾讯会议未命中离线目录、回退 App Store 搜索（“打开安居客”实测约 3 s 即时打开 `com.anjuke.anjuke`，应用自身弹登录失效弹窗属被打开 App 行为）。
-- **快/慢请求模式**：真机文本任务“现在屏幕上有什么”快请求约 3 s 完成；语音“点一下屏幕中间”（被识别为“演一下屏幕中间”）模型 `click 402 874` + `done` 完成（click+done 触发慢校验，DeepSeek 接受新参数、未报模型错误；未单独截到“正在验证结果”态）。快/慢请求 payload 与 rescue 逻辑由 mock `URLProtocol` 单测覆盖，但本轮未复跑。
+- **快/慢请求模式**：真机文本任务“现在屏幕上有什么”快请求约 3 s 完成；语音“点一下屏幕中间”（被识别为“演一下屏幕中间”）模型 `click 402 874` + `done` 完成（click+done 触发慢校验，DeepSeek 接受新参数、未报模型错误；未单独截到“正在验证结果”态）。快/慢请求 payload 与 rescue 逻辑由 mock `URLProtocol` 单测覆盖并通过。
 - **barge-in / 停止 / 灵动岛联动**：后台执行“先等待20秒”时语音说“打开备忘录”，旧任务被取代，App 步骤重置为新任务并即时打开备忘录（约 4 s、4 条步骤）；后台执行“打开设置然后等待20秒”时展开灵动岛显示动作/第 2 步/「停止任务」，点按后显示「已停止」并回到「正在聆听」，App 内末尾记录“已请求停止任务”；灵动岛紧凑态/展开态在聆听/思考/执行/完成/停止阶段正常。测试工具干扰（外部 iCTRL `home` 与 App 等待 RPC 并发、`long_press` 展开灵动岛耗时导致截图标错）不是 App 逻辑错误。
 - **冷启动自动监听修复**：从微信前台用 `devicectl` 冷启动 App，修复前两次复现 `无法开始语音输入：系统语音识别不可用：无法启动麦克风：未能完成操作。(com.apple.coreaudio.avfaudio 错误 2003329396。)` 并暂停监听；加入自动重试一次后，重新安装并从微信前台冷启动，约 2–4 s 后稳定显示「正在聆听，随时说话」，无错误横幅，随后语音“打开设置”成功即时打开。
-- **未在真机单独确认**：非即时指令的快模型 partial 安全试探是否在语音中间句实际触发、rescue 请求在真机 6144 token 思考耗尽场景的触发、`earlyActionOnPartial` 开关在设置页的交互（组件与持久化有单测，未复跑）、长时后台与弱网/超时场景。
+- **未在真机单独确认**：非即时指令的快模型 partial 安全试探是否在语音中间句实际触发、rescue 请求在真机 6144 token 思考耗尽场景的触发、`earlyActionOnPartial` 开关在设置页的交互（组件与持久化有单测）、长时后台与弱网/超时场景。
 
 **未验证（截至 2026-12-27，如实列出）**：
 
