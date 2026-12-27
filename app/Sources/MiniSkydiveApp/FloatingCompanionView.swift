@@ -282,17 +282,6 @@ struct FloatingCompanionView: View {
         .liquidGlassCapsule(
             style: .regular,
             tint: LiquidGlassDesign.tintColor,
-            stroke: LiquidGlassStroke(
-                LinearGradient(
-                    colors: [
-                        (vm.isSpeaking || inputFocused ? MSDesign.sky : MSDesign.indigo).opacity(vm.isSpeaking || inputFocused ? 0.95 : 0.72),
-                        (vm.isSpeaking || inputFocused ? MSDesign.indigo : MSDesign.sky).opacity(vm.isSpeaking || inputFocused ? 0.90 : 0.60),
-                    ],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                ),
-                width: vm.isSpeaking || inputFocused ? 1.8 : 1.5
-            ),
             showsHighlight: true,
             shadow: LiquidGlassDesign.Shadow.floating
         )
