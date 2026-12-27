@@ -12,7 +12,7 @@ App 与 runner 之间走 iCTRL 协议 v1：首次在本机回环上 `plain:true`
 
 ## 1. 概述与当前完成范围
 
-**当前状态（已验证）**：工程可在 Xcode 27.2 / iOS 27.2 模拟器上干净构建，320 个单元测试全部通过（详见 [第 5 节](#5-构建与测试)）。**真机链路已于 2026-12-27 在 iPhone 17 Pro（iOS 27.3）上验证**：Xcode 27.2 + 免费个人团队签名安装 App、经 `xcodebuild build-for-testing` / `test-without-building` 启动 iCTRL runner、完成 `plain:true` 配对、跑通一条真实任务（“Open the Settings app”，含步骤日志/字幕/错误显示）；iOS 自带语音识别实时监听（持续监听、说完一句自动续听、实时中间结果填入输入框）已验证，且在 App 退到后台（主屏幕）与锁屏状态下仍能继续识别；**语音说一句后自动开始任务**已验证（说“打开设置”→自动执行 `open_url App-Prefs:root` →打开系统设置→任务完成后回到 App 自动恢复监听）；**灵动岛 / 锁屏实时状态（Live Activity）**已验证（App 退到后台后灵动岛出现「聆听」→ 识别文本实时刷新 → 自动任务切「思考」→「执行」→ 打开设置后显示「完成」→ 约 1.2 s 自动回到「聆听」，无需回到 App；随后在后台连续说出第二条“打开微信”→ 灵动岛「思考」→ 多步「执行」→「完成」→ 再次自动回到「聆听」；**展开态「停止任务」按钮**：后台执行“等待20秒”任务时点按，旧任务在等待中立即停止、无需离开当前 App，灵动岛显示「已停止」后回到「聆听」；**任务执行中的新语音指令（barge-in）**：后台执行“等待20秒”期间说“打开备忘录”，旧任务被立即中止，灵动岛切到「思考」→「执行」`open_app "备忘录"` →「完成」→「聆听」，系统备忘录被打开；回到 App 即移除）；**SideStore 侧载路线与后台保活长时间稳定性仍未验证**，详见 [第 7 节](#7-已知限制与未验证项)。
+**当前状态（已验证）**：工程可在 Xcode 27.2 / iOS 27.2 模拟器上干净构建，353 个单元测试全部通过（详见 [第 5 节](#5-构建与测试)）。**真机链路已于 2026-12-27 在 iPhone 17 Pro（iOS 27.3）上验证**：Xcode 27.2 + 免费个人团队签名安装 App、经 `xcodebuild build-for-testing` / `test-without-building` 启动 iCTRL runner、完成 `plain:true` 配对、跑通一条真实任务（“Open the Settings app”，含步骤日志/字幕/错误显示）；iOS 自带语音识别实时监听（持续监听、说完一句自动续听、实时中间结果填入输入框）已验证，且在 App 退到后台（主屏幕）与锁屏状态下仍能继续识别；**语音说一句后自动开始任务**已验证（说“打开设置”→自动执行 `open_url App-Prefs:root` →打开系统设置→任务完成后回到 App 自动恢复监听）；**灵动岛 / 锁屏实时状态（Live Activity）**已验证（App 退到后台后灵动岛出现「聆听」→ 识别文本实时刷新 → 自动任务切「思考」→「执行」→ 打开设置后显示「完成」→ 约 1.2 s 自动回到「聆听」，无需回到 App；随后在后台连续说出第二条“打开微信”→ 灵动岛「思考」→ 多步「执行」→「完成」→ 再次自动回到「聆听」；**展开态「停止任务」按钮**：后台执行“等待20秒”任务时点按，旧任务在等待中立即停止、无需离开当前 App，灵动岛显示「已停止」后回到「聆听」；**任务执行中的新语音指令（barge-in）**：后台执行“等待20秒”期间说“打开备忘录”，旧任务被立即中止，灵动岛切到「思考」→「执行」`open_app "备忘录"` →「完成」→「聆听」，系统备忘录被打开；回到 App 即移除）；**SideStore 侧载路线与后台保活长时间稳定性仍未验证**；**「打开 xxx app」即时快路径（零模型直接解析 + 执行）仅在模拟器单测验证，尚未在真机复测**，详见 [第 7 节](#7-已知限制与未验证项)。
 
 ### MVP 必须项对应情况
 
@@ -80,15 +80,16 @@ App 只有两个界面（未随仓库附带截图）：
 1. 用户在主界面输入任务（或语音输入转写后填入）并点「开始任务」→ `AppModel.startTask()` 校验输入与模型配置、清空上一轮状态、按需启动静音保活 → `SkydiveBrain.startTask(goal:)` 返回 `AsyncStream<BrainEvent>`。
 2. **`SkydiveBrain` 闭环**（`@MainActor`）：
    1. 校验 `settings.llm.isConfigured`；`maxSteps = min(max(settings.maxSteps, 2), 48)`。
+   1.5 **零模型即时快路径**（`instantCommandsEnabled`，生产 `AppContainer` 默认开启）：`InstantCommandMatcher.match(goal)` 识别整句单步指令——`打开/启动/open 某 App`（含中文/英文名，设置统一转 `open_url "App-Prefs:root"`）、显式 URL / 域名、回桌面 / 锁屏 / 等待——直接生成 `ActionCommand` 并交给执行桥立即执行（不截图、不调用模型、不进入慢校验），成功即产出 `.caption` + `.completed`（如“已打开备忘录”“已回到桌面”）；执行失败（如应用解析不到）或返回非 `.executed` 时把原因写入记忆（`[INSTANT ACTION FAILED]` / `[INSTANT ACTION NOT AVAILABLE]`）并回落到下面的模型闭环处理。复合/带后续步骤的指令（如“打开设置并查看 Wi-Fi”“打开微信给张三发消息”）不匹配，仍交给模型。
    2. 每轮：`screenshotSource.captureScreenshot()`（经 iCTRL `screenshot` RPC）→ 产出 `.screenshot` 供界面预览；若上一条执行的是点击类动作，对发给模型的那份副本用 `CrosshairRenderer` 画红色十字（CoreGraphics + ImageIO）。
    3. `ConversationMemory.appendUser(prompt, frame:)` 组装多模态消息（最近 6 张截图保留 base64，更早的降级为纯文本；超过 28 轮会压缩归档旧轮次）→ `buildOpenAIMessages()`。
    4. `OpenAICompatibleClient.streamFastAction` 发起 `stream:true, temperature:0.1, max_tokens:512` 的 SSE 请求，`LineActionParser` 逐行解析 FAST_ACTION 指令。
    5. 流式期间：覆盖层指令（`isOverlay`）只记一条 `.warning` 并忽略（同类去重）；`say` 播报为字幕；每个解析出的指令记一条 `.model` 步骤。
    6. 若整轮没有任何指令 → 把模型原文作为纯文字回答，字幕播报并完成。
-   7. 执行循环：`noop/say/done` 不执行；`click/double_click/right_click` 走 `ICTRLExecutorBridge`（像素坐标 ÷ `scale` 换算为 point，并按开关屏点数钳制）→ 调 iCTRL `tap` / `double_tap` / `long_press`；同位置重复点击累计 2 次会升级为慢校验而不是死循环；点击后若紧跟 `type` 会在 300 ms 后同轮继续，否则 320 ms 后结束本轮；`type` 后若紧跟 `press enter/return/search` 160 ms 后同轮继续；`open_app/open_url` 重复调用会等待并升级慢校验；`drag/scroll/press` 执行后 420 ms 结束本轮。每条真实执行产出 `.action` 与 `.result`（失败为 `.error`，不终止任务，继续下一轮让模型看新截图）。执行桥返回 `.unsupported`/`.ignored` 的指令不算有效动作，计入“被忽略指令”。
-   8. 收尾判定：`done` 且本轮无 UI 变更 → 完成；本轮无 UI 变更且没有 `escalate` 时：仅 `wait` → 计一步后重新截图继续循环；只含被忽略/不支持指令（且无 `say`/`noop`/`done`）→ 视为无效输出，写入 `[INVALID OUTPUT]` 纠错提示并重试，连续 3 轮（`maxInvalidTurns`）则 `.failed("模型连续 3 轮只输出 iOS 不支持的指令（…），任务已停止")`，**不会**误显示为“已完成”；其余（`say`/`noop` 纯回复）→ 完成。
-   9. 慢校验：出现 `escalate` / `done` / 连续 6 步（`maxFastBurst`）时，重新截图 → `OpenAICompatibleClient.reflect`（非流式，`temperature:0.1, max_tokens:256`）→ `ReflectionDecision.parse` 宽松解析 JSON：`task_completed` → 完成；`!should_continue` → 输出计划并完成；否则带着 `next_action_plan` 继续循环。
-   10. 终止条件：`done`/纯文字回答/慢校验完成/达到最大步数（`.failed("已达到最大步数（N）")`）/连续 3 轮无效指令/截图失败（`.failed("无法截取屏幕：…")`，直接使用 `error.localizedDescription` 区分未配对与 runner 未启动）/LLM 报错（`.failed("调用模型出错：…")`）/用户停止（`.stopped`）。
+   7. 执行循环：`noop/say/done` 不执行；`click/double_click/right_click` 走 `ICTRLExecutorBridge`（像素坐标 ÷ `scale` 换算为 point，并按开关屏点数钳制）→ 调 iCTRL `tap` / `double_tap` / `long_press`；同位置重复点击累计 2 次会升级为慢校验而不是死循环；点击后若紧跟 `type` 会在 300 ms 后同轮继续，否则 320 ms 后结束本轮；`type` 后若紧跟 `press enter/return/search` 160 ms 后同轮继续；`open_app/open_url` 重复调用会等待并升级慢校验；`drag/scroll/press` 执行后 420 ms 结束本轮。每条真实执行产出 `.action` 与 `.result`（失败为 `.error`，不终止任务，继续下一轮让模型看新截图）。执行桥返回 `.unsupported`/`.ignored` 的指令不算有效动作，计入“被忽略指令”；执行器抛错（如 `open_app` 的 `resolve_app`/`launch_app` 失败）**不再**被当成已执行成功，也不写入 `lastExecutedCmd`，而是记录为“执行失败”：把原因写入记忆（`[ACTION FAILED]`）让模型换一种方式，连续 3 次失败（`maxInvalidTurns`）则以 `.failed("连续 3 次动作执行失败（…），任务已停止")` 清晰结束，不进入慢校验。
+   8. 收尾判定：`done` 且本轮无 UI 变更 → 完成；本轮成功变更只有 `open_app`/`open_url`/`press home` 且同轮带 `done`（无失败/被忽略指令）→ 直接完成，不做慢校验；本轮无 UI 变更且没有 `escalate` 时：有执行失败 → 按上条反馈模型并继续；仅 `wait` → 计一步后重新截图继续循环；只含被忽略/不支持指令（且无 `say`/`noop`/`done`）→ 视为无效输出，写入 `[INVALID OUTPUT]` 纠错提示并重试，连续 3 轮（`maxInvalidTurns`）则 `.failed("模型连续 3 轮只输出 iOS 不支持的指令（…），任务已停止")`，**不会**误显示为“已完成”；其余（`say`/`noop` 纯回复）→ 完成。
+   9. 慢校验：出现 `escalate` / 带 UI 变更的 `done`（简单启动类动作除外）/ 连续 6 步（`maxFastBurst`）时，重新截图 → `OpenAICompatibleClient.reflect`（非流式，`temperature:0.1, max_tokens:256`）→ `ReflectionDecision.parse` 宽松解析 JSON：`task_completed` → 完成；`!should_continue` → 输出计划并完成；否则带着 `next_action_plan` 继续循环。
+   10. 终止条件：`done`/纯文字回答/慢校验完成/达到最大步数（`.failed("已达到最大步数（N）")`）/连续 3 轮无效指令/连续 3 次执行失败/截图失败（`.failed("无法截取屏幕：…")`，直接使用 `error.localizedDescription` 区分未配对与 runner 未启动）/LLM 报错（`.failed("调用模型出错：…")`）/用户停止（`.stopped`）。
 3. `AppModel` 消费事件流：更新 `phase`、`steps`、`caption`、`latestScreenshot`、顶部错误横幅；终态时复位运行状态（开关开启时保持静音保活）。
 4. 用户点「停止任务」→ `SkydiveBrain.stop()` 取消在途 LLM 请求与任务、写入取消记忆、产出 `.stopped`；消费方取消迭代也会走同等清理。
 
@@ -117,7 +118,7 @@ App 只有两个界面（未随仓库附带截图）：
 | `type "…"` | `type {text}` | 空文本忽略 |
 | `press enter/return/search` | `type {text:"", submit:true}` | 由 iCTRL 追加回车/搜索键 |
 | `press home` / `press lock` / `press unlock` | `home` / `lock` / `unlock` | 其他按键 → `.unsupported` |
-| `open_app "名称"` | `resolve_app {text, distance:3}` → `launch_app {bundle_id}` | 优先选 `installed_here` 或 `source=opened_here` 的条目，否则取第一个；解析不到抛 `app_not_resolved` |
+| `open_app "名称"` | 自带 App：直接 `launch_app {bundle_id}`；其他：`resolve_app {text, distance:3}` → `launch_app {bundle_id}` | 常见 iOS 自带 App（备忘录/相机/日历/地图/Safari 等，中英文别名）绕过 App Store 搜索直接按内置 bundle id 启动；`resolve_app` 结果优先“名称或名称主体（`-`/`(` 前）精确匹配”→ 离线目录（built-in/learned）前缀匹配（如“携程”→“携程旅行”）→ 本机已验证（`installed_here`/`opened_here`）→ 离线目录条目，仅有模糊 App Store 结果时不启动并抛 `app_not_resolved`（“找不到应用：…”）；`launch_app` 返回 `-32000` 时映射为 `app_launch_failed`（“无法启动应用 …”） |
 | `open_url "https://…"` | `open_url {url}` | 空地址忽略 |
 | `wait MS` | `wait {duration}` | 秒，钳制 0.05–10 s |
 | `pen`/`marker`/`stroke`/`circle`/`ellipse`/`caption`/`label`/`move`/`escalate`、覆盖层指令 | 不发 RPC | 返回 `.unsupported`；`clear`、`noop`、`say`、`done` 返回 `.ignored`；步骤日志以 `.warning` 可见提示，不中断任务 |
@@ -287,7 +288,7 @@ xcodebuild -project ios/MiniSkydiveIOS.xcodeproj -scheme MiniSkydiveIOS \
 |---|---|---|
 | 工程可复现 | `xcodegen generate --spec ios/project.yml --project ios` | 成功生成 `ios/MiniSkydiveIOS.xcodeproj`，工程文件内无绝对路径/用户名，无 `xcuserdata`/`DerivedData`/`.xcresult` 产物 |
 | 干净构建 | `xcodebuild ... -derivedDataPath /tmp/dd-final clean build` | `** BUILD SUCCEEDED **` |
-| 全量单元测试 | `xcodebuild ... -derivedDataPath /tmp/dd-final test` | `Executed 320 tests, with 0 failures (0 unexpected)`，`** TEST SUCCEEDED **`，无跳过测试 |
+| 全量单元测试 | `xcodebuild ... -derivedDataPath /tmp/dd-final test` | `Executed 353 tests, with 0 failures (0 unexpected)`，`** TEST SUCCEEDED **`，无跳过测试 |
 | 构建产物 Info.plist | `plutil -p …/MiniSkydiveIOS.app/Info.plist` | `CFBundleIdentifier = ai.miniskydive.ios`、`MinimumOSVersion = 17.4`、`CFBundleDisplayName = MiniSkydive`、`UIBackgroundModes = [audio]`、`NSSupportsLiveActivities = true`、`CFBundleURLTypes` 含 `miniskydive`、`NSMicrophoneUsageDescription` 与 `NSSpeechRecognitionUsageDescription` 存在、`NSAppTransportSecurity` 含 `NSAllowsLocalNetworking = true` 及 `127.0.0.1`/`localhost` 的 `NSExceptionAllowsInsecureHTTPLoads = true` |
 | Domain 依赖边界 | `grep -rhn "^import " ios/MiniSkydiveIOS/Domain \| sort -u` | 仅 `CoreGraphics`、`Foundation`、`ImageIO` |
 | Liquid Glass 守卫 | `grep -rn "if #available(iOS 26" ios/MiniSkydiveIOS` + `grep -rn "glassEffect" …` | 3 处 `if #available(iOS 26.0, *)` 守卫；`glassEffect` 用于卡片/胶囊，`GlassEffectContainer` 用于控件组 |
@@ -300,14 +301,14 @@ xcodebuild -project ios/MiniSkydiveIOS.xcodeproj -scheme MiniSkydiveIOS \
 | 无 poki / fish-pocket 代码（含扩展） | `grep -rni "poki\|fish-pocket" ios/` | 无匹配（Shared 与 Widget 扩展同样为零第三方依赖） |
 | 灵动岛停止按钮元数据 | 检查 App 与 `.appex` 内 `Metadata.appintents/extract.actionsdata` | 两端均含 `StopTaskLiveActivityIntent`，`title = 停止任务`，`openAppWhenRun = false` |
 
-测试类明细（共 22 个测试类 / 320 个用例，全部通过）：
+测试类明细（共 27 个测试类 / 353 个用例，全部通过）：
 
 | 目录 | 测试类（用例数） | 小计 |
 |---|---|---|
-| `DomainTests` | `ASRSettingsTests` (5)、`ActionParserTests` (32)、`ConversationMemoryTests` (9)、`CrosshairRendererTests` (3)、`ReflectionDecisionTests` (8)、`SkydiveBrainTests` (20) | 77 |
-| `ICTRLTests` | `ICTRLClientTests` (43)、`ICTRLExecutorBridgeTests` (37)、`SecureEnvelopeVectorTests` (14) | 94 |
+| `DomainTests` | `ASRSettingsTests` (5)、`ActionParserTests` (32)、`ActionParserModelOutputTests` (6)、`ConversationMemoryTests` (9)、`CrosshairRendererTests` (3)、`InstantCommandMatcherTests` (8)、`ReflectionDecisionTests` (8)、`SkydiveBrainFastPathTests` (10)、`SkydiveBrainTests` (20) | 101 |
+| `ICTRLTests` | `ICTRLClientTests` (43)、`ICTRLExecutorBridgeOpenAppTests` (7)、`ICTRLExecutorBridgeTests` (37)、`SecureEnvelopeVectorTests` (14) | 101 |
 | `LLMTests` | `ASRClientTests` (9)、`LiveSpeechRecognizerTests` (5)、`LlmClientReflectTests` (9)、`LlmClientStreamTests` (15)、`SettingsStoreTests` (6)、`SystemSpeechASRClientTests` (6)、`URLResolutionTests` (11) | 61 |
-| `AppTests` | `AppModelLiveActivityTests` (16)、`AppModelLiveVoiceTests` (19)、`AppModelStatusTests` (18)、`AppModelTaskTests` (12)、`AppModelVoiceTests` (13)、`SilentAudioKeeperTests` (10) | 88 |
+| `AppTests` | `AppModelInstantTaskTests` (2)、`AppModelLiveActivityTests` (16)、`AppModelLiveVoiceTests` (19)、`AppModelStatusTests` (18)、`AppModelTaskTests` (12)、`AppModelVoiceTests` (13)、`SilentAudioKeeperTests` (10) | 90 |
 
 > 单元测试全部在模拟器上以 mock / fake / `URLProtocol` / 内存存储运行，不访问真实网络与真实设备。测试日志里 `CVPixelBufferCreate returned err -6680` 是模拟器上 CoreGraphics/ImageIO 处理测试用小图（如 `CrosshairRendererTests`、`SkydiveBrainTests`）时的系统日志，不影响测试结果。
 
@@ -398,6 +399,7 @@ xcodebuild -project ios/MiniSkydiveIOS.xcodeproj -scheme MiniSkydiveIOS \
 - **模型费用与隐私**：任务文本与截图（JPEG）会发送到用户配置的模型服务；ASR 录音默认由 iOS 自带识别处理（设备端可用时离线，不可用时由系统回退到 Apple 服务器），切到 OpenAI 兼容服务时会发送到配置的 ASR 服务。实时监听开启期间麦克风持续处于使用状态（包括退到后台与锁屏），状态栏会显示麦克风使用指示。
 - **iOS 自带语音识别限制**：`SFSpeechRecognizer` 单次请求适合短指令（约 1 分钟内，达到 50 s 会自动收尾并续听），依赖系统语音资源与权限；断句基于简单音量阈值（约 −40 dBFS，静音 1.5 s），嘈杂环境可能延迟断句（由 50 s 上限兜底），说话太轻或离麦克风太远可能不被检测；不支持的 locale、被拒绝授权、无语音输入都会以中文错误显示在顶部横幅并暂停自动监听（点麦克风或重存设置后重试）。实时监听期间会持续耗电；任务运行时会暂停识别但麦克风会话保持占用（状态栏麦克风指示持续显示），任务结束立即恢复聆听；默认识别到一句后立即自动开始任务（可在设置关闭；环境音/误识别也可能触发任务，误触发后点「停止任务」即可；三思谨慎的破坏性操作仍由模型按提示词约束，自动开始尚无二次确认）；iOS 不允许后台新开麦克风会话，因此 App 启动/首次进入前台时若监听启动失败（如 `CoreAudio 2003329396`）会暂停自动重试，点一下麦克风即可恢复；若任务期间音频被打断导致无法续听，回到前台自动重试；长时间后台监听仍受 iOS 系统调度影响，未做数小时稳定性验证。
 - **屏幕截图分辨率**：默认 `scale=2` 的 JPEG 截图，压缩与缩放可能影响小字识别；模型按截图实际像素坐标输出指令，执行桥负责换算。
+- **即时快路径（零模型打开 App）限制**：只匹配整句单步的「打开某 App / 显式 URL / 回桌面 / 锁屏 / 等待」；带后续步骤或子目标的复合指令（如“打开设置并查看 Wi-Fi”）仍走模型闭环。自带 App 的 bundle id 别名表内置在 `ICTRLExecutorBridge`（覆盖备忘录、设置、相机、照片、日历、时钟、计算器、提醒事项、地图、Safari、邮件、信息、音乐、文件等常见 App，随 iOS 版本/系统语言变化可能需要维护）；第三方 App 依赖 iCTRL `resolve_app`（离线目录命中很快；未命中时会查 App Store，可能耗时数秒）。即时路径不截图复核，只以 iCTRL RPC 成功作为依据；失败（找不到 App、未安装、RPC 错误）会回落到模型闭环并由模型给出解释/替代方案。以上行为仅由模拟器单元测试覆盖，**尚未在真机复测**；真机语音链路（barge-in、灵动岛）对即时路径的联动也需真机确认（单测层面事件流与既有流程一致）。
 
 ## 8. 第三方声明与许可
 

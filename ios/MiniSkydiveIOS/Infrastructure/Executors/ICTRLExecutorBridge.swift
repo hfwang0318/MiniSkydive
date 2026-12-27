@@ -152,19 +152,37 @@ final class ICTRLExecutorBridge: ScreenshotSource, AutomationExecutor, @unchecke
             guard !query.isEmpty else {
                 throw AutomationError.rpcError(code: "app_not_resolved", message: "找不到应用：\(command.text)")
             }
-            let resolved = try await call(method: "resolve_app", params: ["text": query, "distance": 3])
-            let rawApps = (resolved["apps"] as? [Any])?.compactMap { $0 as? [String: Any] } ?? []
-            guard let chosen = chooseApp(from: rawApps),
-                  let bundleID = chosen["bundle_id"] as? String, !bundleID.isEmpty else {
-                throw AutomationError.rpcError(code: "app_not_resolved", message: "找不到应用：\(query)")
-            }
+            let bundleID: String
             let appName: String
-            if let name = chosen["name"] as? String, !name.isEmpty {
-                appName = name
+            if let system = Self.systemApp(for: query) {
+                // iOS 自带 App（备忘录/相机/日历/地图/Safari 等）不在 iCTRL 的 App Store 搜索目录里，
+                // 直接按 bundle id 启动，避免 resolve_app 搜到 App Store 同名应用或搜不到。
+                bundleID = system.bundleID
+                appName = system.displayName
             } else {
-                appName = query
+                let resolved = try await call(method: "resolve_app", params: ["text": query, "distance": 3])
+                let rawApps = (resolved["apps"] as? [Any])?.compactMap { $0 as? [String: Any] } ?? []
+                guard let chosen = chooseApp(from: rawApps, query: query),
+                      let resolvedBundleID = chosen["bundle_id"] as? String, !resolvedBundleID.isEmpty else {
+                    throw AutomationError.rpcError(code: "app_not_resolved", message: "找不到应用：\(query)")
+                }
+                bundleID = resolvedBundleID
+                if let name = chosen["name"] as? String, !name.isEmpty {
+                    appName = name
+                } else {
+                    appName = query
+                }
             }
-            let launched = try await call(method: "launch_app", params: ["bundle_id": bundleID])
+            let launched: [String: Any]
+            do {
+                launched = try await call(method: "launch_app", params: ["bundle_id": bundleID])
+            } catch let error as AutomationError {
+                // launch_app 失败通常表示该应用未安装（resolve_app 可能只查到了商店条目）
+                if case .rpcError(_, let message) = error {
+                    throw AutomationError.rpcError(code: "app_launch_failed", message: "无法启动应用 \(query)：\(message)")
+                }
+                throw error
+            }
             return executed(withMessage("launch_app \(appName) (\(bundleID))", launched))
 
         case .open_url:
@@ -218,14 +236,116 @@ final class ICTRLExecutorBridge: ScreenshotSource, AutomationExecutor, @unchecke
         }
     }
 
-    private func chooseApp(from apps: [[String: Any]]) -> [String: Any]? {
-        func isPreferred(_ app: [String: Any]) -> Bool {
+    /// 从 `resolve_app` 的候选里挑出可信的结果：
+    /// 1. 名称（或“- / (”之前的名称主体）与查询完全一致的已验证条目；
+    /// 2. 名称完全一致的条目；
+    /// 3. 离线目录（built-in / learned / opened_here）里名称主体以查询开头的条目（如“携程”→“携程旅行”）；
+    /// 4. 本机已验证安装（installed_here / opened_here）的条目；
+    /// 5. 离线目录返回的条目；
+    /// 都不满足时返回 nil（只有 App Store 模糊搜索结果，不能确定就是用户要的 App）。
+    private func chooseApp(from apps: [[String: Any]], query: String) -> [String: Any]? {
+        guard !apps.isEmpty else { return nil }
+        let target = Self.normalizeAppName(query)
+        guard !target.isEmpty else { return nil }
+
+        func appName(_ app: [String: Any]) -> String {
+            app["name"] as? String ?? ""
+        }
+        func primaryName(_ app: [String: Any]) -> String {
+            let name = appName(app)
+            let delimiters = CharacterSet(charactersIn: "-–—(（:：|｜")
+            let head = name.components(separatedBy: delimiters).first ?? name
+            return Self.normalizeAppName(head)
+        }
+        func isExact(_ app: [String: Any]) -> Bool {
+            Self.normalizeAppName(appName(app)) == target || primaryName(app) == target
+        }
+        func isVerified(_ app: [String: Any]) -> Bool {
             if let installed = app["installed_here"] as? Bool, installed { return true }
             if let n = app["installed_here"] as? NSNumber, n.boolValue { return true }
             if let source = app["source"] as? String, source == "opened_here" { return true }
             return false
         }
-        return apps.first(where: isPreferred) ?? apps.first
+        func isOfflineCatalog(_ app: [String: Any]) -> Bool {
+            guard let source = app["source"] as? String else { return false }
+            return ["opened_here", "built-in", "learned", "offline"].contains(source)
+        }
+        func isPrefixMatch(_ app: [String: Any]) -> Bool {
+            guard target.count >= 2, isOfflineCatalog(app) else { return false }
+            return primaryName(app).hasPrefix(target)
+        }
+
+        if let app = apps.first(where: { isExact($0) && isVerified($0) }) { return app }
+        if let app = apps.first(where: { isExact($0) }) { return app }
+        if let app = apps.first(where: { isPrefixMatch($0) && isVerified($0) }) { return app }
+        if let app = apps.first(where: { isPrefixMatch($0) }) { return app }
+        if let app = apps.first(where: { isVerified($0) }) { return app }
+        if let app = apps.first(where: { isOfflineCatalog($0) }) { return app }
+        return nil
+    }
+
+    // MARK: - iOS built-in apps
+
+    /// 常见 iOS 自带 App 的名称别名（中文/英文/俗称）→ bundle id。
+    /// key 为小写、去空白的名称；同一 App 的多个别名映射到同一 bundle id。
+    private static let systemAppAliases: [(keys: [String], bundleID: String, displayName: String)] = [
+        (["备忘录", "notes", "note", "apple notes", "苹果备忘录"], "com.apple.mobilenotes", "备忘录"),
+        (["设置", "系统设置", "settings", "system settings", "iphone设置", "手机设置"], "com.apple.Preferences", "设置"),
+        (["相机", "camera"], "com.apple.camera", "相机"),
+        (["照片", "相册", "photos", "photo"], "com.apple.mobileslideshow", "照片"),
+        (["时钟", "clock", "闹钟"], "com.apple.mobiletimer", "时钟"),
+        (["计算器", "calculator"], "com.apple.calculator", "计算器"),
+        (["日历", "calendar"], "com.apple.mobilecal", "日历"),
+        (["提醒事项", "提醒", "reminders", "reminder"], "com.apple.reminders", "提醒事项"),
+        (["地图", "maps", "apple maps", "苹果地图"], "com.apple.Maps", "地图"),
+        (["邮件", "mail"], "com.apple.mobilemail", "邮件"),
+        (["信息", "短信", "messages", "message"], "com.apple.MobileSMS", "信息"),
+        (["电话", "phone"], "com.apple.mobilephone", "电话"),
+        (["facetime"], "com.apple.facetime", "FaceTime"),
+        (["safari", "浏览器", "safari浏览器"], "com.apple.mobilesafari", "Safari"),
+        (["音乐", "music", "苹果音乐"], "com.apple.Music", "音乐"),
+        (["播客", "podcasts", "podcast"], "com.apple.podcasts", "播客"),
+        (["视频", "电视", "tv", "apple tv"], "com.apple.tv", "视频"),
+        (["图书", "books", "apple books"], "com.apple.iBooks", "图书"),
+        (["app store", "appstore", "应用商店", "苹果商店"], "com.apple.AppStore", "App Store"),
+        (["天气", "weather"], "com.apple.weather", "天气"),
+        (["文件", "files", "文件app"], "com.apple.DocumentsApp", "文件"),
+        (["健康", "health"], "com.apple.Health", "健康"),
+        (["钱包", "wallet"], "com.apple.Passbook", "钱包"),
+        (["快捷指令", "shortcuts"], "com.apple.shortcuts", "快捷指令"),
+        (["翻译", "translate"], "com.apple.Translate", "翻译"),
+        (["语音备忘录", "voice memos", "voicememos"], "com.apple.VoiceMemos", "语音备忘录"),
+        (["通讯录", "contacts", "联系人"], "com.apple.MobileAddressBook", "通讯录"),
+        (["指南针", "compass"], "com.apple.compass", "指南针"),
+        (["测距仪", "measure"], "com.apple.measure", "测距仪"),
+        (["放大器", "放大镜", "magnifier"], "com.apple.Magnifier", "放大器"),
+        (["查找", "find my", "findmy"], "com.apple.findmy", "查找"),
+        (["家庭", "home"], "com.apple.Home", "家庭"),
+        (["提示", "tips"], "com.apple.tips", "提示"),
+        (["新闻", "news"], "com.apple.news", "新闻"),
+        (["股市", "stocks"], "com.apple.stocks", "股市"),
+        (["无边记", "freeform"], "com.apple.freeform", "无边记"),
+        (["密码", "passwords"], "com.apple.Passwords", "密码"),
+        (["日记", "journal"], "com.apple.journal", "日记")
+    ]
+
+    static func normalizeAppName(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let removed = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "。．.!！?？·"))
+        return String(trimmed.unicodeScalars.filter { !removed.contains($0) })
+    }
+
+    /// 命中 iOS 自带 App 时返回 bundle id 与展示名；未知名称返回 nil。
+    static func systemApp(for query: String) -> (bundleID: String, displayName: String)? {
+        let key = normalizeAppName(query)
+        guard !key.isEmpty else { return nil }
+        for entry in systemAppAliases {
+            let keys = entry.keys.map { normalizeAppName($0) }
+            if keys.contains(key) {
+                return (entry.bundleID, entry.displayName)
+            }
+        }
+        return nil
     }
 
     private func unsupported(_ command: ActionCommand) -> ActionOutcome {

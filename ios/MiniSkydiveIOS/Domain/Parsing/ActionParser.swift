@@ -118,6 +118,15 @@ enum ActionParser {
         line = line.trimmingCharacters(in: .whitespacesAndNewlines)
         if line.isEmpty { return nil }
 
+        // 模型偶尔会把指令包在反引号/粗体里或使用弯引号、函数式写法；先归一成标准 DSL 行。
+        line = normalizeModelLine(line)
+        if line.isEmpty { return nil }
+
+        // 单行 JSON（如 {"action":"open_app","app":"微信"}）容错解析
+        if line.hasPrefix("{"), line.hasSuffix("}"), let jsonCmd = parseJSONLine(line) {
+            return jsonCmd
+        }
+
         let tokens = tokenize(line)
         if tokens.isEmpty { return nil }
         let verbRaw = tokens[0].lowercased()
@@ -273,14 +282,14 @@ enum ActionParser {
             cmd.keys = keys
             return cmd
 
-        case "open_app", "launch":
+        case "open_app", "launch", "launch_app", "openapp", "open-app":
             let app = extractRestPayload(line: line, verbToken: tokens[0], fallbackTokens: pos)
             if app.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return nil }
             var cmd = ActionCommand(verb: .open_app, raw: line)
             cmd.text = app
             return cmd
 
-        case "open_url", "browse":
+        case "open_url", "browse", "openurl", "open-url":
             let url = extractRestPayload(line: line, verbToken: tokens[0], fallbackTokens: pos)
             if url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return nil }
             var cmd = ActionCommand(verb: .open_url, raw: line)
@@ -364,12 +373,148 @@ enum ActionParser {
         }
     }
 
+    // MARK: - Model output normalization
+
+    private static let functionCallRegex = try! NSRegularExpression(
+        pattern: "^(open_app|openapp|launch_app|launch|open_url|openurl|browse)\\s*[（(]\\s*(.*?)\\s*[）)]\\s*$",
+        options: [.caseInsensitive]
+    )
+    private static let colonStyleRegex = try! NSRegularExpression(
+        pattern: "^(open_app|openapp|launch_app|launch|open_url|openurl|browse)\\s*[:：]\\s*(.+)$",
+        options: [.caseInsensitive]
+    )
+    private static let spacedVerbRegex = try! NSRegularExpression(
+        pattern: "^(open)\\s+(app|url)\\b\\s*(.*)$",
+        options: [.caseInsensitive]
+    )
+
+    /// 把模型常见但非标准的写法归一为 parseLine 能识别的行：
+    /// - 反引号 / 粗体包裹的整行；
+    /// - 中文弯引号 “”‘’ → 直引号；
+    /// - `open_app("微信")`、`open_app: "微信"`、`open app "微信"` → `open_app "微信"`。
+    private static func normalizeModelLine(_ raw: String) -> String {
+        var line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 成对反引号
+        if line.count >= 2, line.hasPrefix("`"), line.hasSuffix("`"), !line.hasPrefix("```") {
+            line.removeFirst()
+            line.removeLast()
+            line = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        // 整行 **粗体**
+        if line.count >= 4, line.hasPrefix("**"), line.hasSuffix("**") {
+            line.removeFirst(2)
+            line.removeLast(2)
+            line = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        // 弯引号统一成直引号（避免中文引号进入应用名/参数）
+        line = line
+            .replacingOccurrences(of: "“", with: "\"")
+            .replacingOccurrences(of: "”", with: "\"")
+            .replacingOccurrences(of: "‘", with: "'")
+            .replacingOccurrences(of: "’", with: "'")
+        guard !line.isEmpty else { return "" }
+
+        let range = NSRange(line.startIndex..<line.endIndex, in: line)
+        if let m = functionCallRegex.firstMatch(in: line, options: [], range: range),
+           let verbRange = Range(m.range(at: 1), in: line),
+           let payloadRange = Range(m.range(at: 2), in: line) {
+            let verb = line[verbRange].lowercased()
+            let payload = line[payloadRange].trimmingCharacters(in: .whitespacesAndNewlines)
+            return "\(verb) \(payload)"
+        }
+        if let m = colonStyleRegex.firstMatch(in: line, options: [], range: range),
+           let verbRange = Range(m.range(at: 1), in: line),
+           let payloadRange = Range(m.range(at: 2), in: line) {
+            let verb = line[verbRange].lowercased()
+            let payload = line[payloadRange].trimmingCharacters(in: .whitespacesAndNewlines)
+            return "\(verb) \(payload)"
+        }
+        if let m = spacedVerbRegex.firstMatch(in: line, options: [], range: range),
+           let secondRange = Range(m.range(at: 2), in: line),
+           let restRange = Range(m.range(at: 3), in: line) {
+            let kind = line[secondRange].lowercased()
+            let rest = line[restRange].trimmingCharacters(in: .whitespacesAndNewlines)
+            let verb = kind == "app" ? "open_app" : "open_url"
+            return rest.isEmpty ? verb : "\(verb) \(rest)"
+        }
+        return line
+    }
+
+    /// 解析模型偶尔输出的单行 JSON 指令，如 `{"action":"open_app","app":"微信"}`。
+    private static func parseJSONLine(_ line: String) -> ActionCommand? {
+        guard let data = line.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        func stringField(_ keys: [String]) -> String? {
+            for key in keys {
+                if let s = obj[key] as? String, !s.isEmpty { return s }
+                if let n = obj[key] as? NSNumber { return n.stringValue }
+            }
+            return nil
+        }
+        func numberField(_ key: String) -> Double? {
+            if let n = obj[key] as? NSNumber { return n.doubleValue }
+            if let s = obj[key] as? String { return Double(s) }
+            return nil
+        }
+        guard let verbRaw = stringField(["verb", "action", "command", "type", "name"])?.lowercased() else {
+            return nil
+        }
+        var reconstructed: String
+        switch verbRaw {
+        case "open_app", "openapp", "launch", "launch_app":
+            guard let app = stringField(["app", "text", "name", "value", "query"]) else { return nil }
+            let escaped = app.replacingOccurrences(of: "\"", with: "\\\"")
+            reconstructed = "open_app \"\(escaped)\""
+        case "open_url", "openurl", "browse":
+            guard let url = stringField(["url", "text", "value"]) else { return nil }
+            let escaped = url.replacingOccurrences(of: "\"", with: "\\\"")
+            reconstructed = "open_url \"\(escaped)\""
+        case "say", "speak", "done", "finish", "type", "input", "escalate":
+            guard let text = stringField(["text", "message", "content", "value"]) else {
+                return verbRaw == "done" || verbRaw == "say" ? nil : parseLine(verbRaw)
+            }
+            let escaped = text
+                .replacingOccurrences(of: "\\", with: "\\\\")
+                .replacingOccurrences(of: "\"", with: "\\\"")
+                .replacingOccurrences(of: "\n", with: "\\n")
+            reconstructed = "\(verbRaw) \"\(escaped)\""
+        case "press", "key":
+            guard let key = stringField(["key", "keys", "text", "value"]) else { return nil }
+            reconstructed = "press \(key)"
+        case "wait", "sleep":
+            guard let ms = numberField("ms") ?? numberField("value") ?? stringField(["text"]).flatMap(Double.init) else {
+                return nil
+            }
+            reconstructed = "wait \(ms)"
+        case "click", "tap", "double_click", "right_click", "long_press":
+            guard let x = numberField("x"), let y = numberField("y") else { return nil }
+            reconstructed = "\(verbRaw) \(x) \(y)"
+        case "drag", "swipe":
+            guard let x = numberField("x") ?? numberField("x1"),
+                  let y = numberField("y") ?? numberField("y1"),
+                  let x2 = numberField("x2"), let y2 = numberField("y2") else { return nil }
+            reconstructed = "drag \(x) \(y) \(x2) \(y2)"
+        case "scroll":
+            guard let x = numberField("x"), let y = numberField("y"),
+                  let dx = numberField("dx"), let dy = numberField("dy") else { return nil }
+            reconstructed = "scroll \(x) \(y) \(dx) \(dy)"
+        case "noop":
+            reconstructed = "noop"
+        default:
+            return nil
+        }
+        return parseLine(reconstructed)
+    }
+
     private static func extractRestPayload(line: String, verbToken: String, fallbackTokens: [String]) -> String {
         var afterVerb = line
         if afterVerb.hasPrefix(verbToken) {
             afterVerb.removeFirst(verbToken.count)
         }
         afterVerb = afterVerb.trimmingCharacters(in: .whitespacesAndNewlines)
+        // 先用 tokenize 处理标准直引号（含转义），保证 \' \" \n 等解码正确
         let chars = Array(afterVerb)
         if chars.count >= 2 {
             let first = chars.first!
@@ -380,6 +525,22 @@ enum ActionParser {
                 }
                 return String(chars.dropFirst().dropLast())
             }
+        }
+        // 去掉首尾包裹的引号/括号/书名号（含中文引号与全角括号）
+        var cleaned = afterVerb
+        let wrappers: Set<Character> = ["\"", "'", "`", "“", "”", "‘", "’", "「", "」", "『", "』", "《", "》", "（", "）", "(", ")"]
+        while let first = cleaned.first, let last = cleaned.last, wrappers.contains(first), wrappers.contains(last) {
+            cleaned.removeFirst()
+            cleaned.removeLast()
+            cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        // 去掉尾部句号/分号等标点
+        while let last = cleaned.last, ["。", ".", ";", "；"].contains(last) {
+            cleaned.removeLast()
+        }
+        if !cleaned.isEmpty {
+            let tokens = tokenize(cleaned)
+            if tokens.count == 1 { return tokens[0] }
         }
         return fallbackTokens.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
     }

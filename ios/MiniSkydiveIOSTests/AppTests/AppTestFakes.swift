@@ -618,7 +618,8 @@ struct AppTestHarness {
          voiceRecorder: FakeVoiceRecorder? = nil,
          liveActivity: FakeLiveActivityController? = nil,
          driver: FakeAudioDriver = FakeAudioDriver(),
-         keeperRetryDelays: [TimeInterval] = []) {
+         keeperRetryDelays: [TimeInterval] = [],
+         instantCommandsEnabled: Bool = false) {
         let store = InMemorySettingsStore(settings: settings)
         let client = FakeICTRLClient()
         let liveSpeech = liveSpeech ?? FakeLiveSpeechRecognizer()
@@ -637,7 +638,8 @@ struct AppTestHarness {
             voiceRecorder: voiceRecorder,
             screenshotSource: source,
             executor: executor,
-            settingsProvider: nil
+            settingsProvider: nil,
+            instantCommandsEnabled: instantCommandsEnabled
         )
         let model = AppModel(container: container)
         self.store = store
