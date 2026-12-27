@@ -14,6 +14,8 @@ final class SkydiveBrain {
     private var running = false
 
     private static let maxFastBurst = 6
+    /// 模型连续只输出 iOS 不支持/被忽略指令时的最大重试轮数，超过后明确失败而不是假装完成
+    private static let maxInvalidTurns = 3
 
     init(screenshotSource: ScreenshotSource,
          executor: AutomationExecutor,
@@ -126,11 +128,12 @@ final class SkydiveBrain {
         var burstSteps = 0
         var lastExecutedCmd: ActionCommand?
         var duplicateActionStreak = 0
+        var invalidTurnStreak = 0
         var reflectionHint = ""
         var warnedOverlayRaw: Set<String> = []
 
         do {
-            while totalSteps < maxSteps {
+            stepLoop: while totalSteps < maxSteps {
                 if Task.isCancelled || myGen != generation { return }
                 emit(.phase(.working(detail: String(goal.prefix(32)))), gen: myGen)
 
@@ -213,7 +216,10 @@ final class SkydiveBrain {
                 memory.appendAssistant(parsedCommands.map(\.raw).joined(separator: "\n"))
 
                 var didUiMutationInTurn = false
+                var didWaitInTurn = false
+                var ignoredCommandsInTurn: [String] = []
                 let sawDoneCmd = parsedCommands.last(where: { $0.verb == .done })
+                let sawNoopCmd = parsedCommands.contains(where: { $0.verb == .noop })
                 var sawEscalate = parsedCommands.contains(where: { $0.verb == .escalate })
 
                 var idx = 0
@@ -221,9 +227,13 @@ final class SkydiveBrain {
                     if Task.isCancelled || myGen != generation { return }
                     let cmd = parsedCommands[idx]
                     switch cmd.verb {
-                    case .noop, .say, .done, .caption, .label, .marker, .pen, .clear:
-                        // noop：无事可做；say：流式期间已播报；done：通过 sawDoneCmd 追踪；
-                        // overlay 指令（caption/label/marker/pen/clear）：iOS 端已忽略，不执行
+                    case .noop, .say, .done:
+                        // noop：无事可做；say：流式期间已播报；done：通过 sawDoneCmd 追踪
+                        break
+
+                    case .caption, .label, .marker, .pen, .clear:
+                        // overlay 指令（caption/label/marker/pen/clear）：iOS 端不支持，记录为被忽略
+                        ignoredCommandsInTurn.append(cmd.raw)
                         break
 
                     case .escalate:
@@ -234,9 +244,14 @@ final class SkydiveBrain {
                         // 经执行桥映射到 iCTRL wait RPC；不算 UI 变更、不 break
                         await executeLogged(cmd, snapshot: rawSnap, step: totalSteps, gen: myGen)
                         if Task.isCancelled || myGen != generation { return }
+                        didWaitInTurn = true
+                        lastExecutedCmd = cmd
 
                     case .click, .double_click, .right_click:
-                        if cmd.isOverlay { break }
+                        if cmd.isOverlay {
+                            ignoredCommandsInTurn.append(cmd.raw)
+                            break
+                        }
                         if let last = lastExecutedCmd,
                            last.verb == cmd.verb,
                            abs(last.x - cmd.x) <= 24,
@@ -250,8 +265,13 @@ final class SkydiveBrain {
                             duplicateActionStreak = 0
                         }
                         let stepNo = totalSteps
-                        await executeLogged(cmd, snapshot: rawSnap, step: stepNo, gen: myGen)
+                        let outcome = await executeLogged(cmd, snapshot: rawSnap, step: stepNo, gen: myGen)
                         if Task.isCancelled || myGen != generation { return }
+                        if let outcome, outcome.status != .executed {
+                            // 执行桥判定不支持/忽略：不算有效动作，交给回合收尾判定处理
+                            ignoredCommandsInTurn.append(cmd.raw)
+                            break
+                        }
                         lastExecutedCmd = cmd
                         didUiMutationInTurn = true
                         totalSteps += 1
@@ -268,8 +288,12 @@ final class SkydiveBrain {
 
                     case .type:
                         let stepNo = totalSteps
-                        await executeLogged(cmd, snapshot: rawSnap, step: stepNo, gen: myGen)
+                        let outcome = await executeLogged(cmd, snapshot: rawSnap, step: stepNo, gen: myGen)
                         if Task.isCancelled || myGen != generation { return }
+                        if let outcome, outcome.status != .executed {
+                            ignoredCommandsInTurn.append(cmd.raw)
+                            break
+                        }
                         lastExecutedCmd = cmd
                         didUiMutationInTurn = true
                         totalSteps += 1
@@ -299,8 +323,12 @@ final class SkydiveBrain {
                             duplicateActionStreak = 0
                         }
                         let stepNo = totalSteps
-                        await executeLogged(cmd, snapshot: rawSnap, step: stepNo, gen: myGen)
+                        let outcome = await executeLogged(cmd, snapshot: rawSnap, step: stepNo, gen: myGen)
                         if Task.isCancelled || myGen != generation { return }
+                        if let outcome, outcome.status != .executed {
+                            ignoredCommandsInTurn.append(cmd.raw)
+                            break
+                        }
                         lastExecutedCmd = cmd
                         didUiMutationInTurn = true
                         totalSteps += 1
@@ -309,31 +337,40 @@ final class SkydiveBrain {
                         break executionLoop
 
                     case .drag, .scroll, .press, .stroke, .circle, .ellipse, .move:
-                        if !cmd.isOverlay {
-                            if let last = lastExecutedCmd, last.raw == cmd.raw {
-                                duplicateActionStreak += 1
-                                if duplicateActionStreak >= 2 {
-                                    sawEscalate = true
-                                    break executionLoop
-                                }
-                            } else {
-                                duplicateActionStreak = 0
-                            }
-                            let stepNo = totalSteps
-                            await executeLogged(cmd, snapshot: rawSnap, step: stepNo, gen: myGen)
-                            if Task.isCancelled || myGen != generation { return }
-                            lastExecutedCmd = cmd
-                            didUiMutationInTurn = true
-                            totalSteps += 1
-                            burstSteps += 1
-                            if !(await sleepCancellable(420)) { return }
-                            break executionLoop
+                        if cmd.isOverlay {
+                            ignoredCommandsInTurn.append(cmd.raw)
+                            break
                         }
+                        if let last = lastExecutedCmd, last.raw == cmd.raw {
+                            duplicateActionStreak += 1
+                            if duplicateActionStreak >= 2 {
+                                sawEscalate = true
+                                break executionLoop
+                            }
+                        } else {
+                            duplicateActionStreak = 0
+                        }
+                        let stepNo = totalSteps
+                        let outcome = await executeLogged(cmd, snapshot: rawSnap, step: stepNo, gen: myGen)
+                        if Task.isCancelled || myGen != generation { return }
+                        if let outcome, outcome.status != .executed {
+                            ignoredCommandsInTurn.append(cmd.raw)
+                            break
+                        }
+                        lastExecutedCmd = cmd
+                        didUiMutationInTurn = true
+                        totalSteps += 1
+                        burstSteps += 1
+                        if !(await sleepCancellable(420)) { return }
+                        break executionLoop
                     }
                     idx += 1
                 }
 
                 if Task.isCancelled || myGen != generation { return }
+                if didUiMutationInTurn || didWaitInTurn {
+                    invalidTurnStreak = 0
+                }
 
                 // 收尾判定（对齐 Android runClosedLoop）
                 if let doneCmd = sawDoneCmd, !didUiMutationInTurn {
@@ -347,6 +384,40 @@ final class SkydiveBrain {
                 }
 
                 if !didUiMutationInTurn && !sawEscalate {
+                    if didWaitInTurn {
+                        // 仅 wait：模型只是等待页面/动画，不是任务完成；计数后重新截图继续
+                        totalSteps += 1
+                        continue stepLoop
+                    }
+                    // 只含被忽略/不支持的指令（且没有 say/noop/done）：属于无效输出，
+                    // 不能当作“已完成”；写入纠错提示让模型重试，连续多次则明确失败。
+                    let onlyIgnoredCommands = !ignoredCommandsInTurn.isEmpty
+                        && spokenTextsInTurn.isEmpty
+                        && !sawNoopCmd
+                    if onlyIgnoredCommands {
+                        invalidTurnStreak += 1
+                        let raws = String(ignoredCommandsInTurn.joined(separator: "; ").prefix(120))
+                        if invalidTurnStreak >= Self.maxInvalidTurns {
+                            let msg = "模型连续 \(invalidTurnStreak) 轮只输出 iOS 不支持的指令（\(raws)），任务已停止"
+                            emit(.step(StepLogEntry(step: totalSteps, kind: .error, text: msg)), gen: myGen)
+                            emit(.caption(msg), gen: myGen)
+                            emit(.phase(.failed(message: msg)), gen: myGen)
+                            finishStream(gen: myGen)
+                            return
+                        }
+                        emit(.step(StepLogEntry(
+                            step: totalSteps,
+                            kind: .warning,
+                            text: "模型只输出了 iOS 不支持的指令，已忽略并要求重新输出（\(invalidTurnStreak)/\(Self.maxInvalidTurns)）：\(raws)"
+                        )), gen: myGen)
+                        memory.appendUser(
+                            "[INVALID OUTPUT] Your previous response only contained commands that iOS does not support and were ignored (\(raws)). " +
+                            "Reply with ONE valid iOS FAST_ACTION command from the supported list " +
+                            "(click / double_click / right_click / drag / scroll / type / press enter|home|lock|unlock / open_app / open_url / wait / say / noop / done) to continue the task."
+                        )
+                        totalSteps += 1
+                        continue stepLoop
+                    }
                     let spoken = spokenTextsInTurn.last ?? ""
                     let summary = spoken.isEmpty ? "已完成" : spoken
                     emit(.phase(.completed(summary: summary)), gen: myGen)
@@ -454,17 +525,21 @@ final class SkydiveBrain {
         }
     }
 
-    private func executeLogged(_ cmd: ActionCommand, snapshot: ScreenSnapshot?, step: Int, gen: Int) async {
+    /// 执行并记录步骤；返回执行器结果（`.unsupported` / `.ignored` 由调用方按“未生效”处理），抛错时返回 nil。
+    @discardableResult
+    private func executeLogged(_ cmd: ActionCommand, snapshot: ScreenSnapshot?, step: Int, gen: Int) async -> ActionOutcome? {
         emit(.step(StepLogEntry(step: step, kind: .action, text: cmd.raw)), gen: gen)
         do {
             let outcome = try await executor.execute(cmd, snapshot: snapshot)
-            if Task.isCancelled || gen != generation { return }
+            if Task.isCancelled || gen != generation { return nil }
             let kind: StepLogEntry.Kind = outcome.status == .executed ? .result : .warning
             emit(.step(StepLogEntry(step: step, kind: kind, text: outcome.detail)), gen: gen)
+            return outcome
         } catch {
-            if Task.isCancelled || gen != generation { return }
+            if Task.isCancelled || gen != generation { return nil }
             let msg = error.localizedDescription
             emit(.step(StepLogEntry(step: step, kind: .error, text: "执行失败：\(cmd.raw) → \(msg)")), gen: gen)
+            return nil
         }
     }
 

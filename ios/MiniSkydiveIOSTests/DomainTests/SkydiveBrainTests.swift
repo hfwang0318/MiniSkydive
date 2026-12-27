@@ -270,24 +270,78 @@ final class SkydiveBrainTests: XCTestCase {
     // MARK: - 11. overlay 指令
 
     func testOverlayCommandsAreIgnoredWithWarnings() async {
-        let llm = MockLlm(fastResponses: ["pen 10 10 20 20\ncaption \"hi\"\n"])
+        let llm = MockLlm(fastResponses: ["pen 10 10 20 20\ncaption \"hi\"\n", "done \"无法标注\"\n"])
         let (brain, _, executor, _) = makeBrain(llm: llm)
         let events = await collectEvents(brain.startTask(goal: "标注一下"))
 
         XCTAssertEqual(executor.executedCount, 0, "覆盖层指令不应调用执行器")
         let warnings = events.steps.filter { $0.kind == .warning }
-        XCTAssertGreaterThanOrEqual(warnings.count, 2, "pen 和 caption 各应产出一条 warning")
-        XCTAssertTrue(warnings.contains { $0.text.contains("已忽略：pen 10 10 20 20") })
-        XCTAssertTrue(warnings.contains { $0.text.contains("已忽略：caption \"hi\"") })
-        XCTAssertTrue(warnings.allSatisfy { $0.text.contains("iOS 端暂不支持批注/覆盖层指令") })
-        XCTAssertTrue(events.captions.isEmpty, "覆盖层指令不应产生 caption 字幕")
-        XCTAssertFalse(warnings.isEmpty)
-        if case .completed = events.phases.last {
-            // 纯覆盖层轮次直接完成，不崩溃
-        } else {
-            XCTFail("应以 completed 结束，实际：\(String(describing: events.phases.last))")
-        }
+        let overlayWarnings = warnings.filter { $0.text.contains("iOS 端暂不支持批注/覆盖层指令") }
+        XCTAssertEqual(overlayWarnings.count, 2, "pen 和 caption 各应产出一条覆盖层 warning")
+        XCTAssertTrue(overlayWarnings.contains { $0.text.contains("已忽略：pen 10 10 20 20") })
+        XCTAssertTrue(overlayWarnings.contains { $0.text.contains("已忽略：caption \"hi\"") })
+        XCTAssertTrue(warnings.contains { $0.text.contains("只输出了 iOS 不支持的指令") },
+                      "仅含被忽略指令的轮次应提示无效并要求重试")
+        XCTAssertFalse(events.captions.contains { $0.contains("hi") }, "覆盖层 caption 不应产生字幕")
+        XCTAssertEqual(llm.fastCallCount, 2, "无效轮次应重试一次，随后 done 收尾")
+        XCTAssertEqual(events.last, .phase(.completed(summary: "无法标注")), "重试后的 done 应正常完成")
+        let messages = brain.memory.buildOpenAIMessages()
+        XCTAssertTrue(messages.contains { $0.role == .user && $0.text.contains("[INVALID OUTPUT]") },
+                      "重试前应把纠错提示写入记忆")
         XCTAssertEqual(llm.reflectCallCount, 0)
+    }
+
+    func testOverlayOnlyTurnsFailInsteadOfCompletingPrematurely() async {
+        let llm = MockLlm(fastResponses: [
+            "pen 10 10 20 20\n",
+            "circle 50 50 20 color=amber\n",
+            "caption \"hi\"\n"
+        ])
+        let (brain, _, executor, _) = makeBrain(llm: llm)
+        let events = await collectEvents(brain.startTask(goal: "标注一下"))
+
+        XCTAssertEqual(executor.executedCount, 0, "覆盖层指令不应调用执行器")
+        XCTAssertEqual(llm.fastCallCount, 3, "连续 3 轮无效输出后应停止")
+        XCTAssertFalse(events.phases.contains { if case .completed = $0 { return true }; return false },
+                       "只含被忽略指令的轮次绝不能显示为已完成")
+        guard case .failed(let message) = events.phases.last else {
+            return XCTFail("应以 failed 结束，实际：\(String(describing: events.phases.last))")
+        }
+        XCTAssertTrue(message.contains("只输出 iOS 不支持的指令"), "失败信息应说明原因，实际：\(message)")
+        XCTAssertTrue(events.steps.contains { $0.kind == .error && $0.text.contains("只输出 iOS 不支持的指令") })
+        XCTAssertFalse(brain.isRunning)
+    }
+
+    func testUnsupportedExecutorOutcomeOnlyTurnsFailInsteadOfCompleting() async {
+        let executor = MockExecutor { command in
+            if command.verb == .press {
+                return ActionOutcome(status: .unsupported, detail: "iOS 不支持按键 back")
+            }
+            return ActionOutcome(status: .executed, detail: "已执行 \(command.verb.rawValue)")
+        }
+        let llm = MockLlm(fastResponses: ["press back\n", "press back\n", "press back\n"])
+        let (brain, _, mockExecutor, _) = makeBrain(executor: executor, llm: llm)
+        let events = await collectEvents(brain.startTask(goal: "返回上一页"))
+
+        XCTAssertEqual(mockExecutor.executedCount, 3, "每轮都会尝试一次 press back")
+        XCTAssertEqual(llm.fastCallCount, 3)
+        XCTAssertFalse(events.phases.contains { if case .completed = $0 { return true }; return false },
+                       "只返回 unsupported 的轮次不能被当作已完成")
+        guard case .failed(let message) = events.phases.last else {
+            return XCTFail("应以 failed 结束，实际：\(String(describing: events.phases.last))")
+        }
+        XCTAssertTrue(message.contains("只输出 iOS 不支持的指令"), "实际：\(message)")
+    }
+
+    func testWaitOnlyTurnContinuesInsteadOfCompleting() async {
+        let llm = MockLlm(fastResponses: ["wait 500\n", "click 100 200\n", "done \"好了\"\n"])
+        let (brain, _, executor, _) = makeBrain(llm: llm)
+        let events = await collectEvents(brain.startTask(goal: "等待加载后点击"))
+
+        XCTAssertEqual(executor.executed.map(\.verb), [.wait, .click], "wait 后应继续循环并执行 click")
+        XCTAssertEqual(llm.fastCallCount, 3)
+        XCTAssertEqual(llm.reflectCallCount, 0)
+        XCTAssertEqual(events.last, .phase(.completed(summary: "好了")), "只有 done 才能收尾，wait 单独出现不应完成")
     }
 
     // MARK: - 12. 执行器返回 unsupported

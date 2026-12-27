@@ -32,7 +32,7 @@ func appTestSettings(llmConfigured: Bool = true,
             model: llmConfigured ? "test-model" : "",
             maxSteps: 6
         ),
-        asr: ASRSettings(enabled: false, baseURL: "https://asr.test/v1", apiKey: "", model: "whisper-1", language: "zh"),
+        asr: ASRSettings(provider: .openAICompatible, enabled: false, baseURL: "https://asr.test/v1", apiKey: "", model: "whisper-1", language: "zh"),
         ictrl: ICTRLSettings(baseURL: ictrlBaseURL),
         keepAliveEnabled: keepAliveEnabled
     )

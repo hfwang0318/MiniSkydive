@@ -10,6 +10,7 @@ final class AppModelVoiceTests: XCTestCase {
                                keepAliveEnabled: Bool = true) -> AppSettings {
         var settings = appTestSettings(keepAliveEnabled: keepAliveEnabled)
         settings.asr = ASRSettings(
+            provider: .openAICompatible,
             enabled: enabled,
             baseURL: baseURL,
             apiKey: "asr-key",

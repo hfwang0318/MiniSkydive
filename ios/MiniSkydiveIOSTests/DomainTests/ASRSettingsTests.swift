@@ -1,0 +1,56 @@
+import XCTest
+@testable import MiniSkydiveIOS
+
+final class ASRSettingsTests: XCTestCase {
+
+    func testDefaultProviderIsSystemAndConfiguredWithoutCloudFields() {
+        let settings = ASRSettings()
+        XCTAssertEqual(settings.provider, .system, "默认使用 iOS 自带语音识别")
+        XCTAssertTrue(settings.isConfigured, "iOS 自带识别无需 Base URL / API Key 即视为已配置")
+
+        let emptyCloud = ASRSettings(provider: .system, enabled: true, baseURL: "", apiKey: "", model: "")
+        XCTAssertTrue(emptyCloud.isConfigured, "provider 为 system 时云端字段留空也视为已配置")
+    }
+
+    func testOpenAICompatibleRequiresBaseURLAndModel() {
+        let configured = ASRSettings(provider: .openAICompatible, enabled: true,
+                                     baseURL: "https://asr.test/v1", apiKey: "", model: "whisper-1")
+        XCTAssertTrue(configured.isConfigured)
+
+        let missingBase = ASRSettings(provider: .openAICompatible, enabled: true,
+                                      baseURL: "   ", apiKey: "k", model: "whisper-1")
+        XCTAssertFalse(missingBase.isConfigured, "cloud 模式缺少 Base URL 不能视为已配置")
+
+        let missingModel = ASRSettings(provider: .openAICompatible, enabled: true,
+                                       baseURL: "https://asr.test/v1", apiKey: "k", model: "")
+        XCTAssertFalse(missingModel.isConfigured, "cloud 模式缺少 Model 不能视为已配置")
+    }
+
+    func testLegacyJSONWithoutProviderDecodesToSystem() throws {
+        let legacy = """
+        {"enabled":true,"baseURL":"https://asr.test/v1","apiKey":"k","model":"whisper-1","language":"zh"}
+        """
+        let decoded = try JSONDecoder().decode(ASRSettings.self, from: Data(legacy.utf8))
+        XCTAssertEqual(decoded.provider, .system, "旧版本存储没有 provider 字段时应默认使用 iOS 自带")
+        XCTAssertTrue(decoded.enabled)
+        XCTAssertEqual(decoded.baseURL, "https://asr.test/v1")
+        XCTAssertEqual(decoded.model, "whisper-1")
+        XCTAssertEqual(decoded.language, "zh")
+    }
+
+    func testProviderRoundTripThroughCodable() throws {
+        let original = ASRSettings(provider: .openAICompatible, enabled: true,
+                                   baseURL: "https://asr.test/v1", apiKey: "k",
+                                   model: "whisper-large-v3", language: "en")
+        let data = try JSONEncoder().encode(original)
+        let decoded = try JSONDecoder().decode(ASRSettings.self, from: data)
+        XCTAssertEqual(decoded, original)
+        XCTAssertEqual(decoded.provider, .openAICompatible)
+    }
+
+    func testProviderDisplayNames() {
+        XCTAssertEqual(ASRProvider.system.displayName, "iOS 自带")
+        XCTAssertEqual(ASRProvider.openAICompatible.displayName, "OpenAI 兼容")
+        XCTAssertEqual(ASRProvider.allCases, [.system, .openAICompatible])
+    }
+}

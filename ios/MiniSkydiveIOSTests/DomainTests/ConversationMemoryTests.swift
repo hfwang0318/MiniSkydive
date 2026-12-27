@@ -28,6 +28,27 @@ final class ConversationMemoryTests: XCTestCase {
         XCTAssertEqual(after.count, 3)
     }
 
+    func testSystemPromptIsIOSSpecific() {
+        let prompt = MobilePrompts.systemPrompt
+        // 两段模式协议头保持不变（SkydiveBrain 依赖）
+        XCTAssertTrue(prompt.contains("[MODE: FAST_ACTION]"))
+        XCTAssertTrue(prompt.contains("[MODE: SLOW_REFLECT]"))
+        // 只把 iOS 执行桥真正支持的指令列为可用动作
+        for verb in ["click", "double_click", "right_click", "drag", "scroll", "type \"", "press", "open_app", "open_url", "wait", "say", "noop", "done"] {
+            XCTAssertTrue(prompt.contains(verb), "提示词应包含 iOS 支持的指令：\(verb)")
+        }
+        for removedBullet in ["- `pen", "- `ellipse", "- `circle", "- `clear", "- `caption", "- `label"] {
+            XCTAssertFalse(prompt.contains(removedBullet), "不应再把 iOS 忽略的动作列为可用指令：\(removedBullet)")
+        }
+        XCTAssertFalse(prompt.contains("`back`"), "iOS 没有 back 按键")
+        XCTAssertFalse(prompt.contains("`recent`"), "iOS 没有 recent 按键")
+        // iOS 专用规则
+        XCTAssertTrue(prompt.contains("App-Prefs:root"), "系统设置应使用 open_url App-Prefs:root")
+        XCTAssertTrue(prompt.contains("press home"), "应提示用 press home 返回主屏")
+        XCTAssertTrue(prompt.contains("1206x2622 px"), "坐标说明以 iPhone 截图像素分辨率为例")
+        XCTAssertFalse(prompt.contains("Android"), "不应残留 Android 字样")
+    }
+
     func testRecentImagesKeepBase64OlderDegradeToText() {
         let memory = ConversationMemory(maxTurnsBeforeCompaction: 100, keepRecentImages: 2)
         for i in 1...4 {

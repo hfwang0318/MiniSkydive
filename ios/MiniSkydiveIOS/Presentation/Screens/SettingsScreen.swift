@@ -227,30 +227,75 @@ struct SettingsScreen: View {
             }
             .frame(minHeight: 44)
 
-            VStack(alignment: .leading, spacing: SkydiveTheme.Spacing.md) {
-                labeledField("Base URL") {
-                    plainTextField("https://api.openai.com/v1", text: $draft.asr.baseURL, field: .asrBaseURL, keyboard: .URL)
-                }
-                labeledField("Model") {
-                    plainTextField("whisper-1", text: $draft.asr.model, field: .asrModel, keyboard: .asciiCapable)
-                }
-                labeledField("API Key") {
-                    secretField("sk-…", text: $draft.asr.apiKey, isRevealed: $showASRKey, field: .asrAPIKey)
-                }
-                labeledField("Language", hint: "例如 zh、en；留空由服务自动识别。") {
-                    plainTextField("zh", text: $draft.asr.language, field: .asrLanguage, keyboard: .asciiCapable)
+            VStack(alignment: .leading, spacing: 6) {
+                Text("识别方式")
+                    .font(SkydiveTheme.Typography.captionBold)
+                    .foregroundStyle(SkydiveTheme.Text.secondary)
+                HStack(spacing: 8) {
+                    ForEach(ASRProvider.allCases, id: \.self) { provider in
+                        Button {
+                            focusedField = nil
+                            draft.asr.provider = provider
+                            if provider == .system,
+                               draft.asr.language.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                draft.asr.language = "zh-CN"
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: provider == .system ? "iphone" : "cloud")
+                                    .font(.system(size: 13, weight: .semibold))
+                                Text(provider == .system ? "iOS 自带（设备端）" : "OpenAI 兼容服务")
+                            }
+                        }
+                        .buttonStyle(GlassButtonStyle(
+                            variant: draft.asr.provider == provider ? .prominent : .secondary,
+                            expands: true
+                        ))
+                        .accessibilityAddTraits(draft.asr.provider == provider ? .isSelected : [])
+                    }
                 }
             }
             .opacity(draft.asr.enabled ? 1 : 0.55)
 
-            statusHint(
-                ok: draft.asr.isConfigured,
-                okText: "语音识别已配置。",
-                badText: "尚未配置：请填写 Base URL 与 Model。"
-            )
+            if draft.asr.provider == .system {
+                labeledField("Language", hint: "例如 zh-CN、en-US；留空默认 zh-CN。设备端可用时离线识别，否则由系统回退到 Apple 服务器识别。") {
+                    plainTextField("zh-CN", text: $draft.asr.language, field: .asrLanguage, keyboard: .asciiCapable)
+                }
+                .opacity(draft.asr.enabled ? 1 : 0.55)
+
+                statusHint(
+                    ok: true,
+                    okText: "使用 iOS 自带语音识别，无需 Base URL / API Key；首次使用时系统会申请语音识别与麦克风权限。",
+                    badText: ""
+                )
+            } else {
+                VStack(alignment: .leading, spacing: SkydiveTheme.Spacing.md) {
+                    labeledField("Base URL") {
+                        plainTextField("https://api.openai.com/v1", text: $draft.asr.baseURL, field: .asrBaseURL, keyboard: .URL)
+                    }
+                    labeledField("Model") {
+                        plainTextField("whisper-1", text: $draft.asr.model, field: .asrModel, keyboard: .asciiCapable)
+                    }
+                    labeledField("API Key") {
+                        secretField("sk-…", text: $draft.asr.apiKey, isRevealed: $showASRKey, field: .asrAPIKey)
+                    }
+                    labeledField("Language", hint: "例如 zh、en；留空由服务自动识别。") {
+                        plainTextField("zh", text: $draft.asr.language, field: .asrLanguage, keyboard: .asciiCapable)
+                    }
+                }
+                .opacity(draft.asr.enabled ? 1 : 0.55)
+
+                statusHint(
+                    ok: draft.asr.isConfigured,
+                    okText: "语音识别已配置。",
+                    badText: "尚未配置：请填写 Base URL 与 Model。"
+                )
+            }
 
             if draft.asr.enabled {
-                Text("启用后，可在主界面任务输入框旁点击麦克风按钮说话；录音结束后会发送到以上 ASR 服务转写，并把识别文本填入输入框。")
+                Text(draft.asr.provider == .system
+                    ? "启用后，可在主界面任务输入框旁点击麦克风按钮说话；录音结束后由 iOS 自带语音识别转写（优先离线设备端），并把识别文本填入输入框。"
+                    : "启用后，可在主界面任务输入框旁点击麦克风按钮说话；录音结束后会发送到以上 ASR 服务转写，并把识别文本填入输入框。")
                     .font(SkydiveTheme.Typography.caption)
                     .foregroundStyle(SkydiveTheme.Text.secondary)
                     .fixedSize(horizontal: false, vertical: true)

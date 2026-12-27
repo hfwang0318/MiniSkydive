@@ -9,6 +9,8 @@ enum ASRError: Error, LocalizedError, Equatable, Sendable {
     case network(String)
     case decoding(String)
     case cancelled
+    case permissionDenied
+    case unavailable(String)
 
     var errorDescription: String? {
         switch self {
@@ -26,6 +28,10 @@ enum ASRError: Error, LocalizedError, Equatable, Sendable {
             return "语音识别响应解析失败：\(message)"
         case .cancelled:
             return "请求已取消"
+        case .permissionDenied:
+            return "未获得语音识别权限，请到系统设置中允许 MiniSkydive 使用语音识别与麦克风"
+        case .unavailable(let reason):
+            return reason.isEmpty ? "系统语音识别暂不可用" : "系统语音识别不可用：\(reason)"
         }
     }
 }

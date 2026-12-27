@@ -26,7 +26,7 @@ final class ASRClientTests: XCTestCase {
         model: String = "whisper-large-v3",
         language: String = "zh"
     ) -> ASRSettings {
-        ASRSettings(enabled: true, baseURL: baseURL, apiKey: apiKey, model: model, language: language)
+        ASRSettings(provider: .openAICompatible, enabled: true, baseURL: baseURL, apiKey: apiKey, model: model, language: language)
     }
 
     // MARK: - Multipart + JSON response

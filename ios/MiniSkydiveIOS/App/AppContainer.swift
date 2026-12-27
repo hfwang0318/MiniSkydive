@@ -49,7 +49,7 @@ final class AppContainer {
     init(settingsStore: SettingsRepository = KeychainSettingsStore(),
          ictrlClient: ICTRLClientProtocol = ICTRLClient(),
          llm: LlmService = OpenAICompatibleClient(),
-         asr: ASRService = OpenAICompatibleASRClient(),
+         asr: ASRService = RoutingASRClient(),
          audioKeeper: SilentAudioKeeper? = nil,
          voiceRecorder: VoiceRecording? = nil,
          screenshotSource: ScreenshotSource? = nil,

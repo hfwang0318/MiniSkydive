@@ -39,7 +39,21 @@ struct LlmSettings: Codable, Equatable, Sendable {
     }
 }
 
+/// 语音识别提供方：iOS 自带（Speech 框架，设备端优先、无需配置）或 OpenAI 兼容云端服务。
+enum ASRProvider: String, Codable, CaseIterable, Equatable, Sendable {
+    case system
+    case openAICompatible
+
+    var displayName: String {
+        switch self {
+        case .system: return "iOS 自带"
+        case .openAICompatible: return "OpenAI 兼容"
+        }
+    }
+}
+
 struct ASRSettings: Codable, Equatable, Sendable {
+    var provider: ASRProvider = .system
     var enabled: Bool = false
     var baseURL: String = "https://api.openai.com/v1"
     var apiKey: String = ""
@@ -47,14 +61,22 @@ struct ASRSettings: Codable, Equatable, Sendable {
     var language: String = "zh"
 
     var isConfigured: Bool {
-        !baseURL.trimmedSettings.isEmpty && !model.trimmedSettings.isEmpty
+        switch provider {
+        case .system:
+            // iOS 自带语音识别无需地址/密钥；权限在首次使用时由系统弹窗申请
+            return true
+        case .openAICompatible:
+            return !baseURL.trimmedSettings.isEmpty && !model.trimmedSettings.isEmpty
+        }
     }
 
-    init(enabled: Bool = false,
+    init(provider: ASRProvider = .system,
+         enabled: Bool = false,
          baseURL: String = "https://api.openai.com/v1",
          apiKey: String = "",
          model: String = "whisper-1",
          language: String = "zh") {
+        self.provider = provider
         self.enabled = enabled
         self.baseURL = baseURL
         self.apiKey = apiKey
@@ -62,11 +84,13 @@ struct ASRSettings: Codable, Equatable, Sendable {
         self.language = language
     }
 
-    enum CodingKeys: String, CodingKey { case enabled, baseURL, apiKey, model, language }
+    enum CodingKeys: String, CodingKey { case provider, enabled, baseURL, apiKey, model, language }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let defaults = ASRSettings()
+        // 旧版本存储没有 provider 字段：默认切到 iOS 自带（无需云端密钥即可用）
+        provider = try c.decodeIfPresent(ASRProvider.self, forKey: .provider) ?? defaults.provider
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? defaults.enabled
         baseURL = try c.decodeIfPresent(String.self, forKey: .baseURL) ?? defaults.baseURL
         apiKey = try c.decodeIfPresent(String.self, forKey: .apiKey) ?? defaults.apiKey
