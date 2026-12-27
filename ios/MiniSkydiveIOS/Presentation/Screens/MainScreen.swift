@@ -303,10 +303,12 @@ struct MainScreen: View {
         .padding(.bottom, SkydiveTheme.Spacing.sm)
     }
 
-    /// 语音输入按钮：空闲时点按开始录音，录音中点按结束并转写；转写 / 启动中显示进度。
+    /// 语音输入按钮：实时监听模式下点按开始/暂停持续监听（说话实时填入输入框）；
+    /// 云端模式下点按开始/结束录音并转写；转写 / 启动中显示进度。
     private var micButton: some View {
         let busy = model.isStartingRecording || model.isTranscribing
         let recording = model.isRecordingVoice
+        let live = model.isLiveListening
         let disabled = model.isRunning || busy
 
         return Button {
@@ -353,7 +355,14 @@ struct MainScreen: View {
         .opacity(disabled ? 0.45 : 1)
         .animation(SkydiveTheme.Motion.quick, value: recording)
         .animation(SkydiveTheme.Motion.quick, value: busy)
-        .accessibilityLabel(recording ? "停止录音并识别" : "语音输入")
-        .accessibilityHint(recording ? "结束录音，识别后填入任务输入框" : "点击开始录音")
+        .accessibilityLabel(recording ? (live ? "暂停实时监听" : "停止录音并识别") : "语音输入")
+        .accessibilityHint(micAccessibilityHint(recording: recording, live: live))
+    }
+
+    private func micAccessibilityHint(recording: Bool, live: Bool) -> String {
+        if recording {
+            return live ? "结束当前这句话并暂停实时监听" : "结束录音，识别后填入任务输入框"
+        }
+        return model.isLiveVoiceMode ? "点击开始实时监听，说话会实时填入任务输入框" : "点击开始录音"
     }
 }

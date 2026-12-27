@@ -36,6 +36,8 @@ final class AppContainer {
     let ictrlClient: ICTRLClientProtocol
     let llm: LlmService
     let asr: ASRService
+    /// 实时语音输入（持续监听，iOS 自带识别）；`ASRSettings.provider == .system` 时使用。
+    let liveSpeech: LiveSpeechRecognizing
     let audioKeeper: SilentAudioKeeper
     /// 语音输入录音器（主界面麦克风按钮使用）。
     let voiceRecorder: VoiceRecording
@@ -50,6 +52,7 @@ final class AppContainer {
          ictrlClient: ICTRLClientProtocol = ICTRLClient(),
          llm: LlmService = OpenAICompatibleClient(),
          asr: ASRService = RoutingASRClient(),
+         liveSpeech: LiveSpeechRecognizing? = nil,
          audioKeeper: SilentAudioKeeper? = nil,
          voiceRecorder: VoiceRecording? = nil,
          screenshotSource: ScreenshotSource? = nil,
@@ -61,6 +64,7 @@ final class AppContainer {
         self.ictrlClient = ictrlClient
         self.llm = llm
         self.asr = asr
+        self.liveSpeech = liveSpeech ?? LiveSpeechRecognizer()
         self.audioKeeper = audioKeeper ?? SilentAudioKeeper()
         self.voiceRecorder = voiceRecorder ?? VoiceRecorder()
 

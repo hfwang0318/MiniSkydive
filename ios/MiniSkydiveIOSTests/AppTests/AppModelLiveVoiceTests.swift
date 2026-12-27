@@ -1,0 +1,317 @@
+import XCTest
+@testable import MiniSkydiveIOS
+
+@MainActor
+final class AppModelLiveVoiceTests: XCTestCase {
+
+    private func liveSettings(enabled: Bool = true,
+                              language: String = "zh",
+                              keepAliveEnabled: Bool = true) -> AppSettings {
+        var settings = appTestSettings(keepAliveEnabled: keepAliveEnabled)
+        settings.asr = ASRSettings(provider: .system, enabled: enabled, language: language)
+        return settings
+    }
+
+    private func startListening(_ model: AppModel) async -> Bool {
+        model.toggleRecording()
+        return await waitUntil { model.isLiveListening && model.isRecordingVoice }
+    }
+
+    // MARK: - 实时流式：中间结果与最终结果
+
+    func testStreamingPartialsAndFinalsUpdateInputAndKeepListening() async {
+        let harness = AppTestHarness(settings: liveSettings())
+        let live = harness.liveSpeech
+        let model = harness.model
+        model.startKeepAlive()
+        XCTAssertTrue(model.keepAliveRunning, "前置：保活在运行")
+
+        let started = await startListening(model)
+        XCTAssertTrue(started, "应进入实时监听，实际状态：\(model.statusMessage ?? "")")
+        XCTAssertEqual(live.startCallCount, 1)
+        XCTAssertEqual(live.lastLanguage, "zh", "应把设置里的语言传给识别器")
+        XCTAssertFalse(model.keepAliveRunning, "监听前应暂停静音保活，避免争抢音频会话")
+        XCTAssertTrue(model.caption.contains("正在聆听"), "实际：\(model.caption)")
+
+        live.emit(.partial("打开"))
+        XCTAssertEqual(model.taskInput, "打开", "中间结果应实时填入输入框")
+        XCTAssertTrue(model.caption.contains("正在聆听：打开"))
+
+        live.emit(.partial("打开微信"))
+        XCTAssertEqual(model.taskInput, "打开微信", "中间结果应整体替换而不是追加")
+
+        live.emit(.final("打开微信"))
+        XCTAssertEqual(model.taskInput, "打开微信")
+        XCTAssertEqual(model.caption, "已识别：打开微信")
+        XCTAssertTrue(model.isLiveListening, "一句结束后应继续保持监听")
+        XCTAssertTrue(model.isRecordingVoice)
+
+        // 自动续听：下一句的中间结果追加在已确认文本之后
+        live.emit(.partial("然后"))
+        XCTAssertEqual(model.taskInput, "打开微信 然后")
+        live.emit(.final("然后打开设置"))
+        XCTAssertEqual(model.taskInput, "打开微信 然后打开设置")
+        XCTAssertEqual(model.caption, "已识别：然后打开设置")
+        XCTAssertTrue(model.isLiveListening)
+        XCTAssertNil(model.statusMessage)
+
+        harness.keeper.stop()
+    }
+
+    func testFinalAppendsToExistingInput() async {
+        let harness = AppTestHarness(settings: liveSettings())
+        let live = harness.liveSpeech
+        let model = harness.model
+        model.taskInput = "  打开设置  "
+
+        let started = await startListening(model)
+        XCTAssertTrue(started)
+
+        live.emit(.partial("查看电池"))
+        XCTAssertEqual(model.taskInput, "打开设置 查看电池", "实时预览应保留原有输入")
+        live.emit(.final("查看电池电量"))
+        XCTAssertEqual(model.taskInput, "打开设置 查看电池电量")
+    }
+
+    // MARK: - 失败路径可见
+
+    func testLiveStartFailureShowsErrorAndRestoresKeepAlive() async {
+        let live = FakeLiveSpeechRecognizer()
+        live.startError = ASRError.permissionDenied
+        let harness = AppTestHarness(settings: liveSettings(), liveSpeech: live)
+        let model = harness.model
+        model.startKeepAlive()
+
+        await model.startLiveListening(auto: false)
+
+        XCTAssertFalse(model.isRecordingVoice)
+        XCTAssertFalse(model.isLiveListening)
+        XCTAssertFalse(model.isStartingRecording)
+        XCTAssertEqual(model.statusMessageStyle, .error)
+        XCTAssertTrue(model.statusMessage?.contains("无法开始语音输入") ?? false, "实际：\(model.statusMessage ?? "nil")")
+        XCTAssertTrue(model.statusMessage?.contains("语音识别权限") ?? false, "实际：\(model.statusMessage ?? "nil")")
+        XCTAssertTrue(model.keepAliveRunning, "启动失败后应恢复保活")
+        XCTAssertEqual(live.startCallCount, 1)
+
+        // 启动失败后暂停自动重试，避免反复弹权限框
+        model.ensureAutoLiveListening()
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(live.startCallCount, 1, "启动失败后不应自动反复重试")
+
+        harness.keeper.stop()
+    }
+
+    func testLiveFailureMidSessionShowsErrorAndRestoresKeepAlive() async {
+        let harness = AppTestHarness(settings: liveSettings())
+        let live = harness.liveSpeech
+        let model = harness.model
+        model.startKeepAlive()
+        let started = await startListening(model)
+        XCTAssertTrue(started)
+
+        live.emit(.final("第一句"))
+        live.emit(.partial("第二"))
+        live.emit(.failed("系统语音识别不可用：模拟错误"))
+
+        XCTAssertEqual(model.statusMessage, "语音识别失败：系统语音识别不可用：模拟错误")
+        XCTAssertEqual(model.statusMessageStyle, .error)
+        XCTAssertFalse(model.isRecordingVoice)
+        XCTAssertFalse(model.isLiveListening)
+        XCTAssertFalse(model.isTranscribing)
+        XCTAssertTrue(model.keepAliveRunning, "识别出错后应恢复保活")
+        XCTAssertEqual(model.taskInput, "第一句 第二", "出错时保留已显示的内容")
+
+        model.ensureAutoLiveListening()
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(live.startCallCount, 1, "出错后不自动重试，等待用户点麦克风")
+
+        harness.keeper.stop()
+    }
+
+    // MARK: - 手动暂停 / 继续
+
+    func testToggleMicStopsLiveListeningAndPausesAutoRestart() async {
+        let harness = AppTestHarness(settings: liveSettings())
+        let live = harness.liveSpeech
+        let model = harness.model
+        model.startKeepAlive()
+        let started = await startListening(model)
+        XCTAssertTrue(started)
+
+        live.emit(.partial("打开设置"))
+        model.toggleRecording()
+
+        XCTAssertEqual(live.finishCallCount, 1, "再次点麦克风应结束监听")
+        XCTAssertTrue(model.isTranscribing, "结束中应显示进度")
+        XCTAssertEqual(model.caption, "正在结束语音输入…")
+
+        live.emit(.final("打开设置"))
+        live.emit(.ended)
+
+        XCTAssertFalse(model.isRecordingVoice)
+        XCTAssertFalse(model.isLiveListening)
+        XCTAssertFalse(model.isTranscribing)
+        XCTAssertEqual(model.taskInput, "打开设置")
+        XCTAssertEqual(model.caption, "已识别：打开设置")
+        XCTAssertTrue(model.keepAliveRunning, "停止监听后应恢复保活")
+
+        // 手动暂停后不自动续听
+        model.ensureAutoLiveListening()
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(live.startCallCount, 1, "手动暂停后不应自动重新开始监听")
+
+        // 再点一次麦克风恢复
+        model.toggleRecording()
+        let restarted = await waitUntil { model.isLiveListening }
+        XCTAssertTrue(restarted)
+        XCTAssertEqual(live.startCallCount, 2)
+
+        harness.keeper.stop()
+    }
+
+    // MARK: - 自动监听（像 macOS 端一样开启后随时听）
+
+    func testAutoListeningStartsWhenEnabledWithSystemProvider() async {
+        let harness = AppTestHarness(settings: liveSettings(enabled: true, language: "zh-CN"))
+        let live = harness.liveSpeech
+        let model = harness.model
+
+        model.ensureAutoLiveListening()
+        let started = await waitUntil { model.isLiveListening }
+        XCTAssertTrue(started, "启用 ASR + iOS 自带识别时应自动开始实时监听")
+        XCTAssertEqual(live.startCallCount, 1)
+        XCTAssertEqual(live.lastLanguage, "zh-CN")
+        XCTAssertTrue(model.caption.contains("正在聆听"))
+        XCTAssertTrue(model.isVoiceBusy, "监听中 isVoiceBusy 应为 true")
+
+        harness.keeper.stop()
+    }
+
+    func testAutoListeningSkippedWhenDisabledOrCloudProvider() async {
+        let disabledHarness = AppTestHarness(settings: liveSettings(enabled: false))
+        disabledHarness.model.ensureAutoLiveListening()
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(disabledHarness.liveSpeech.startCallCount, 0, "未启用 ASR 不应自动监听")
+
+        var cloud = appTestSettings()
+        cloud.asr = ASRSettings(provider: .openAICompatible, enabled: true,
+                                baseURL: "https://asr.test/v1", apiKey: "", model: "whisper-1")
+        let cloudHarness = AppTestHarness(settings: cloud)
+        cloudHarness.model.ensureAutoLiveListening()
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(cloudHarness.liveSpeech.startCallCount, 0, "云端 ASR 不支持实时流式，不应自动监听")
+    }
+
+    func testClearSessionCancelsLiveListeningAndAutoRestarts() async {
+        let harness = AppTestHarness(settings: liveSettings(enabled: true))
+        let live = harness.liveSpeech
+        let model = harness.model
+
+        model.ensureAutoLiveListening()
+        let started = await waitUntil { model.isLiveListening }
+        XCTAssertTrue(started)
+        live.emit(.partial("临时文本"))
+        XCTAssertEqual(model.taskInput, "临时文本")
+
+        model.clearSession()
+
+        XCTAssertEqual(live.cancelCallCount, 1, "清空会话应取消当前实时监听")
+        XCTAssertEqual(model.taskInput, "", "清空会话应清空输入框")
+        let restarted = await waitUntil { model.isLiveListening && live.startCallCount == 2 }
+        XCTAssertTrue(restarted, "清空后应自动重新开始监听")
+        XCTAssertEqual(model.caption, "正在聆听，随时说话（点麦克风暂停）…")
+
+        harness.keeper.stop()
+    }
+
+    func testStartTaskStopsLiveListeningAndResumesAfterTaskEnds() async {
+        let llm = FakeLlm(fastResponses: ["done \"好了\"\n"])
+        let harness = AppTestHarness(settings: liveSettings(enabled: true), llm: llm)
+        let live = harness.liveSpeech
+        let model = harness.model
+
+        model.ensureAutoLiveListening()
+        let started = await waitUntil { model.isLiveListening }
+        XCTAssertTrue(started)
+        live.emit(.partial("打开设置"))
+        XCTAssertEqual(model.taskInput, "打开设置")
+
+        model.startTask()
+
+        XCTAssertEqual(live.cancelCallCount, 1, "开始任务前应暂停实时监听，把麦克风让出来")
+        XCTAssertFalse(model.isLiveListening)
+        let finished = await waitUntil(timeout: 4) { !model.isRunning }
+        XCTAssertTrue(finished, "任务应正常结束")
+        XCTAssertEqual(model.phase, .completed(summary: "好了"))
+
+        let resumed = await waitUntil { model.isLiveListening && live.startCallCount == 2 }
+        XCTAssertTrue(resumed, "任务结束后应自动恢复实时监听")
+
+        harness.keeper.stop()
+    }
+
+    func testBackgroundKeepsLiveListeningRunning() async {
+        let harness = AppTestHarness(settings: liveSettings(enabled: true))
+        let live = harness.liveSpeech
+        let model = harness.model
+        model.startKeepAlive()
+
+        model.ensureAutoLiveListening()
+        let started = await waitUntil { model.isLiveListening }
+        XCTAssertTrue(started)
+        XCTAssertFalse(model.keepAliveRunning, "监听中静音保活应暂停")
+        live.emit(.partial("后台文本"))
+
+        model.onScenePhaseChange(.background)
+        try? await Task.sleep(nanoseconds: 80_000_000)
+
+        XCTAssertTrue(model.isLiveListening, "退后台应继续实时监听，不能取消")
+        XCTAssertTrue(model.isRecordingVoice)
+        XCTAssertEqual(live.cancelCallCount, 0, "退后台不应取消实时监听")
+        XCTAssertEqual(model.taskInput, "后台文本", "退后台后已识别的内容应保留")
+        XCTAssertFalse(model.keepAliveRunning, "实时监听占用音频会话，无需静音保活")
+
+        live.emit(.final("后台文本"))
+        XCTAssertEqual(model.taskInput, "后台文本")
+        XCTAssertEqual(model.caption, "已识别：后台文本")
+
+        model.onScenePhaseChange(.active)
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(live.startCallCount, 1, "回前台不应重复启动监听")
+        XCTAssertTrue(model.isLiveListening)
+
+        // 手动暂停后再退后台：此时才应由静音保活接管音频
+        model.toggleRecording()
+        live.emit(.final("后台文本"))
+        live.emit(.ended)
+        XCTAssertFalse(model.isLiveListening)
+        model.onScenePhaseChange(.background)
+        XCTAssertTrue(model.keepAliveRunning, "未监听时退后台应由静音保活接管")
+
+        harness.keeper.stop()
+    }
+
+    // MARK: - 云端 provider 仍走录音 → 转写
+
+    func testCloudProviderToggleStillUsesRecorderNotLive() async {
+        var settings = appTestSettings()
+        settings.asr = ASRSettings(provider: .openAICompatible, enabled: true,
+                                   baseURL: "https://asr.test/v1", apiKey: "asr-key", model: "whisper-1")
+        let harness = AppTestHarness(settings: settings)
+        let model = harness.model
+
+        model.toggleRecording()
+        let started = await waitUntil { model.isRecordingVoice }
+        XCTAssertTrue(started)
+        XCTAssertFalse(model.isLiveListening, "云端模式不应进入实时监听")
+        XCTAssertEqual(harness.liveSpeech.startCallCount, 0)
+        XCTAssertEqual(harness.voiceRecorder.startCallCount, 1)
+
+        model.toggleRecording()
+        let finished = await waitUntil { model.taskInput == "打开设置" && !model.isVoiceBusy }
+        XCTAssertTrue(finished, "云端模式第二次点击应结束录音并转写")
+        XCTAssertEqual(harness.asr.callCount, 1)
+
+        harness.keeper.stop()
+    }
+}

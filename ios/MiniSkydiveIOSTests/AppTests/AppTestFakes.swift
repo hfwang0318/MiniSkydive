@@ -413,6 +413,46 @@ final class FakeASRService: ASRService, @unchecked Sendable {
     }
 }
 
+// MARK: - 假实时语音识别器
+
+@MainActor
+final class FakeLiveSpeechRecognizer: LiveSpeechRecognizing {
+    private(set) var isListening: Bool = false
+    var startError: Error?
+    var startGate: AsyncGate?
+    private(set) var startCallCount = 0
+    private(set) var finishCallCount = 0
+    private(set) var cancelCallCount = 0
+    private(set) var lastLanguage: String?
+    private var onEvent: (@MainActor (LiveSpeechEvent) -> Void)?
+
+    func start(language: String, onEvent: @escaping @MainActor (LiveSpeechEvent) -> Void) async throws {
+        startCallCount += 1
+        lastLanguage = language
+        if let startGate {
+            await startGate.wait()
+        }
+        if let startError { throw startError }
+        self.onEvent = onEvent
+        isListening = true
+    }
+
+    func finish() {
+        finishCallCount += 1
+    }
+
+    func cancel() {
+        cancelCallCount += 1
+        isListening = false
+        onEvent = nil
+    }
+
+    /// 测试驱动：模拟识别器回调事件。
+    func emit(_ event: LiveSpeechEvent) {
+        onEvent?(event)
+    }
+}
+
 // MARK: - 假语音录音器
 
 @MainActor
@@ -509,6 +549,7 @@ struct AppTestHarness {
     let screenshotSource: FakeScreenshotSource
     let executor: FakeExecutor
     let asr: FakeASRService
+    let liveSpeech: FakeLiveSpeechRecognizer
     let voiceRecorder: FakeVoiceRecorder
     let driver: FakeAudioDriver
     let keeper: SilentAudioKeeper
@@ -520,11 +561,13 @@ struct AppTestHarness {
          screenshotSource: FakeScreenshotSource? = nil,
          executor: FakeExecutor = FakeExecutor(),
          asr: FakeASRService = FakeASRService(),
+         liveSpeech: FakeLiveSpeechRecognizer? = nil,
          voiceRecorder: FakeVoiceRecorder? = nil,
          driver: FakeAudioDriver = FakeAudioDriver(),
          keeperRetryDelays: [TimeInterval] = []) {
         let store = InMemorySettingsStore(settings: settings)
         let client = FakeICTRLClient()
+        let liveSpeech = liveSpeech ?? FakeLiveSpeechRecognizer()
         let voiceRecorder = voiceRecorder ?? FakeVoiceRecorder()
         let source = screenshotSource ?? FakeScreenshotSource()
         let keeper = SilentAudioKeeper(factory: { driver }, retryDelays: keeperRetryDelays)
@@ -533,6 +576,7 @@ struct AppTestHarness {
             ictrlClient: client,
             llm: llm,
             asr: asr,
+            liveSpeech: liveSpeech,
             audioKeeper: keeper,
             voiceRecorder: voiceRecorder,
             screenshotSource: source,
@@ -546,6 +590,7 @@ struct AppTestHarness {
         self.screenshotSource = source
         self.executor = executor
         self.asr = asr
+        self.liveSpeech = liveSpeech
         self.voiceRecorder = voiceRecorder
         self.driver = driver
         self.keeper = keeper

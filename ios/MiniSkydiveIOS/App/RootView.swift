@@ -21,6 +21,7 @@ struct RootView: View {
         }
         .task {
             await model.refreshStatus()
+            model.ensureAutoLiveListening()
         }
     }
 }

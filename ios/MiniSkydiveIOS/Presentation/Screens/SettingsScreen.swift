@@ -265,7 +265,7 @@ struct SettingsScreen: View {
 
                 statusHint(
                     ok: true,
-                    okText: "使用 iOS 自带语音识别，无需 Base URL / API Key；首次使用时系统会申请语音识别与麦克风权限。",
+                    okText: "使用 iOS 自带语音识别，开启后自动实时监听（无需按麦克风、无需 Base URL / API Key）；首次使用时系统会申请语音识别与麦克风权限。",
                     badText: ""
                 )
             } else {
@@ -294,8 +294,8 @@ struct SettingsScreen: View {
 
             if draft.asr.enabled {
                 Text(draft.asr.provider == .system
-                    ? "启用后，可在主界面任务输入框旁点击麦克风按钮说话；录音结束后由 iOS 自带语音识别转写（优先离线设备端），并把识别文本填入输入框。"
-                    : "启用后，可在主界面任务输入框旁点击麦克风按钮说话；录音结束后会发送到以上 ASR 服务转写，并把识别文本填入输入框。")
+                    ? "启用后，主界面会自动进入持续实时监听（像桌面端一样随时说话）：说话的中间结果实时填入任务输入框，说完一句自动保留并继续听下一句；App 退到后台后仍会继续监听（状态栏会显示麦克风使用指示，耗电会增加），点主界面麦克风可暂停/继续；任务运行时会自动暂停监听，结束后恢复。说完只填入输入框，不会自动开始任务。"
+                    : "启用后，可在主界面任务输入框旁点击麦克风按钮说话；录音结束后会发送到以上 ASR 服务转写，并把识别文本填入输入框（云端服务不支持实时流式，需手动开始/结束）。")
                     .font(SkydiveTheme.Typography.caption)
                     .foregroundStyle(SkydiveTheme.Text.secondary)
                     .fixedSize(horizontal: false, vertical: true)

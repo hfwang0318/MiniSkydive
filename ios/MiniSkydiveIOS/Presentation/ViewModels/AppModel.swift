@@ -31,12 +31,21 @@ final class AppModel {
     @ObservationIgnored private let brain: SkydiveBrain
     @ObservationIgnored private let audioKeeper: SilentAudioKeeper
     @ObservationIgnored private let asrService: ASRService
+    @ObservationIgnored private let liveSpeech: LiveSpeechRecognizing
     @ObservationIgnored private let voiceRecorder: VoiceRecording
 
     @ObservationIgnored private var eventTask: Task<Void, Never>?
     @ObservationIgnored private var currentRunID = UUID()
     /// 录音期间暂停了保活时，转写结束后按开关恢复。
     @ObservationIgnored private var resumeKeepAliveAfterRecording = false
+    /// 实时监听会话标识：取消/重启后让旧回调失效。
+    @ObservationIgnored private var liveSessionID = UUID()
+    /// 本轮实时监听开始前输入框里已有的文本。
+    @ObservationIgnored private var liveBaseInput = ""
+    /// 本轮实时监听中已经确认的文本（多句用空格拼接）。
+    @ObservationIgnored private var liveCommittedText = ""
+    /// 用户手动暂停或启动失败后暂停自动监听，避免反复弹窗/报错；点麦克风或重新保存设置后恢复。
+    @ObservationIgnored private var liveAutoPaused = false
 
     // MARK: - 界面状态
 
@@ -69,10 +78,12 @@ final class AppModel {
 
     /// 语音输入：正在请求权限/启动录音。
     var isStartingRecording: Bool = false
-    /// 语音输入：正在录音（再次点按麦克风结束并转写）。
+    /// 语音输入：正在采集（实时监听中，或云端模式录音中）。
     var isRecordingVoice: Bool = false
     /// 语音输入：正在结束录音并调用 ASR 转写。
     var isTranscribing: Bool = false
+    /// 实时语音输入：正在持续监听（iOS 自带识别，随时说话、自动续听）。
+    var isLiveListening: Bool = false
 
     // MARK: - 初始化
 
@@ -83,6 +94,7 @@ final class AppModel {
         self.brain = container.brain
         self.audioKeeper = container.audioKeeper
         self.asrService = container.asr
+        self.liveSpeech = container.liveSpeech
         self.voiceRecorder = container.voiceRecorder
         let loaded = container.settingsStore.load()
         self.settings = loaded
@@ -96,6 +108,9 @@ final class AppModel {
 
     /// 语音识别（ASR）是否已配置。
     var asrConfigured: Bool { settings.asr.isConfigured }
+
+    /// 是否使用 iOS 自带实时语音识别（可连续监听）。
+    var isLiveVoiceMode: Bool { settings.asr.provider == .system }
 
     /// 静音音频保活是否在运行。
     var keepAliveRunning: Bool { audioKeeper.isRunning }
@@ -341,25 +356,178 @@ final class AppModel {
         taskInput = ""
         phase = .idle
         isRunning = false
+        ensureAutoLiveListening()
     }
 
-    // MARK: - 语音输入（麦克风 → ASR → 任务输入框）
+    // MARK: - 语音输入（实时监听 / 录音 → ASR → 任务输入框）
 
-    /// 麦克风按钮动作：未录音时开始录音，录音中则结束录音并转写。
+    /// 麦克风按钮动作：
+    /// - iOS 自带识别：点一下开始实时监听（持续监听、说完自动续听），再点一下结束当前这句并暂停监听；
+    /// - OpenAI 兼容服务：点一下开始录音，再点一下结束并转写。
     func toggleRecording() {
         guard !isTranscribing, !isStartingRecording, !isRunning else { return }
         if isRecordingVoice {
-            Task { [weak self] in
-                await self?.stopRecordingAndTranscribe()
+            if isLiveListening {
+                finishLiveListening()
+            } else {
+                Task { [weak self] in
+                    await self?.stopRecordingAndTranscribe()
+                }
             }
         } else {
-            Task { [weak self] in
-                await self?.startRecording()
+            liveAutoPaused = false
+            if isLiveVoiceMode {
+                Task { [weak self] in
+                    await self?.startLiveListening(auto: false)
+                }
+            } else {
+                Task { [weak self] in
+                    await self?.startRecording()
+                }
             }
         }
     }
 
-    /// 开始录音：校验 ASR 配置 → 暂停静音保活 → 启动录音器。
+    /// 应用启动 / 回到前台 / 设置变更 / 任务结束 / 清空会话后调用：
+    /// 若已启用「语音识别」且识别方式为 iOS 自带，并且当前空闲，则自动开启持续监听（像 macOS 端一样随时听）。
+    func ensureAutoLiveListening() {
+        guard settings.asr.enabled, isLiveVoiceMode, !liveAutoPaused else { return }
+        guard !isRunning, !isVoiceBusy else { return }
+        Task { [weak self] in
+            await self?.startLiveListening(auto: true)
+        }
+    }
+
+    /// 开始实时监听（持续监听，每句结束自动续听）。`auto == true` 表示由自动监听触发。
+    func startLiveListening(auto: Bool) async {
+        guard !isRecordingVoice, !isStartingRecording, !isTranscribing, !isRunning else { return }
+        guard settings.asr.enabled else {
+            if !auto { setStatusMessage("请先在设置中启用语音识别（ASR）", style: .warning) }
+            return
+        }
+        guard settings.asr.isConfigured else {
+            if !auto { setStatusMessage("请先在设置中配置语音识别（ASR）的 Base URL 与 Model", style: .error) }
+            return
+        }
+        if auto && liveAutoPaused { return }
+        if !auto { statusMessage = nil }
+        isStartingRecording = true
+        // 聆听需要占用音频输入：先暂停静音保活，停止监听后按开关恢复。
+        resumeKeepAliveAfterRecording = audioKeeper.isRunning
+        if audioKeeper.isRunning {
+            audioKeeper.stop()
+        }
+        let sessionID = UUID()
+        liveSessionID = sessionID
+        liveBaseInput = taskInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        liveCommittedText = ""
+        let language = settings.asr.language
+        do {
+            try await liveSpeech.start(language: language) { [weak self] event in
+                guard let self, self.liveSessionID == sessionID else { return }
+                self.handleLiveSpeechEvent(event)
+            }
+        } catch {
+            guard liveSessionID == sessionID else { return }
+            isStartingRecording = false
+            isLiveListening = false
+            isRecordingVoice = false
+            liveBaseInput = ""
+            liveCommittedText = ""
+            // 权限被拒/不可用等启动失败：暂停自动重试，避免反复弹窗；用户点麦克风或重存设置后再试
+            liveAutoPaused = true
+            let message = "无法开始语音输入：\(Self.describeVoiceError(error))"
+            setStatusMessage(message, style: .error)
+            restoreKeepAliveAfterRecording()
+            return
+        }
+        guard liveSessionID == sessionID else {
+            // 启动过程中被取消（切后台 / 清空会话 / 开始任务等）
+            liveSpeech.cancel()
+            return
+        }
+        isStartingRecording = false
+        isRecordingVoice = true
+        isLiveListening = true
+        if audioKeeper.isRunning {
+            audioKeeper.stop()
+        }
+        caption = "正在聆听，随时说话（点麦克风暂停）…"
+    }
+
+    /// 手动结束实时监听：等待当前这句话收尾成 final 后停止监听并恢复保活；用户手动暂停后不自动续听。
+    func finishLiveListening() {
+        guard isLiveListening, isRecordingVoice, !isTranscribing else { return }
+        liveAutoPaused = true
+        isTranscribing = true
+        caption = "正在结束语音输入…"
+        liveSpeech.finish()
+    }
+
+    private func handleLiveSpeechEvent(_ event: LiveSpeechEvent) {
+        switch event {
+        case .partial(let text):
+            guard isLiveListening else { return }
+            taskInput = Self.joinVoiceParts([liveBaseInput, liveCommittedText, text])
+            caption = "正在聆听：\(text)"
+        case .final(let text):
+            guard isLiveListening else { return }
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                taskInput = Self.joinVoiceParts([liveBaseInput, liveCommittedText])
+                return
+            }
+            liveCommittedText = Self.joinVoiceParts([liveCommittedText, trimmed])
+            taskInput = Self.joinVoiceParts([liveBaseInput, liveCommittedText])
+            caption = "已识别：\(trimmed)"
+            statusMessage = nil
+        case .failed(let message):
+            guard isLiveListening || isStartingRecording else { return }
+            liveAutoPaused = true
+            resetLiveListeningState(revertPartial: false)
+            setStatusMessage("语音识别失败：\(message)", style: .error)
+        case .ended:
+            guard isLiveListening || isStartingRecording else { return }
+            resetLiveListeningState(revertPartial: false)
+        }
+    }
+
+    /// 取消实时监听（不等待收尾结果）。
+    private func cancelLiveListening(revertPartial: Bool) {
+        let wasActive = isLiveListening || isRecordingVoice || isStartingRecording
+        liveSpeech.cancel()
+        guard wasActive else {
+            liveSessionID = UUID()
+            return
+        }
+        resetLiveListeningState(revertPartial: revertPartial)
+    }
+
+    private func resetLiveListeningState(revertPartial: Bool) {
+        liveSessionID = UUID()
+        if revertPartial {
+            taskInput = Self.joinVoiceParts([liveBaseInput, liveCommittedText])
+        }
+        liveBaseInput = ""
+        liveCommittedText = ""
+        isStartingRecording = false
+        isRecordingVoice = false
+        isLiveListening = false
+        isTranscribing = false
+        if caption.hasPrefix("正在聆听") || caption.hasPrefix("正在结束语音") {
+            caption = ""
+        }
+        restoreKeepAliveAfterRecording()
+    }
+
+    private static func joinVoiceParts(_ parts: [String]) -> String {
+        parts
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: " ")
+    }
+
+    /// 开始录音（OpenAI 兼容云端 ASR 路径）：校验 ASR 配置 → 暂停静音保活 → 启动录音器。
     func startRecording() async {
         guard !isRecordingVoice, !isStartingRecording, !isTranscribing, !isRunning else { return }
         guard settings.asr.enabled else {
@@ -422,8 +590,12 @@ final class AppModel {
         }
     }
 
-    /// 取消正在进行的录音（清空会话或开始任务时调用），并恢复保活。
+    /// 取消正在进行的录音 / 实时监听（清空会话或开始任务时调用），并恢复保活。
     func cancelRecordingIfNeeded() {
+        if isLiveListening || (isStartingRecording && isLiveVoiceMode) {
+            cancelLiveListening(revertPartial: true)
+            return
+        }
         guard isRecordingVoice else { return }
         voiceRecorder.cancelRecording()
         isRecordingVoice = false
@@ -471,10 +643,22 @@ final class AppModel {
         sanitized.asr.model = newSettings.asr.model.trimmingCharacters(in: .whitespacesAndNewlines)
         sanitized.asr.language = newSettings.asr.language.trimmingCharacters(in: .whitespacesAndNewlines)
 
+        let previousASR = settings.asr
         settingsStore.save(sanitized)
         settings = sanitized
         container.settingsBox.value = sanitized
         applyKeepAliveSetting()
+
+        // 语音识别设置变化：重新评估实时监听（开启/切换 provider 时自动开始或停止）。
+        if previousASR != sanitized.asr {
+            liveAutoPaused = false
+        }
+        if settings.asr.enabled && isLiveVoiceMode {
+            ensureAutoLiveListening()
+        } else if isLiveListening || isRecordingVoice || (isStartingRecording && isLiveVoiceMode) {
+            cancelLiveListening(revertPartial: false)
+            applyKeepAliveSetting()
+        }
     }
 
     /// 手动开启保活（会重试上次失败）。
@@ -487,14 +671,21 @@ final class AppModel {
         audioKeeper.stop()
     }
 
-    /// 场景生命周期变化：前台刷新状态；退后台且开启保活时确保静音音频在跑。
+    /// 场景生命周期变化：前台刷新状态并恢复实时监听；退后台时实时监听继续识别（不交出麦克风），
+    /// 只有未在实时监听时才由静音保活接管音频。
     func onScenePhaseChange(_ newPhase: ScenePhase) {
         switch newPhase {
         case .active:
             Task { [weak self] in
                 await self?.refreshStatus()
             }
+            ensureAutoLiveListening()
         case .background:
+            // 实时监听依赖 UIBackgroundModes: audio + 活跃的录音音频会话在后台继续识别，
+            // 这里不取消监听；若未在监听（例如用户手动暂停或云端模式），则按开关启动静音保活。
+            if isLiveListening || (isStartingRecording && isLiveVoiceMode) {
+                return
+            }
             if settings.keepAliveEnabled, !audioKeeper.isRunning, !isVoiceBusy {
                 audioKeeper.start()
             }
@@ -537,18 +728,21 @@ final class AppModel {
             case .completed:
                 isRunning = false
                 finishKeepAliveIfNeeded()
+                ensureAutoLiveListening()
             case .failed(let message):
                 isRunning = false
                 if !message.isEmpty {
                     setStatusMessage(message, style: .error)
                 }
                 finishKeepAliveIfNeeded()
+                ensureAutoLiveListening()
             case .stopped:
                 isRunning = false
                 if caption.isEmpty || caption == "正在停止…" {
                     caption = "已停止"
                 }
                 finishKeepAliveIfNeeded()
+                ensureAutoLiveListening()
             }
 
         case .step(let entry):
@@ -582,6 +776,7 @@ final class AppModel {
                 caption = "已停止"
             }
             finishKeepAliveIfNeeded()
+            ensureAutoLiveListening()
         }
     }
 
@@ -601,6 +796,7 @@ final class AppModel {
             if self.caption.isEmpty || self.caption == "正在停止…" {
                 self.caption = "已停止"
             }
+            self.ensureAutoLiveListening()
         }
     }
 

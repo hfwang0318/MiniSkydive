@@ -12,7 +12,7 @@ App 与 runner 之间走 iCTRL 协议 v1：首次在本机回环上 `plain:true`
 
 ## 1. 概述与当前完成范围
 
-**当前状态（已验证）**：工程可在 Xcode 27.2 / iOS 27.2 模拟器上干净构建，280 个单元测试全部通过（详见 [第 5 节](#5-构建与测试)）。**真机链路已于 2026-12-27 在 iPhone 17 Pro（iOS 27.3）上验证**：Xcode 27.2 + 免费个人团队签名安装 App、经 `xcodebuild build-for-testing` / `test-without-building` 启动 iCTRL runner、完成 `plain:true` 配对、跑通一条真实任务（“Open the Settings app”，含步骤日志/字幕/错误显示），并用 iOS 自带语音识别完成录音 → 转写 → 填入任务输入框；**SideStore 侧载路线与后台保活长时间稳定性仍未验证**，详见 [第 7 节](#7-已知限制与未验证项)。
+**当前状态（已验证）**：工程可在 Xcode 27.2 / iOS 27.2 模拟器上干净构建，296 个单元测试全部通过（详见 [第 5 节](#5-构建与测试)）。**真机链路已于 2026-12-27 在 iPhone 17 Pro（iOS 27.3）上验证**：Xcode 27.2 + 免费个人团队签名安装 App、经 `xcodebuild build-for-testing` / `test-without-building` 启动 iCTRL runner、完成 `plain:true` 配对、跑通一条真实任务（“Open the Settings app”，含步骤日志/字幕/错误显示）；iOS 自带语音识别实时监听（持续监听、说完一句自动续听、实时中间结果填入输入框）已验证，且在 App 退到后台（主屏幕）与锁屏状态下仍能继续识别；**SideStore 侧载路线与后台保活长时间稳定性仍未验证**，详见 [第 7 节](#7-已知限制与未验证项)。
 
 ### MVP 必须项对应情况
 
@@ -31,7 +31,10 @@ App 与 runner 之间走 iCTRL 协议 v1：首次在本机回环上 `plain:true`
 
 ### P1
 
-- **语音输入最小链路（已完成，iOS 自带语音识别为默认）**：主界面输入框旁麦克风按钮 → `VoiceRecorder` 录 AAC/m4a（44.1 kHz 单声道）→ `RoutingASRClient` 按设置里的识别方式分派：默认 `SystemSpeechASRClient`（iOS 自带 Speech 框架 `SFSpeechRecognizer`，设备端可用时离线识别，否则由系统回退到 Apple 服务器识别；无需 Base URL / API Key），也可切换为 `OpenAICompatibleASRClient` 调 `/audio/transcriptions`。识别文本追加到任务输入框；录音前自动暂停静音保活、结束后按开关恢复；失败以顶部横幅可见提示。
+- **语音输入（已完成，iOS 自带实时监听为默认）**：
+  - **实时监听（`ASRSettings.provider == .system`）**：`LiveSpeechRecognizer`（`AVAudioEngine` + `SFSpeechAudioBufferRecognitionRequest`，设备端可用时离线识别，否则系统回退 Apple 服务器）持续监听——中间结果实时替换填入任务输入框，检测到人声后连续静音 1.5 s 自动收尾为一句（`final`）并自动开始听下一句（单句 50 s 上限自动轮换）；说完只填入输入框，不会自动开始任务。启用「语音识别」后，App 启动/回前台/任务结束/清空会话时自动开始监听；App 退到后台或锁屏后仍继续监听（依赖 `UIBackgroundModes: audio` + 活跃录音音频会话，状态栏显示麦克风使用指示）；任务运行期间自动暂停监听，结束后恢复；点主界面麦克风可手动暂停/继续（暂停后不自动恢复）。
+  - **云端录音转写（`provider == .openAICompatible`）**：`VoiceRecorder` 录 AAC/m4a（44.1 kHz 单声道）→ `RoutingASRClient` → `OpenAICompatibleASRClient` 调 `/audio/transcriptions`，点一下开始、再点一下结束并转写。
+  - 两种方式都会在录音/监听前暂停静音保活、结束后按开关恢复；失败以顶部横幅可见提示。
 - **Live Activity / 灵动岛（未实现）**：未添加 Widget Extension target，`project.yml` 保持单 App target。
 
 ### 界面说明
@@ -126,7 +129,7 @@ App 只有两个界面（未随仓库附带截图）：
 - `Config/Info.plist` 声明 `UIBackgroundModes: [audio]`。
 - `SilentAudioKeeper`（`@MainActor @Observable`）：`AVAudioSession` 设为 `.playback` + `.mixWithOthers`（不抢占别的 App 音频、不接管 Now Playing），`AVAudioEngine` + `AVAudioPlayerNode` 循环调度 0.75 s 的全零 PCM buffer（单声道、跟随输出采样率、`player.volume = 0`，播完回调自动续播）。
 - 生命周期恢复：监听 `interruptionNotification`（打断结束后重新激活并重启）、`routeChangeNotification`（路由变化后重配重启）、`mediaServicesResetNotification`（丢弃旧引擎重建）；失败写入 `lastError` 并自动重试（重试延迟 0.6 s / 1.0 s），`stop()` 后不再重试；幂等。
-- 开关：设置页「静音音频后台保活」默认开启（`AppSettings.keepAliveEnabled = true`）；开启时开始任务/切后台自动确保运行，关闭后任务终态停止；语音录音期间临时暂停，转写结束后恢复；设置页可手动「测试开启/停止」并查看运行状态与错误。
+- 开关：设置页「静音音频后台保活」默认开启（`AppSettings.keepAliveEnabled = true`）；开启时开始任务/切后台自动确保运行，关闭后任务终态停止；语音录音/实时监听期间临时暂停，结束后恢复（实时监听本身依靠录音音频会话在后台继续识别，无需静音保活）；设置页可手动「测试开启/停止」并查看运行状态与错误。
 
 ### 2.5 液态玻璃界面
 
@@ -155,7 +158,7 @@ ios/
 │   │   └── ViewModels/                 AppModel（@Observable 全局状态与动作）
 │   ├── Domain/
 │   │   ├── Models/                     ActionCommand、ScreenSnapshot、ChatMessage、ReflectionDecision、AppSettings、BrainModels、AutomationModels
-│   │   ├── Protocols/                  LlmService、ASRService、ScreenshotSource、AutomationExecutor、SettingsRepository、ICTRLClientProtocol
+│   │   ├── Protocols/                  LlmService、ASRService、LiveSpeechRecognizing、ScreenshotSource、AutomationExecutor、SettingsRepository、ICTRLClientProtocol
 │   │   ├── Parsing/                    ActionParser / LineActionParser（动作 DSL 词法与流式按行解析）
 │   │   ├── Memory/                     MobilePrompts（系统提示词）、ConversationMemory（多模态记忆与压缩）
 │   │   ├── Engine/                     SkydiveBrain（FAST_ACTION / SLOW_REFLECT 闭环状态机）
@@ -164,22 +167,22 @@ ios/
 │   │   ├── ICTRL/                      SecureEnvelope（v1 信封）、ICTRLTokenStore（Keychain）、ICTRLClient（whoami/pair/rpc）
 │   │   ├── Executors/                  ICTRLExecutorBridge（截图源 + 动作执行器 + 坐标换算）
 │   │   ├── LLM/                        OpenAICompatibleClient（SSE 流式 / reflect）、LlmError
-│   │   ├── ASR/                        SystemSpeechASRClient（iOS 自带 Speech）、OpenAICompatibleASRClient（multipart 转写）、RoutingASRClient（按 provider 分派）、ASRError
+│   │   ├── ASR/                        LiveSpeechRecognizer（实时持续监听）、SystemSpeechASRClient（单次文件转写）、OpenAICompatibleASRClient（multipart 转写）、RoutingASRClient（按 provider 分派）、ASRError
 │   │   ├── Storage/                    KeychainSettingsStore（设置持久化）
 │   │   └── Audio/                      SilentAudioKeeper（后台保活）、VoiceRecorder（语音输入录音）
 │   └── Resources/Assets.xcassets/      App 图标与强调色
 └── MiniSkydiveIOSTests/
     ├── DomainTests/                    ActionParser、ConversationMemory、CrosshairRenderer、ReflectionDecision、SkydiveBrain、ASRSettings
     ├── ICTRLTests/                     SecureEnvelopeVector（Python 交叉向量）、ICTRLClient、ICTRLExecutorBridge
-    ├── LLMTests/                       LlmClientStream、LlmClientReflect、ASRClient、SystemSpeechASRClient、URLResolution、SettingsStore
-    └── AppTests/                       AppModelStatus、AppModelTask、AppModelVoice、SilentAudioKeeper
+    ├── LLMTests/                       LlmClientStream、LlmClientReflect、ASRClient、SystemSpeechASRClient、LiveSpeechRecognizer、URLResolution、SettingsStore
+    └── AppTests/                       AppModelStatus、AppModelTask、AppModelVoice、AppModelLiveVoice、SilentAudioKeeper
 ```
 
 ## 4. 扩展点
 
 - **新增执行器 / 截图源**：在 `Infrastructure/` 下实现 `ScreenshotSource`（`captureScreenshot() async throws -> ScreenSnapshot`）与/或 `AutomationExecutor`（`execute(_:snapshot:) async throws -> ActionOutcome`），然后在 `AppContainer.init` 传入（或替换默认的 `ICTRLExecutorBridge`）。不支持的动作请返回 `.unsupported`/`.ignored`，只有真实失败才抛错。`AppContainer` 的 `baseURLProvider` 实时读取 `SettingsBox`，设置页改地址无需重建。
 - **新增 LLM 服务**：实现 `LlmService`（`streamFastAction` 返回 `AsyncThrowingStream<String, Error>`、`reflect` 返回 `ReflectionDecision`、`cancelActiveCall()` 可取消在途请求），在 `AppContainer` 的 `llm:` 参数替换。
-- **新增 ASR 服务**：实现 `ASRService`（`transcribe(audio:filename:settings:) async throws -> String`），在 `AppContainer` 的 `asr:` 参数替换（默认 `RoutingASRClient`，按 `ASRSettings.provider` 在 iOS 自带与 OpenAI 兼容之间分派）。
+- **新增 ASR 服务**：一次性的文件转写实现 `ASRService`（`transcribe(audio:filename:settings:) async throws -> String`），在 `AppContainer` 的 `asr:` 参数替换（默认 `RoutingASRClient`，按 `ASRSettings.provider` 在 iOS 自带与 OpenAI 兼容之间分派）；实时流式监听实现 `LiveSpeechRecognizing`（`start(language:onEvent:)` / `finish()` / `cancel()`，事件 `partial/final/failed/ended`），在 `AppContainer` 的 `liveSpeech:` 参数替换（默认 `LiveSpeechRecognizer`）。
 - **新增设置项**：在 `Domain/Models/AppSettings.swift` 增加字段（`Codable` 需用 `decodeIfPresent` + 默认值兼容旧数据），在 `AppModel.saveSettings` 做清洗/钳制，在 `SettingsScreen` 增加对应玻璃卡片组；如需在主界面展示，在 `AppModel` 增加计算属性。
 - **未来扩展方向**：
   - iOS 26+ 新 Speech API（`SpeechAnalyzer` / `SpeechTranscriber`）：可在 `SystemSpeechASRClient` 内用 `if #available(iOS 26.0, *)` 分支替换 `SFSpeechRecognizer`，其余调用方不变；离线本地 ASR（SenseVoice / sherpa-onnx）同样只需新增 `ASRService` 实现并在路由中接入。
@@ -252,7 +255,7 @@ xcodebuild -project ios/MiniSkydiveIOS.xcodeproj -scheme MiniSkydiveIOS \
 |---|---|---|
 | 工程可复现 | `xcodegen generate --spec ios/project.yml --project ios` | 成功生成 `ios/MiniSkydiveIOS.xcodeproj`，工程文件内无绝对路径/用户名，无 `xcuserdata`/`DerivedData`/`.xcresult` 产物 |
 | 干净构建 | `xcodebuild ... -derivedDataPath /tmp/dd-final clean build` | `** BUILD SUCCEEDED **` |
-| 全量单元测试 | `xcodebuild ... -derivedDataPath /tmp/dd-final test` | `Executed 280 tests, with 0 failures (0 unexpected)`，`** TEST SUCCEEDED **`，无跳过测试 |
+| 全量单元测试 | `xcodebuild ... -derivedDataPath /tmp/dd-final test` | `Executed 296 tests, with 0 failures (0 unexpected)`，`** TEST SUCCEEDED **`，无跳过测试 |
 | 构建产物 Info.plist | `plutil -p …/MiniSkydiveIOS.app/Info.plist` | `CFBundleIdentifier = ai.miniskydive.ios`、`MinimumOSVersion = 17.4`、`CFBundleDisplayName = MiniSkydive`、`UIBackgroundModes = [audio]`、`NSMicrophoneUsageDescription` 与 `NSSpeechRecognitionUsageDescription` 存在、`NSAppTransportSecurity` 含 `NSAllowsLocalNetworking = true` 及 `127.0.0.1`/`localhost` 的 `NSExceptionAllowsInsecureHTTPLoads = true` |
 | Domain 依赖边界 | `grep -rhn "^import " ios/MiniSkydiveIOS/Domain \| sort -u` | 仅 `CoreGraphics`、`Foundation`、`ImageIO` |
 | Liquid Glass 守卫 | `grep -rn "if #available(iOS 26" ios/MiniSkydiveIOS` + `grep -rn "glassEffect" …` | 3 处 `if #available(iOS 26.0, *)` 守卫；`glassEffect` 用于卡片/胶囊，`GlassEffectContainer` 用于控件组 |
@@ -261,14 +264,14 @@ xcodebuild -project ios/MiniSkydiveIOS.xcodeproj -scheme MiniSkydiveIOS \
 | 无第三方依赖 | 查找 `Package.swift` / `Package.resolved` / SPM 配置 | 无 |
 | 主界面可渲染（可选） | `xcrun simctl install/launch` + `xcrun simctl io … screenshot` | App 正常启动渲染主界面（标题栏、iCTRL「未启动」状态卡、实时画面空态、字幕条、步骤记录空态、底部输入栏与麦克风/开始任务按钮）；模拟器上连接 `127.0.0.1:8200` 显示 runner 未启动 |
 
-测试类明细（共 19 个测试类 / 280 个用例，全部通过）：
+测试类明细（共 21 个测试类 / 296 个用例，全部通过）：
 
 | 目录 | 测试类（用例数） | 小计 |
 |---|---|---|
 | `DomainTests` | `ASRSettingsTests` (5)、`ActionParserTests` (32)、`ConversationMemoryTests` (9)、`CrosshairRendererTests` (3)、`ReflectionDecisionTests` (8)、`SkydiveBrainTests` (20) | 77 |
 | `ICTRLTests` | `ICTRLClientTests` (43)、`ICTRLExecutorBridgeTests` (37)、`SecureEnvelopeVectorTests` (14) | 94 |
-| `LLMTests` | `ASRClientTests` (9)、`LlmClientReflectTests` (9)、`LlmClientStreamTests` (15)、`SettingsStoreTests` (6)、`SystemSpeechASRClientTests` (6)、`URLResolutionTests` (11) | 56 |
-| `AppTests` | `AppModelStatusTests` (18)、`AppModelTaskTests` (12)、`AppModelVoiceTests` (13)、`SilentAudioKeeperTests` (10) | 53 |
+| `LLMTests` | `ASRClientTests` (9)、`LiveSpeechRecognizerTests` (5)、`LlmClientReflectTests` (9)、`LlmClientStreamTests` (15)、`SettingsStoreTests` (6)、`SystemSpeechASRClientTests` (6)、`URLResolutionTests` (11) | 61 |
+| `AppTests` | `AppModelLiveVoiceTests` (11)、`AppModelStatusTests` (18)、`AppModelTaskTests` (12)、`AppModelVoiceTests` (13)、`SilentAudioKeeperTests` (10) | 64 |
 
 > 单元测试全部在模拟器上以 mock / fake / `URLProtocol` / 内存存储运行，不访问真实网络与真实设备。测试日志里 `CVPixelBufferCreate returned err -6680` 是模拟器上 CoreGraphics/ImageIO 处理测试用小图（如 `CrosshairRendererTests`、`SkydiveBrainTests`）时的系统日志，不影响测试结果；`Metadata extraction skipped, no AppIntents.framework dependency found` 为无 AppIntents 依赖的常规警告。
 
@@ -326,7 +329,7 @@ xcodebuild -project ios/MiniSkydiveIOS.xcodeproj -scheme MiniSkydiveIOS \
 
 ### 6.6 配置语音输入（P1，可选）
 
-设置 →「语音识别（ASR）」：打开「启用语音识别」。识别方式默认「iOS 自带（设备端）」，无需 Base URL / API Key：首次使用会由系统申请语音识别与麦克风权限；Language 填 `zh-CN`、`en-US` 等（留空默认 `zh-CN`；`zh` 会自动补全为 `zh-CN`）。偏好设备端识别（`requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition`），当前语言不支持设备端时由系统回退到 Apple 服务器识别。需要云端服务时切到「OpenAI 兼容服务」，填写 Base URL（同上自动补 `/audio/transcriptions` 规则，默认 `https://api.openai.com/v1`）、Model（默认 `whisper-1`）、API Key、Language（默认 `zh`）。启用后主界面输入框右侧出现麦克风按钮：点一下开始录音，再点一下结束并转写，识别文本追加到输入框；失败会在顶部横幅显示原因。
+设置 →「语音识别（ASR）」：打开「启用语音识别」。识别方式默认「iOS 自带（设备端）」，无需 Base URL / API Key：首次使用会由系统申请语音识别与麦克风权限；Language 填 `zh-CN`、`en-US` 等（留空默认 `zh-CN`；`zh` 会自动补全为 `zh-CN`）。偏好设备端识别（`requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition`），当前语言不支持设备端时由系统回退到 Apple 服务器识别。启用后主界面会自动进入**持续实时监听**：说话时中间结果实时填入任务输入框，停顿约 1.5 秒自动收尾为一句并继续听下一句；说完只填入输入框，不会自动开始任务（需点「开始任务」）。App 退到后台或锁屏后仍会继续监听（系统状态栏显示麦克风使用指示、耗电增加）；任务运行期间暂自动暂停监听，结束后恢复；点主界面麦克风可手动暂停/继续。需要云端服务时切到「OpenAI 兼容服务」，填写 Base URL（同上自动补 `/audio/transcriptions` 规则，默认 `https://api.openai.com/v1`）、Model（默认 `whisper-1`）、API Key、Language（默认 `zh`）；该模式不支持实时流式，点麦克风开始录音、再点一下结束并转写。失败会在顶部横幅显示原因。
 
 ## 7. 已知限制与未验证项
 
@@ -334,7 +337,7 @@ xcodebuild -project ios/MiniSkydiveIOS.xcodeproj -scheme MiniSkydiveIOS \
 
 1. **SideStore 侧载与 DDI 重挂未验证**：真机 runner 走的是 Xcode `build-for-testing` / `test-without-building` + USB 路线（已跑通）；SideStore 免费签名（含 `.xctest` 相关开放 issue #16/#19）、LocalDevVPN/Clash Mi 回环、重启后重挂 DDI 的实际成功率未验证。
 2. **后台保活长时间稳定性未验证**：`SilentAudioKeeper` 的状态机与恢复逻辑有单元测试、模拟器上真引擎可启动不崩溃，但锁屏/低电量模式/内存压力/长时间后台（数十分钟至数小时）下能否持续保活未在真机验证；被系统挂起或终止属于预期风险。
-3. **iOS 自带语音识别细节未完全验证**：真机上已验证真实麦克风录音 → `SFSpeechRecognizer` 转写 → 填入输入框（用 Mac 朗读语音测试，识别文本基本正确但存在误识别）；是否走设备端（`supportsOnDeviceRecognition`）未从日志确认，设备端不支持语言回退 Apple 服务器的路径、新设备首次授权弹窗、以及 iOS 17.4–18 上的表现未逐一实测。
+3. **iOS 自带语音识别细节未完全验证**：真机已验证实时持续监听（中间结果实时填入、约 1.5 s 静音断句收尾、自动续听、多句追加）、App 退到后台（主屏幕）与锁屏状态下继续识别（用 Mac 朗读语音测试，识别文本存在误识别）；是否走设备端（`supportsOnDeviceRecognition`）未从日志确认，设备端不支持语言回退 Apple 服务器的路径、新设备首次授权弹窗、通话/Siri 打断与耳机插拔后的自动恢复、以及 iOS 17.4–18 上的表现未逐一实测。
 4. **旧系统回退玻璃材质未实测**：iOS 17.4–18.x 的 `.ultraThinMaterial` 回退路径仅经过编译期与代码路径校验；模拟器/真机运行时为 iOS 27.x，实际走的是 iOS 26+ 原生 `glassEffect`。
 5. **真机已跑通范围**：配对、截图、动作执行、慢校验与一条真实任务（“Open the Settings app”，模型 `deepseek-flash`）已跑通；锁屏/解锁、多轮复杂任务、语音 + 任务串联、中文键盘输入等场景仅做了部分覆盖。
 
@@ -347,8 +350,8 @@ xcodebuild -project ios/MiniSkydiveIOS.xcodeproj -scheme MiniSkydiveIOS \
 - **模拟器无法验证真实 runner**：模拟器上连接 `127.0.0.1:8200` 只会得到“未启动”提示，这是预期行为。
 - **iCTRL runner 依赖私有 XCTest/DDI 接口**：随 iOS 版本升级或新硬件形态可能失效，修复取决于上游或自行维护 fork。
 - **免费账号签名/续签运维风险**：7 天证书需定期刷新，过期后 runner 无法启动；免费账号侧载名额仅 3 个。
-- **模型费用与隐私**：任务文本与截图（JPEG）会发送到用户配置的模型服务；ASR 录音默认由 iOS 自带识别处理（设备端可用时离线，不可用时由系统回退到 Apple 服务器），切到 OpenAI 兼容服务时会发送到配置的 ASR 服务。
-- **iOS 自带语音识别限制**：`SFSpeechRecognizer` 单次请求适合短指令（约 1 分钟内），依赖系统语音资源与权限；不支持的 locale、被拒绝授权、无语音输入都会以中文错误显示在顶部横幅。
+- **模型费用与隐私**：任务文本与截图（JPEG）会发送到用户配置的模型服务；ASR 录音默认由 iOS 自带识别处理（设备端可用时离线，不可用时由系统回退到 Apple 服务器），切到 OpenAI 兼容服务时会发送到配置的 ASR 服务。实时监听开启期间麦克风持续处于使用状态（包括退到后台与锁屏），状态栏会显示麦克风使用指示。
+- **iOS 自带语音识别限制**：`SFSpeechRecognizer` 单次请求适合短指令（约 1 分钟内，达到 50 s 会自动收尾并续听），依赖系统语音资源与权限；断句基于简单音量阈值（约 −40 dBFS，静音 1.5 s），嘈杂环境可能延迟断句（由 50 s 上限兜底），说话太轻或离麦克风太远可能不被检测；不支持的 locale、被拒绝授权、无语音输入都会以中文错误显示在顶部横幅并暂停自动监听（点麦克风或重存设置后重试）。实时监听期间会持续耗电；任务运行时会暂停监听并在结束后恢复；说完只填入输入框，不会自动开始任务；长时间后台监听仍受 iOS 系统调度影响，未做数小时稳定性验证。
 - **屏幕截图分辨率**：默认 `scale=2` 的 JPEG 截图，压缩与缩放可能影响小字识别；模型按截图实际像素坐标输出指令，执行桥负责换算。
 
 ## 8. 第三方声明与许可
