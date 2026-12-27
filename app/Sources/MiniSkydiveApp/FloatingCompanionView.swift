@@ -78,6 +78,7 @@ struct FloatingCompanionView: View {
     var onSizeChange: (CGSize) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
     @FocusState private var focusedField: Field?
     @State private var drawer: DrawerKind = .none
     @Namespace private var companionNamespace
@@ -92,6 +93,10 @@ struct FloatingCompanionView: View {
     private let barWidth: CGFloat = 560
     private var isExpanded: Bool { presentation.isExpanded }
     private var collapsedPanelWidth: CGFloat { FloatingCompanionLayout.collapsedWidth }
+    /// Keeps light text legible over the translucent Dock-like glass without making it opaque.
+    private var glassTextShadow: Color {
+        colorScheme == .dark ? Color.black.opacity(0.38) : Color.clear
+    }
 
     private var barMorphAnimation: Animation {
         .spring(
@@ -283,12 +288,14 @@ struct FloatingCompanionView: View {
                     Image(systemName: status.symbolName)
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(accent)
+                        .shadow(color: glassTextShadow, radius: 1.5, y: 0.5)
                         .contentTransition(.opacity)
                 }
             }
             Text(status.label)
                 .font(.system(size: 10, weight: .bold, design: .monospaced))
                 .foregroundStyle(accent)
+                .shadow(color: glassTextShadow, radius: 1.5, y: 0.5)
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -363,11 +370,13 @@ struct FloatingCompanionView: View {
                             Image(systemName: "mic.slash.fill")
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(Color.primary.opacity(0.82))
+                                .shadow(color: glassTextShadow, radius: 1.5, y: 0.5)
                         }
                     }
                     Text(info.label)
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .foregroundStyle(vm.liveEnabled ? info.color : Color.primary.opacity(0.78))
+                        .foregroundStyle(vm.liveEnabled ? info.color : Color.primary.opacity(0.86))
+                        .shadow(color: glassTextShadow, radius: 1.5, y: 0.5)
                         .lineLimit(1)
                         .frame(maxWidth: 116, alignment: .leading)
                         .fixedSize(horizontal: true, vertical: false)
@@ -383,20 +392,28 @@ struct FloatingCompanionView: View {
             .buttonStyle(.plain)
             .help(vm.liveEnabled ? "Click to pause 24/7 voice & vision (⌃Space)" : "Click to start 24/7 voice & vision (⌃Space)")
 
-            // Center: Direct inline prompt input
-            TextField(
-                "",
-                text: $vm.draftText,
-                prompt: Text(info.busy ? "Ask MiniSkydive…" : "Ask MiniSkydive, or just speak…")
-                    .foregroundColor(Color.primary.opacity(0.86))
-            )
-                .textFieldStyle(.plain)
-                .font(.system(size: 13.5, weight: .regular))
-                .foregroundStyle(.primary)
-                .focused($focusedField, equals: .prompt)
-                .onSubmit {
-                    if hasText { vm.submitDraft() }
+            // Center: Direct inline prompt input. The placeholder is our own overlay so its
+            // color stays identical whether the field is focused or not.
+            ZStack(alignment: .leading) {
+                if vm.draftText.isEmpty {
+                    Text(info.busy ? "Ask MiniSkydive…" : "Ask MiniSkydive, or just speak…")
+                        .font(.system(size: 13.5, weight: .regular))
+                        .foregroundStyle(Color.primary.opacity(0.92))
+                        .shadow(color: glassTextShadow, radius: 1.5, y: 0.5)
+                        .lineLimit(1)
+                        .allowsHitTesting(false)
                 }
+                TextField("", text: $vm.draftText)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 13.5, weight: .regular))
+                    .foregroundStyle(.primary)
+                    .shadow(color: glassTextShadow, radius: 1.5, y: 0.5)
+                    .focused($focusedField, equals: .prompt)
+                    .onSubmit {
+                        if hasText { vm.submitDraft() }
+                    }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             // Primary action: Stop (when running) OR Send (when text entered)
             if info.busy && !hasText {
@@ -460,7 +477,8 @@ struct FloatingCompanionView: View {
         Button(action: action) {
             Image(systemName: icon)
                 .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(active ? MSDesign.indigo : Color.primary.opacity(0.85))
+                .foregroundStyle(active ? MSDesign.indigo : Color.primary.opacity(0.92))
+                .shadow(color: glassTextShadow, radius: 1.5, y: 0.5)
                 .frame(width: 28, height: 28)
                 .background(Circle().fill(active ? MSDesign.indigo.opacity(0.14) : Color.clear))
         }

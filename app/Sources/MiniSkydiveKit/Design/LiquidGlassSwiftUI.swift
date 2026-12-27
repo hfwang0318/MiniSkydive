@@ -204,13 +204,13 @@ private struct LiquidGlassSpecularOverlay<S: InsettableShape>: ViewModifier {
                             startPoint: .top,
                             endPoint: .bottom
                         ),
-                        lineWidth: 1.2
+                        lineWidth: 0.7
                     )
                     .allowsHitTesting(false)
                 }
                 .overlay {
-                    shape.strokeBorder(Color(nsColor: LiquidGlassDesign.specularRimInner), lineWidth: 0.7)
-                        .padding(1.8)
+                    shape.strokeBorder(Color(nsColor: LiquidGlassDesign.specularRimInner), lineWidth: 0.5)
+                        .padding(1.5)
                         .allowsHitTesting(false)
                 }
         } else {

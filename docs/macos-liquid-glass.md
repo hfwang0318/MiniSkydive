@@ -79,12 +79,12 @@ surface
 ### 7. Look: legible contrast plus a real glass rim
 
 - In dark appearance, system `.regular` glass samples the backdrop: over a white window it turns very light and white text loses contrast. Measured on macOS 27: passing dark colors to `Glass.tint` (black / dark blue 0.4–0.8) barely darkens `.regular` glass.
-- Fix: layer an adaptive legibility scrim between the glass and the content (`LiquidGlassDesign.glassScrim`: black 42% in dark appearance, white 30% in light). The floating bar adds `Capsule().fill(glassScrimColor)` at the bottom of its `surface` ZStack; `liquidGlassSurface` overlays the same scrim inside its glass background. Blur/translucency remain, but white text keeps contrast over white windows and dark backdrops stay readable.
-- Text/icon contrast: dark-appearance `.secondary` (about 55% white) reads faint over glass, so the floating bar uses `Color.primary.opacity(0.82–0.86)`, raises divider opacity to 0.24, styles the `TextField` prompt explicitly, and brightens dark accents (emerald / amber / indigo / purple).
+- Fix: layer a light adaptive legibility scrim between the glass and the content (`LiquidGlassDesign.glassScrim`: black 22% in dark appearance, white 20% in light). The floating bar adds `Capsule().fill(glassScrimColor)` at the bottom of its `surface` ZStack; `liquidGlassSurface` overlays the same scrim inside its glass background. Blur/translucency remain, but white text keeps contrast over white windows and dark backdrops stay readable.
+- Text/icon contrast: dark-appearance `.secondary` (about 55% white) reads faint over glass, so the floating bar uses `Color.primary.opacity(0.86–0.92)`, raises divider opacity to 0.24, adds a low-opacity dark text shadow (`glassTextShadow`, 38% black in dark appearance) to white/accent text and icons, and brightens dark accents (emerald / amber / indigo / purple). The light scrim keeps the backdrop translucent (Dock-like) while the shadow keeps text readable. The prompt is a custom overlay shown while `vm.draftText.isEmpty`, avoiding the system placeholder dimming on focus so focused and unfocused colors match.
 - Overlay `liquidGlassSpecularRim(in: Capsule())` on the glass chain:
   - diagonal linear sheen (top highlight → clear middle → soft bottom reflection);
-  - bright top / bottom-return rim gradient (`strokeBorder`, 1.2pt);
-  - inner 0.7pt refraction hairline.
+  - subtle bright top / bottom-return rim gradient (`strokeBorder`, 0.7pt, lower opacity — avoid a heavy outline);
+  - inner 0.5pt refraction hairline at low opacity.
 - Keep all tokens in `LiquidGlassDesign` with light/dark adaptive colors. Set `shadow: nil` for the floating bar, cards, and drawers to avoid a rectangular shadow halo.
 
 ### 9. Collapsed reply card and hover hit region
@@ -117,4 +117,6 @@ surface
 | Content shifted/clipped as it fades in | Animation attached to content child also drives its layout | Use `.transition(.asymmetric(...))` for opacity only |
 | Content clipped mid-collapse / window shrinks too early | `GeometryReader` reports interpolated widths during morph | Filter resizes by target state width; shrink window after morph |
 | Expands then collapses by itself | Spurious `mouseExited` from window resizing | Re-validate real pointer position on every hover event |
-| Faint text on white background | System glass samples white backdrop; `Glass.tint` cannot darken it | `glassScrim` legibility layer over glass, higher text/icon contrast, brighter accents, specular rim |
+| Faint text on white background | System glass samples white backdrop; `Glass.tint` cannot darken it | Light `glassScrim` + higher text/icon contrast + text shadow + brighter accents + subtle specular rim |
+| Glass looks too heavy / background not translucent | scrim too strong and rim too thick | 22% scrim, 0.7pt low-opacity rim, rely on text shadow for readability |
+| Focused/unfocused text color differs | System TextField placeholder dims on focus | Custom empty-state placeholder overlay with fixed color/shadow |

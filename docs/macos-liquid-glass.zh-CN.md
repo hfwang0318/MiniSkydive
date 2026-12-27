@@ -79,12 +79,12 @@ surface
 ### 7. 玻璃观感：可读性对比度 + 液态玻璃质感
 
 - 系统深色外观下 `.regular` 玻璃会采样背后内容：放在白色窗口上会变得很亮，白色文字对比度不足；实测 `Glass.tint` 传入深色（黑 / 深蓝黑 0.4–0.8）几乎无法压暗系统 `.regular` 玻璃。
-- 解决办法是在玻璃层之上、内容之下叠加一层自适应可读性 scrim（`LiquidGlassDesign.glassScrim`：深色外观黑色 42%，浅色外观白色 30%）。悬浮栏在 `surface` ZStack 最底层放 `Capsule().fill(glassScrimColor)`，`liquidGlassSurface` 在玻璃 background 内 overlay 同色 scrim；这样保留模糊与透射，但白底上文字对比度稳定，深色桌面也不会过曝。
-- 文字/图标对比度：深色外观下 `.secondary`（约 55% 白）在玻璃上偏淡，悬浮栏内改为 `Color.primary.opacity(0.82–0.86)`，分隔线提高到 0.24，`TextField` 用带颜色的 `prompt` 文本；同时提亮深色外观下的 Accent 色（emerald / amber / indigo / purple）。
+- 解决办法是在玻璃层之上、内容之下叠加一层轻量自适应可读性 scrim（`LiquidGlassDesign.glassScrim`：深色外观黑色 22%，浅色外观白色 20%）。悬浮栏在 `surface` ZStack 最底层放 `Capsule().fill(glassScrimColor)`，`liquidGlassSurface` 在玻璃 background 内 overlay 同色 scrim；这样保留模糊与透射，但白底上文字对比度稳定，深色桌面也不会过曝。
+- 文字/图标对比度：深色外观下 `.secondary`（约 55% 白）在玻璃上偏淡，悬浮栏内改为 `Color.primary.opacity(0.86–0.92)`，分隔线提高到 0.24，并给白色/强调色文字图标加一层低透明度黑色文字阴影（`glassTextShadow`，深色外观 38%）——这样 scrim 可以保持很轻（背景更通透、接近 Dock），文字仍清晰。输入框占位文字改为自绘 overlay（`vm.draftText.isEmpty` 时显示），避免系统 placeholder 在获焦时变暗，保证获焦/失焦颜色一致。同时提亮深色外观下的 Accent 色（emerald / amber / indigo / purple）。
 - 在玻璃链路上用 `liquidGlassSpecularRim(in: Capsule())` 叠加：
   - 斜向 linear sheen（顶部高光 → 中段透明 → 底部柔和反射）；
-  - 顶部亮、底部回光的亮边渐变（`strokeBorder`，1.2pt）；
-  - 内侧 0.7pt 折射细线。
+  - 顶部亮、底部回光的细亮边渐变（`strokeBorder`，0.7pt，较低不透明度，避免厚重描边）；
+  - 内侧 0.5pt 细折射线（低不透明度）。
 - 所有令牌放在 `LiquidGlassDesign`，深浅外观自适应；悬浮栏、卡片、抽屉全部 `shadow: nil`，避免出现矩形阴影光晕。
 
 ### 9. 收起态的回复卡片与展开触发区域
@@ -117,4 +117,6 @@ surface
 | 内容淡入时偏移/被裁 | 动画挂在内容子视图上，连带驱动布局 | 用 `.transition(.asymmetric(...))` 单独动画透明度 |
 | 收起中途内容被切/窗口过早变小 | 形变期间 `GeometryReader` 报告中间宽度触发缩窗 | 按当前状态目标宽度过滤 resize；延迟到动画后收缩窗口 |
 | 展开后自动收回 | 窗口缩放产生虚假 `mouseExited` | 所有 hover 事件统一按真实指针位置重新校验 |
-| 白底文字看不清 / 对比度低 | 系统玻璃采样白底变亮，`Glass.tint` 无法压暗 | 玻璃上叠 `glassScrim` 可读性 scrim + 提高文字/图标不透明度 + 提亮强调色 + specular 亮边 |
+| 白底文字看不清 / 对比度低 | 系统玻璃采样白底变亮，`Glass.tint` 无法压暗 | 轻度 `glassScrim` + 提高文字/图标不透明度 + 文字阴影 + 提亮强调色 + 细 specular 亮边 |
+| 玻璃过于厚重、背景不通透 | scrim 过重 + 亮边过粗 | scrim 降到 22%，亮边 0.7pt 且降低不透明度，靠文字阴影保证可读性 |
+| 获焦/失焦文字颜色不一致 | 系统 TextField placeholder 获焦后会变暗 | 自绘空态占位 Text overlay，固定颜色与阴影 |
