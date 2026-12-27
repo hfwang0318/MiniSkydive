@@ -72,18 +72,77 @@ struct MSSecondaryButtonStyle: ButtonStyle {
 
 struct FloatingCompanionView: View {
     @ObservedObject var vm: MiniSkydiveViewModel
+    @ObservedObject var presentation: FloatingBarPresentation
     var openSettings: () -> Void
     var openHistory: () -> Void
-    var onHeightChange: (CGFloat) -> Void
+    var onSizeChange: (CGSize) -> Void
 
-    @FocusState private var inputFocused: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @FocusState private var focusedField: Field?
     @State private var drawer: DrawerKind = .none
 
     enum DrawerKind { case none, ink, api, activity }
+    enum Field: Hashable {
+        case prompt
+        case llmURL, llmModel, llmKey
+        case asrURL, asrModel, asrKey
+    }
 
     private let barWidth: CGFloat = 560
+    private var isExpanded: Bool { presentation.isExpanded }
+    private var expandedPanelWidth: CGFloat { FloatingCompanionLayout.expandedWidth }
+    private var collapsedPanelWidth: CGFloat { FloatingCompanionLayout.collapsedWidth }
 
     var body: some View {
+        panelContent
+            .frame(width: isExpanded ? expandedPanelWidth : collapsedPanelWidth)
+            .fixedSize(horizontal: false, vertical: true)
+            .background(
+                GeometryReader { geo in
+                    Color.clear
+                        .onAppear { onSizeChange(geo.size) }
+                        .onChange(of: geo.size) { size in onSizeChange(size) }
+                }
+            )
+            // Keep the content bottom-centered while AppKit animates the panel frame between the
+            // compact capsule and the full-width bar.
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+            .onChange(of: focusedField) { field in
+                presentation.setInputFocused(field != nil)
+            }
+            .onChange(of: isExpanded) { expanded in
+                if !expanded { focusedField = nil }
+            }
+            .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86), value: isExpanded)
+            .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.86), value: drawer)
+            .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.86), value: vm.bubble?.id)
+    }
+
+    @ViewBuilder
+    private var panelContent: some View {
+        ZStack(alignment: .bottom) {
+            if isExpanded {
+                expandedLayout
+                    .transition(expandedTransition)
+            } else {
+                collapsedCapsule
+                    .padding(.bottom, FloatingCompanionLayout.collapsedBottomInset)
+                    .transition(collapsedTransition)
+            }
+        }
+    }
+
+    private var expandedTransition: AnyTransition {
+        reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.97, anchor: .bottom))
+    }
+
+    private var collapsedTransition: AnyTransition {
+        .opacity
+    }
+
+    // MARK: - Expanded Layout (full floating bar + drawers + cards)
+
+    private var expandedLayout: some View {
         VStack(alignment: .center, spacing: 10) {
             if let note = vm.connectionNote, vm.connection != .connected {
                 connectionStrip(note)
@@ -116,54 +175,84 @@ struct FloatingCompanionView: View {
         }
         .padding(.horizontal, 18)
         .padding(.top, 14)
-        .padding(.bottom, 16)
-        .frame(width: barWidth + 36)
+        .padding(.bottom, FloatingCompanionLayout.expandedBottomInset)
+        .frame(width: expandedPanelWidth)
         .fixedSize(horizontal: false, vertical: true)
-        .background(
-            GeometryReader { geo in
-                Color.clear
-                    .onAppear { onHeightChange(geo.size.height) }
-                    .onChange(of: geo.size.height) { h in onHeightChange(h) }
+    }
+
+    // MARK: - Collapsed Status Capsule
+
+    private var collapsedCapsule: some View {
+        let status = companionStatus
+        let accent = toneColor(status.tone)
+        return HStack(spacing: 7) {
+            ZStack {
+                Circle()
+                    .fill(accent.opacity(0.16))
+                    .frame(width: 26, height: 26)
+                if vm.liveEnabled && vm.isSpeaking {
+                    BarWaveform(speaking: true, level: Double(vm.micLevel), color: accent)
+                } else {
+                    Image(systemName: status.symbolName)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(accent)
+                        .contentTransition(.opacity)
+                }
             }
+            Text(status.label)
+                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                .foregroundStyle(accent)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentTransition(.opacity)
+        }
+        .padding(.leading, 6)
+        .padding(.trailing, 12)
+        .frame(width: collapsedPanelWidth, height: FloatingCompanionLayout.capsuleHeight)
+        .liquidGlassCapsule(
+            style: .regular,
+            tint: LiquidGlassDesign.tintColor,
+            showsHighlight: true,
+            shadow: LiquidGlassDesign.Shadow.floating
         )
-        .animation(.spring(response: 0.24, dampingFraction: 0.86), value: drawer)
-        .animation(.spring(response: 0.24, dampingFraction: 0.86), value: vm.bubble?.id)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("MiniSkydive, \(status.label)")
+        .accessibilityHint("Hover to expand the companion bar")
+        .accessibilityAction(named: "Expand") {
+            presentation.expandManually()
+        }
+        .help("MiniSkydive · \(status.label) — hover to expand")
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.2), value: status)
     }
 
     // MARK: - Phase Badge Info
 
-    private var phaseDisplay: (label: String, color: Color, busy: Bool) {
-        switch vm.connection {
-        case .offline: return ("OFFLINE", .secondary, false)
-        case .connecting: return ("SYNC", MSDesign.amber, false)
-        case .unreachable: return ("RETRY", MSDesign.rose, false)
-        case .connected:
-            if vm.isSpeaking {
-                return ("HEARING", MSDesign.sky, false)
-            }
-            let busy = vm.activeTask != nil || vm.phase == .working
-            let word = vm.phaseLabel.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !vm.liveEnabled && !busy {
-                return ("PAUSED", MSDesign.amber, false)
-            }
-            let lower = word.lowercased()
-            if lower.contains("plan") || lower.contains("think") {
-                return (word.uppercased(), MSDesign.indigo, true)
-            }
-            if lower.contains("search") || lower.contains("recall") {
-                return (word.uppercased(), MSDesign.sky, true)
-            }
-            if lower.contains("tool") || lower.contains("bash") {
-                return (word.uppercased(), MSDesign.amber, true)
-            }
-            if lower.contains("action") || busy {
-                return ((word.isEmpty ? "ACTION" : word.uppercased()), MSDesign.sky, true)
-            }
-            if !word.isEmpty && vm.phase == .listening {
-                return ("LISTENING", MSDesign.emerald, false)
-            }
-            return vm.liveEnabled ? ("LIVE", MSDesign.emerald, false) : ("PAUSED", MSDesign.amber, false)
+    private var companionStatus: FloatingCompanionStatus {
+        FloatingCompanionStatus.resolve(
+            connection: vm.connection,
+            isSpeaking: vm.isSpeaking,
+            liveEnabled: vm.liveEnabled,
+            phase: vm.phase,
+            phaseLabel: vm.phaseLabel,
+            hasActiveTask: vm.activeTask != nil
+        )
+    }
+
+    private func toneColor(_ tone: FloatingCompanionStatus.Tone) -> Color {
+        switch tone {
+        case .neutral: return .secondary
+        case .amber: return MSDesign.amber
+        case .rose: return MSDesign.rose
+        case .sky: return MSDesign.sky
+        case .indigo: return MSDesign.indigo
+        case .emerald: return MSDesign.emerald
         }
+    }
+
+    private var phaseDisplay: (label: String, color: Color, busy: Bool) {
+        let status = companionStatus
+        return (status.label, toneColor(status.tone), status.busy)
     }
 
     // MARK: - Main Slim 52pt Floating Bar
@@ -218,7 +307,7 @@ struct FloatingCompanionView: View {
                 .textFieldStyle(.plain)
                 .font(.system(size: 13.5, weight: .regular))
                 .foregroundStyle(.primary)
-                .focused($inputFocused)
+                .focused($focusedField, equals: .prompt)
                 .onSubmit {
                     if hasText { vm.submitDraft() }
                 }
@@ -538,12 +627,14 @@ struct FloatingCompanionView: View {
                     TextField("https://api.example.com/v1", text: $vm.llmBaseURL)
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 11.5, design: .monospaced))
+                        .focused($focusedField, equals: .llmURL)
                 }
                 GridRow {
                     Text("Model").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
                     TextField("your-vision-model", text: $vm.llmModel)
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 11.5, design: .monospaced))
+                        .focused($focusedField, equals: .llmModel)
                 }
                 GridRow {
                     Text("LLM Key").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
@@ -551,6 +642,7 @@ struct FloatingCompanionView: View {
                         SecureField(vm.hasSavedLLMToken ? "Saved (enter to replace)" : "sk-...", text: $vm.llmTokenInput)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 11.5, design: .monospaced))
+                            .focused($focusedField, equals: .llmKey)
                         if vm.hasSavedLLMToken {
                             Image(systemName: "checkmark.circle.fill")
                                 .font(.system(size: 11))
@@ -597,12 +689,14 @@ struct FloatingCompanionView: View {
                         TextField("https://api.siliconflow.cn/v1/audio/transcriptions", text: $vm.asrEndpoint)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 11.5, design: .monospaced))
+                            .focused($focusedField, equals: .asrURL)
                     }
                     GridRow {
                         Text("ASR Model").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
                         TextField("FunAudioLLM/SenseVoiceSmall", text: $vm.asrModel)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 11.5, design: .monospaced))
+                            .focused($focusedField, equals: .asrModel)
                     }
                     GridRow {
                         Text("ASR Key").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
@@ -610,6 +704,7 @@ struct FloatingCompanionView: View {
                             SecureField(vm.hasSavedASRToken ? "Saved (enter to replace)" : "sk-...", text: $vm.asrTokenInput)
                                 .textFieldStyle(.roundedBorder)
                                 .font(.system(size: 11.5, design: .monospaced))
+                                .focused($focusedField, equals: .asrKey)
                             if vm.hasSavedASRToken {
                                 Image(systemName: "checkmark.circle.fill")
                                     .font(.system(size: 11))

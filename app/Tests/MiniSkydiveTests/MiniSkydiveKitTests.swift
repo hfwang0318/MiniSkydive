@@ -283,4 +283,124 @@ struct MiniSkydiveKitTests {
         engine.stop()
         #expect(engine.isRunning == false)
     }
+
+    @Test("Collapsed companion status maps connection, voice and agent phases to label, icon and tone")
+    func companionStatusResolution() {
+        func status(
+            connection: ConnectionStatus = .connected,
+            speaking: Bool = false,
+            live: Bool = true,
+            phase: AgentPhase = .listening,
+            label: String = "Listening",
+            activeTask: Bool = false
+        ) -> FloatingCompanionStatus {
+            FloatingCompanionStatus.resolve(
+                connection: connection,
+                isSpeaking: speaking,
+                liveEnabled: live,
+                phase: phase,
+                phaseLabel: label,
+                hasActiveTask: activeTask
+            )
+        }
+
+        let offline = status(connection: .offline)
+        #expect(offline.label == "OFFLINE")
+        #expect(offline.tone == .neutral)
+        #expect(offline.symbolName.isEmpty == false)
+
+        #expect(status(connection: .connecting).label == "SYNC")
+        #expect(status(connection: .connecting).tone == .amber)
+        #expect(status(connection: .unreachable).label == "RETRY")
+        #expect(status(connection: .unreachable).tone == .rose)
+
+        let hearing = status(speaking: true, phase: .listening, label: "Listening")
+        #expect(hearing.label == "HEARING")
+        #expect(hearing.tone == .sky)
+        #expect(hearing.busy == false)
+
+        let paused = status(live: false, phase: .idle, label: "Idle")
+        #expect(paused.label == "PAUSED")
+        #expect(paused.tone == .amber)
+        #expect(paused.busy == false)
+
+        let planning = status(phase: .working, label: "Planning")
+        #expect(planning.label == "PLANNING")
+        #expect(planning.tone == .indigo)
+        #expect(planning.busy)
+
+        let thinking = status(phase: .working, label: "Thinking")
+        #expect(thinking.label == "THINKING")
+        #expect(thinking.tone == .indigo)
+        #expect(thinking.busy)
+
+        let search = status(phase: .working, label: "Search")
+        #expect(search.label == "SEARCH")
+        #expect(search.tone == .sky)
+        #expect(search.busy)
+
+        let tool = status(phase: .working, label: "Tool")
+        #expect(tool.label == "TOOL")
+        #expect(tool.tone == .amber)
+        #expect(tool.busy)
+
+        let action = status(phase: .working, label: "Action")
+        #expect(action.label == "ACTION")
+        #expect(action.tone == .sky)
+        #expect(action.busy)
+
+        let busyFallback = status(phase: .idle, label: "", activeTask: true)
+        #expect(busyFallback.label == "ACTION")
+        #expect(busyFallback.tone == .sky)
+        #expect(busyFallback.busy)
+
+        let listening = status(phase: .listening, label: "Listening")
+        #expect(listening.label == "LISTENING")
+        #expect(listening.tone == .emerald)
+        #expect(listening.busy == false)
+
+        let live = status(phase: .idle, label: "Idle")
+        #expect(live.label == "LIVE")
+        #expect(live.tone == .emerald)
+        #expect(live.busy == false)
+    }
+
+    @Test("Companion panel frame keeps bottom edge and center anchored across capsule/bar sizes")
+    func companionPanelFrameAnchoring() {
+        let expanded = CGRect(x: 100, y: 40, width: FloatingCompanionLayout.expandedWidth, height: 82)
+
+        let collapsed = FloatingCompanionLayout.panelFrame(
+            current: expanded,
+            contentSize: CGSize(width: FloatingCompanionLayout.collapsedWidth, height: FloatingCompanionLayout.collapsedHeight)
+        )
+        #expect(collapsed.width == FloatingCompanionLayout.collapsedWidth)
+        #expect(collapsed.height == FloatingCompanionLayout.collapsedHeight)
+        #expect(collapsed.midX == expanded.midX)
+        #expect(collapsed.minY == expanded.minY)
+
+        let reexpanded = FloatingCompanionLayout.panelFrame(
+            current: collapsed,
+            contentSize: CGSize(width: FloatingCompanionLayout.expandedWidth, height: 82.2)
+        )
+        #expect(reexpanded.width == FloatingCompanionLayout.expandedWidth)
+        #expect(reexpanded.height == 83)
+        #expect(reexpanded.midX == collapsed.midX)
+        #expect(reexpanded.minY == collapsed.minY)
+
+        let clamped = FloatingCompanionLayout.panelFrame(
+            current: restrictedFrame,
+            contentSize: CGSize(width: 900, height: 900)
+        )
+        #expect(clamped.width == FloatingCompanionLayout.expandedWidth)
+        #expect(clamped.height == FloatingCompanionLayout.maxPanelHeight)
+        #expect(clamped.midX == restrictedFrame.midX)
+
+        let tiny = FloatingCompanionLayout.panelSize(forContentSize: CGSize(width: 10, height: 10))
+        #expect(tiny.width == FloatingCompanionLayout.minPanelWidth)
+        #expect(tiny.height == FloatingCompanionLayout.minPanelHeight)
+    }
+
+    private var restrictedFrame: CGRect {
+        CGRect(x: 0, y: 0, width: 200, height: 100)
+    }
 }

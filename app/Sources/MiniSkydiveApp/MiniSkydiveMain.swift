@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import MiniSkydiveKit
+import QuartzCore
 import SwiftUI
 
 /// Borderless, draggable, non-activating floating NSPanel hosting the MiniSkydive Companion Bar.
@@ -27,12 +28,65 @@ final class FloatingBarPanel: NSPanel {
     }
 }
 
+/// Hosting view with an `.activeAlways` tracking area so the non-activating panel can react to
+/// pointer hover even while another application is active.
+final class HoverTrackingHostingView<Content: View>: NSHostingView<Content> {
+    var onHoverChange: ((Bool) -> Void)?
+    private var hoverTrackingArea: NSTrackingArea?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTrackingArea {
+            removeTrackingArea(hoverTrackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: .zero,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+        syncHoverState()
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        onHoverChange?(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        onHoverChange?(false)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        syncHoverState()
+    }
+
+    /// Re-checks the pointer location against the current panel bounds (used after show/resize).
+    func syncHoverState() {
+        guard let window, window.isVisible else {
+            onHoverChange?(false)
+            return
+        }
+        let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        onHoverChange?(bounds.contains(point))
+    }
+}
+
 @MainActor
 final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
     private let vm = MiniSkydiveViewModel()
+    private let barPresentation = FloatingBarPresentation()
     private var statusItem: NSStatusItem?
     private var statusMenu: NSMenu?
     private var floatingPanel: FloatingBarPanel?
+    private weak var hoverHost: HoverTrackingHostingView<FloatingCompanionView>?
+    private var lastAppliedBarExpanded: Bool?
+    private var isResizeAnimationInFlight = false
+    private var pendingResizeContentSize: CGSize?
     private var settingsWindow: NSWindow?
     private var historyWindow: NSWindow?
     private var editKeyMonitor: Any?
@@ -222,8 +276,8 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
     private func setupFloatingPanel() {
         let screen = NSScreen.main ?? NSScreen.screens.first
         let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let width: CGFloat = 596
-        let height: CGFloat = 86
+        let width = FloatingCompanionLayout.collapsedWidth
+        let height = FloatingCompanionLayout.collapsedHeight
         let origin = NSPoint(
             x: visible.midX - width / 2,
             y: visible.minY + 18
@@ -233,13 +287,17 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
 
         let contentView = FloatingCompanionView(
             vm: vm,
+            presentation: barPresentation,
             openSettings: { [weak self] in self?.openSettingsWindow() },
             openHistory: { [weak self] in self?.openHistoryWindow() },
-            onHeightChange: { [weak self] newHeight in
-                self?.resizeFloatingPanel(toHeight: newHeight)
+            onSizeChange: { [weak self] size in
+                self?.resizeFloatingPanel(toContentSize: size)
             }
         )
-        let hostView = NSHostingView(rootView: contentView)
+        let hostView = HoverTrackingHostingView(rootView: contentView)
+        hostView.onHoverChange = { [weak self] hovering in
+            self?.barPresentation.setHovering(hovering)
+        }
         hostView.frame = NSRect(origin: .zero, size: rect.size)
         hostView.autoresizingMask = [.width, .height]
         hostView.wantsLayer = true
@@ -248,25 +306,69 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
         panel.setFrame(rect, display: true)
         panel.orderFrontRegardless()
         self.floatingPanel = panel
+        self.hoverHost = hostView
+        DispatchQueue.main.async { [weak self] in
+            self?.hoverHost?.syncHoverState()
+        }
     }
 
-    private func resizeFloatingPanel(toHeight targetHeight: CGFloat) {
+    /// Resizes the panel from the measured SwiftUI content size, keeping the bottom edge and
+    /// horizontal center anchored. Expand/collapse transitions animate the window frame so the
+    /// compact capsule grows smoothly into the full bar; dynamic content changes follow instantly.
+    private func resizeFloatingPanel(toContentSize contentSize: CGSize) {
         guard let panel = floatingPanel else { return }
-        let clamped = max(82, min(680, ceil(targetHeight)))
-        var frame = panel.frame
-        let widthChanged = abs(frame.size.width - 596) > 1
-        guard widthChanged || abs(frame.size.height - clamped) > 1 else { return }
-        // Keep bottom edge anchored so drawers & reply cards grow upward
-        frame.size.width = 596
-        frame.size.height = clamped
-        panel.setFrame(frame, display: true, animate: false)
+        if isResizeAnimationInFlight {
+            pendingResizeContentSize = contentSize
+            return
+        }
+
+        let expanded = barPresentation.isExpanded
+        let presentationChanged = lastAppliedBarExpanded != nil && lastAppliedBarExpanded != expanded
+        lastAppliedBarExpanded = expanded
+
+        let targetFrame = FloatingCompanionLayout.panelFrame(current: panel.frame, contentSize: contentSize)
+        let currentFrame = panel.frame
+        guard abs(currentFrame.size.width - targetFrame.size.width) > 0.5
+            || abs(currentFrame.size.height - targetFrame.size.height) > 0.5
+            || abs(currentFrame.origin.x - targetFrame.origin.x) > 0.5 else { return }
+
+        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+        let shouldAnimate = presentationChanged
+            && !reduceMotion
+            && panel.isVisible
+            && NSEvent.pressedMouseButtons == 0
+
+        if shouldAnimate {
+            isResizeAnimationInFlight = true
+            NSAnimationContext.runAnimationGroup({ context in
+                context.duration = FloatingCompanionLayout.expandAnimationDuration
+                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                context.allowsImplicitAnimation = true
+                panel.animator().setFrame(targetFrame, display: true)
+            }, completionHandler: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.isResizeAnimationInFlight = false
+                    if let pending = self.pendingResizeContentSize {
+                        self.pendingResizeContentSize = nil
+                        self.resizeFloatingPanel(toContentSize: pending)
+                    }
+                }
+            })
+        } else {
+            panel.setFrame(targetFrame, display: true)
+        }
     }
 
     func showFloatingPanel(focus: Bool = false) {
         guard let panel = floatingPanel else { return }
         panel.orderFrontRegardless()
+        barPresentation.expandManually()
         if focus {
             panel.makeKey()
+        }
+        DispatchQueue.main.async { [weak self] in
+            self?.hoverHost?.syncHoverState()
         }
     }
 
@@ -274,6 +376,8 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
         guard let panel = floatingPanel else { return }
         if panel.isVisible {
             panel.orderOut(nil)
+            barPresentation.resetForHidden()
+            lastAppliedBarExpanded = false
         } else {
             showFloatingPanel(focus: focus)
         }
