@@ -80,6 +80,7 @@ struct FloatingCompanionView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @FocusState private var focusedField: Field?
     @State private var drawer: DrawerKind = .none
+    @Namespace private var companionNamespace
 
     enum DrawerKind { case none, ink, api, activity }
     enum Field: Hashable {
@@ -90,106 +91,170 @@ struct FloatingCompanionView: View {
 
     private let barWidth: CGFloat = 560
     private var isExpanded: Bool { presentation.isExpanded }
-    private var expandedPanelWidth: CGFloat { FloatingCompanionLayout.expandedWidth }
     private var collapsedPanelWidth: CGFloat { FloatingCompanionLayout.collapsedWidth }
 
+    private var barMorphAnimation: Animation {
+        .spring(
+            response: FloatingCompanionLayout.morphResponse,
+            dampingFraction: FloatingCompanionLayout.morphDampingFraction
+        )
+    }
+
     var body: some View {
-        panelContent
-            .frame(width: isExpanded ? expandedPanelWidth : collapsedPanelWidth)
-            .fixedSize(horizontal: false, vertical: true)
-            .background(
-                GeometryReader { geo in
-                    Color.clear
-                        .onAppear { onSizeChange(geo.size) }
-                        .onChange(of: geo.size) { size in onSizeChange(size) }
-                }
-            )
-            // Keep the content bottom-centered while AppKit animates the panel frame between the
-            // compact capsule and the full-width bar.
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
-            .onChange(of: focusedField) { field in
-                presentation.setInputFocused(field != nil)
+        VStack(alignment: .center, spacing: 10) {
+            if isExpanded && showsTopContent {
+                expandedTopContent
+                    .transition(reduceMotion ? .identity : .opacity.combined(with: .move(edge: .bottom)))
             }
-            .onChange(of: isExpanded) { expanded in
-                if !expanded { focusedField = nil }
+            morphingBar
+        }
+        .padding(.top, isExpanded ? 14 : 0)
+        .padding(.bottom, isExpanded ? FloatingCompanionLayout.expandedBottomInset : FloatingCompanionLayout.collapsedBottomInset)
+        // Fixed expanded-width layout box: the capsule / bar stays horizontally centered inside
+        // it while its own width animates, so the native glass morph grows symmetrically around
+        // the panel center even though the transparent NSWindow snaps to its new frame first.
+        .frame(width: FloatingCompanionLayout.expandedWidth)
+        .fixedSize(horizontal: false, vertical: true)
+        .background(
+            GeometryReader { geo in
+                let measured = CGSize(
+                    width: isExpanded ? FloatingCompanionLayout.expandedWidth : collapsedPanelWidth,
+                    height: geo.size.height
+                )
+                Color.clear
+                    .onAppear { onSizeChange(measured) }
+                    .onChange(of: measured) { size in onSizeChange(size) }
             }
-            .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.86), value: isExpanded)
-            .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.86), value: drawer)
-            .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.86), value: vm.bubble?.id)
+        )
+        .onChange(of: focusedField) { field in
+            presentation.setInputFocused(field != nil)
+        }
+        .onChange(of: isExpanded) { expanded in
+            if !expanded { focusedField = nil }
+        }
+        // Animations stay inside the centered layout box so the outer frame follows the
+        // NSWindow size snap instantly instead of sliding from the compact origin.
+        .animation(reduceMotion ? nil : barMorphAnimation, value: isExpanded)
+        .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.86), value: drawer)
+        .animation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.86), value: vm.bubble?.id)
+        // Center the fixed-width layout box (it overflows the compact window horizontally while
+        // collapsed, and the window clips the transparent margins) and pin it to the bottom edge.
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+    }
+
+    private var showsTopContent: Bool {
+        if vm.connectionNote != nil, vm.connection != .connected { return true }
+        if vm.connection == .connected,
+           !vm.permissionBannerDismissed,
+           (vm.screenCaptureBlocked || vm.micCaptureBlocked || vm.micSilentWarning || vm.accessibilityBlocked) {
+            return true
+        }
+        if let b = vm.bubble, !b.usesScreenCaption { return true }
+        return drawer != .none
     }
 
     @ViewBuilder
-    private var panelContent: some View {
-        ZStack(alignment: .bottom) {
-            if isExpanded {
-                expandedLayout
-                    .transition(expandedTransition)
-            } else {
-                collapsedCapsule
-                    .padding(.bottom, FloatingCompanionLayout.collapsedBottomInset)
-                    .transition(collapsedTransition)
-            }
+    private var expandedTopContent: some View {
+        if let note = vm.connectionNote, vm.connection != .connected {
+            connectionStrip(note)
+        } else if vm.connection == .connected,
+                  !vm.permissionBannerDismissed,
+                  (vm.screenCaptureBlocked || vm.micCaptureBlocked || vm.micSilentWarning || vm.accessibilityBlocked) {
+            permissionWarningStrip
+        }
+
+        if let b = vm.bubble, !b.usesScreenCaption {
+            liveResponseCard(b)
+                .transition(.opacity.combined(with: .move(edge: .bottom)))
+        }
+
+        switch drawer {
+        case .none:
+            EmptyView()
+        case .ink:
+            inkDrawerCard
+                .transition(.opacity.combined(with: .move(edge: .bottom)))
+        case .api:
+            apiDrawerCard
+                .transition(.opacity.combined(with: .move(edge: .bottom)))
+        case .activity:
+            activityDrawerCard
+                .transition(.opacity.combined(with: .move(edge: .bottom)))
         }
     }
 
-    private var expandedTransition: AnyTransition {
-        reduceMotion
+    // MARK: - Morphing Glass Capsule / Bar (native Liquid Glass on macOS 26+)
+
+    @ViewBuilder
+    private var morphingBar: some View {
+        // Staggered cross-fade (Spotlight-style): the outgoing content drops out immediately while
+        // the incoming content fades in only after the glass has widened/narrowed, so the two sets
+        // of controls never overlap mid-morph.
+        let contentTransition: AnyTransition = reduceMotion
             ? .identity
             : .asymmetric(
-                insertion: .opacity.combined(with: .scale(scale: 0.97, anchor: .bottom)),
-                removal: .identity
+                insertion: .opacity.animation(.easeOut(duration: 0.12).delay(0.4)),
+                removal: .opacity.animation(.easeOut(duration: 0.05))
             )
-    }
-
-    private var collapsedTransition: AnyTransition {
-        reduceMotion
-            ? .identity
-            : .asymmetric(insertion: .opacity, removal: .identity)
-    }
-
-    // MARK: - Expanded Layout (full floating bar + drawers + cards)
-
-    private var expandedLayout: some View {
-        VStack(alignment: .center, spacing: 10) {
-            if let note = vm.connectionNote, vm.connection != .connected {
-                connectionStrip(note)
-            } else if vm.connection == .connected,
-                      !vm.permissionBannerDismissed,
-                      (vm.screenCaptureBlocked || vm.micCaptureBlocked || vm.micSilentWarning || vm.accessibilityBlocked) {
-                permissionWarningStrip
+        let surface = ZStack {
+            if isExpanded {
+                expandedBarControls
+                    .frame(width: barWidth, height: FloatingCompanionLayout.expandedBarHeight)
+                    .fixedSize(horizontal: true, vertical: true)
+                    .transition(contentTransition)
+            } else {
+                collapsedStatusContent
+                    .frame(width: collapsedPanelWidth, height: FloatingCompanionLayout.capsuleHeight)
+                    .fixedSize(horizontal: true, vertical: true)
+                    .transition(contentTransition)
             }
-
-            if let b = vm.bubble, !b.usesScreenCaption {
-                liveResponseCard(b)
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
-            }
-
-            switch drawer {
-            case .none:
-                EmptyView()
-            case .ink:
-                inkDrawerCard
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
-            case .api:
-                apiDrawerCard
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
-            case .activity:
-                activityDrawerCard
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
-            }
-
-            mainFloatingBar
         }
-        .padding(.horizontal, 18)
-        .padding(.top, 14)
-        .padding(.bottom, FloatingCompanionLayout.expandedBottomInset)
-        .frame(width: expandedPanelWidth)
-        .fixedSize(horizontal: false, vertical: true)
+        .frame(
+            width: isExpanded ? barWidth : collapsedPanelWidth,
+            height: isExpanded ? FloatingCompanionLayout.expandedBarHeight : FloatingCompanionLayout.capsuleHeight
+        )
+
+        #if canImport(SwiftUI, _version: 7)
+        if #available(macOS 26.0, *) {
+            GlassEffectContainer(spacing: 10) {
+                surface
+                    .liquidGlassSpecularRim(in: Capsule())
+                    .clipShape(Capsule())
+                    .glassEffect(
+                        LiquidGlassDesign.nativeGlass(
+                            style: .regular,
+                            tint: LiquidGlassDesign.floatingTintColor,
+                            interactive: true
+                        ),
+                        in: Capsule()
+                    )
+                    .glassEffectID("companionBar", in: companionNamespace)
+                    .glassEffectTransition(.matchedGeometry)
+            }
+            .animation(reduceMotion ? nil : barMorphAnimation, value: isExpanded)
+        } else {
+            legacyMorphingBar(surface)
+        }
+        #else
+        legacyMorphingBar(surface)
+        #endif
     }
 
-    // MARK: - Collapsed Status Capsule
+    private func legacyMorphingBar<Surface: View>(_ surface: Surface) -> some View {
+        surface
+            .clipShape(Capsule())
+            .liquidGlassCapsule(
+                style: .regular,
+                tint: LiquidGlassDesign.floatingTintColor,
+                showsHighlight: true,
+                shadow: nil
+            )
+            .animation(reduceMotion ? nil : barMorphAnimation, value: isExpanded)
+    }
 
-    private var collapsedCapsule: some View {
+    // MARK: - Collapsed Status Capsule Content
+
+    private var collapsedStatusContent: some View {
         let status = companionStatus
         let accent = toneColor(status.tone)
         return HStack(spacing: 7) {
@@ -217,12 +282,6 @@ struct FloatingCompanionView: View {
         .padding(.leading, 6)
         .padding(.trailing, 12)
         .frame(width: collapsedPanelWidth, height: FloatingCompanionLayout.capsuleHeight)
-        .liquidGlassCapsule(
-            style: .regular,
-            tint: LiquidGlassDesign.tintColor,
-            showsHighlight: true,
-            shadow: nil
-        )
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("MiniSkydive, \(status.label)")
         .accessibilityHint("Hover to expand the companion bar")
@@ -262,9 +321,9 @@ struct FloatingCompanionView: View {
         return (status.label, toneColor(status.tone), status.busy)
     }
 
-    // MARK: - Main Slim 52pt Floating Bar
+    // MARK: - Expanded Bar Controls
 
-    private var mainFloatingBar: some View {
+    private var expandedBarControls: some View {
         let info = phaseDisplay
         let hasText = !vm.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
@@ -374,13 +433,7 @@ struct FloatingCompanionView: View {
             }
         }
         .padding(.horizontal, 9)
-        .frame(width: barWidth, height: 52)
-        .liquidGlassCapsule(
-            style: .regular,
-            tint: LiquidGlassDesign.tintColor,
-            showsHighlight: true,
-            shadow: LiquidGlassDesign.Shadow.floating
-        )
+        .frame(width: barWidth, height: FloatingCompanionLayout.expandedBarHeight)
     }
 
     private func barIconButton(_ icon: String, active: Bool, help: String, action: @escaping () -> Void) -> some View {
@@ -414,7 +467,7 @@ struct FloatingCompanionView: View {
         .padding(.horizontal, LiquidGlassDesign.Spacing.md)
         .padding(.vertical, LiquidGlassDesign.Spacing.sm)
         .frame(width: barWidth)
-        .liquidGlassSurface(cornerRadius: LiquidGlassDesign.Radius.card)
+        .liquidGlassSurface(cornerRadius: LiquidGlassDesign.Radius.card, shadow: nil)
     }
 
     private var permissionWarningStrip: some View {
@@ -494,7 +547,7 @@ struct FloatingCompanionView: View {
         .padding(.horizontal, LiquidGlassDesign.Spacing.md)
         .padding(.vertical, LiquidGlassDesign.Spacing.sm)
         .frame(width: barWidth)
-        .liquidGlassSurface(cornerRadius: LiquidGlassDesign.Radius.card)
+        .liquidGlassSurface(cornerRadius: LiquidGlassDesign.Radius.card, shadow: nil)
     }
 
     // MARK: - Live Transcript / Assistant Reply Card
@@ -538,7 +591,7 @@ struct FloatingCompanionView: View {
         .padding(.vertical, LiquidGlassDesign.Spacing.md)
         .frame(width: barWidth)
         .fixedSize(horizontal: false, vertical: true)
-        .liquidGlassSurface(cornerRadius: LiquidGlassDesign.Radius.card)
+        .liquidGlassSurface(cornerRadius: LiquidGlassDesign.Radius.card, shadow: nil)
     }
 
     // MARK: - Screen Ink & Captions Drawer
@@ -585,7 +638,7 @@ struct FloatingCompanionView: View {
         .toggleStyle(IndigoSwitchStyle())
         .padding(LiquidGlassDesign.Spacing.md)
         .frame(width: barWidth)
-        .liquidGlassSurface(cornerRadius: LiquidGlassDesign.Radius.card)
+        .liquidGlassSurface(cornerRadius: LiquidGlassDesign.Radius.card, shadow: nil)
     }
 
     private func inkSwatch(_ name: String) -> some View {
@@ -739,7 +792,7 @@ struct FloatingCompanionView: View {
         }
         .padding(LiquidGlassDesign.Spacing.md)
         .frame(width: barWidth)
-        .liquidGlassSurface(cornerRadius: LiquidGlassDesign.Radius.card)
+        .liquidGlassSurface(cornerRadius: LiquidGlassDesign.Radius.card, shadow: nil)
     }
 
     // MARK: - Activity & Recent Runs Drawer
@@ -825,7 +878,7 @@ struct FloatingCompanionView: View {
         }
         .padding(LiquidGlassDesign.Spacing.md)
         .frame(width: barWidth)
-        .liquidGlassSurface(cornerRadius: LiquidGlassDesign.Radius.card)
+        .liquidGlassSurface(cornerRadius: LiquidGlassDesign.Radius.card, shadow: nil)
     }
 
     private func relativeAge(_ date: Date) -> String {

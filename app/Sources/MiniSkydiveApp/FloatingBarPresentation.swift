@@ -7,9 +7,19 @@ import MiniSkydiveKit
 /// The bar starts collapsed as a compact status capsule and expands after the pointer rests on it,
 /// collapses again after the pointer leaves, and stays expanded while a text field owns focus or
 /// after an explicit manual reveal (global hotkey, menu bar toggle, Dock reopen, VoiceOver action).
+
 @MainActor
 final class FloatingBarPresentation: ObservableObject {
     @Published private(set) var isExpanded: Bool = false
+
+    /// Called synchronously right before `isExpanded` flips to `true` so the AppKit host can
+    /// grow the panel window first; the SwiftUI layout then renders the capsule centered in the
+    /// already-expanded window on its very first frame.
+    var onWillExpand: (() -> Void)?
+
+    /// Called synchronously right after `isExpanded` changes so the AppKit host can grow or
+    /// schedule the panel resize before SwiftUI reports the next layout pass.
+    var onExpandedChange: ((Bool) -> Void)?
 
     private var isHovering = false
     private var isInputFocused = false
@@ -107,8 +117,11 @@ final class FloatingBarPresentation: ObservableObject {
     }
 
     private func updateExpanded(_ value: Bool) {
-        if isExpanded != value {
-            isExpanded = value
+        guard isExpanded != value else { return }
+        if value {
+            onWillExpand?()
         }
+        isExpanded = value
+        onExpandedChange?(value)
     }
 }

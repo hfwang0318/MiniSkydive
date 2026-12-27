@@ -32,11 +32,32 @@ public struct LiquidGlassStroke {
 public extension LiquidGlassDesign {
     /// SwiftUI default glass tint.
     static var tintColor: Color { Color(nsColor: tint) }
+    /// SwiftUI tint for the floating companion capsule / bar.
+    static var floatingTintColor: Color { Color(nsColor: floatingTint) }
     /// SwiftUI default hairline stroke color.
     static var strokeColor: Color { Color(nsColor: stroke) }
     /// SwiftUI top-edge highlight color.
     static var highlightTopColor: Color { Color(nsColor: highlightTop) }
 }
+
+#if canImport(SwiftUI, _version: 7)
+@available(macOS 26.0, *)
+public extension LiquidGlassDesign {
+    /// Builds a native SwiftUI `Glass` configuration from the shared design tokens so the
+    /// system Liquid Glass effect, interactive response and morphing animation can be used
+    /// directly on macOS 26+.
+    static func nativeGlass(
+        style: LiquidGlassStyle = .regular,
+        tint: Color? = LiquidGlassDesign.tintColor,
+        interactive: Bool = false
+    ) -> Glass {
+        var glass: Glass = style == .regular ? .regular : .clear
+        if let tint { glass = glass.tint(tint) }
+        if interactive { glass = glass.interactive() }
+        return glass
+    }
+}
+#endif
 
 public extension LiquidGlassDesign.Accent {
     static var indigoColor: Color { Color(nsColor: indigo) }
@@ -146,6 +167,65 @@ private struct LiquidGlassHighlightOverlay<S: InsettableShape>: ViewModifier {
     }
 }
 
+private struct LiquidGlassSpecularOverlay<S: InsettableShape>: ViewModifier {
+    let shape: S
+    let isEnabled: Bool
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if isEnabled {
+            content
+                .overlay {
+                    shape.fill(
+                        LinearGradient(
+                            stops: [
+                                .init(color: Color(nsColor: LiquidGlassDesign.specularSheenTop), location: 0),
+                                .init(color: Color(nsColor: LiquidGlassDesign.specularSheenMid), location: 0.34),
+                                .init(color: .clear, location: 0.60),
+                                .init(color: Color(nsColor: LiquidGlassDesign.specularSheenBottom), location: 1),
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .allowsHitTesting(false)
+                }
+                .overlay {
+                    shape.strokeBorder(
+                        LinearGradient(
+                            stops: [
+                                .init(color: Color(nsColor: LiquidGlassDesign.specularRimTop), location: 0),
+                                .init(color: Color(nsColor: LiquidGlassDesign.specularRimMid), location: 0.28),
+                                .init(color: Color(nsColor: LiquidGlassDesign.specularRimLow), location: 0.60),
+                                .init(color: Color(nsColor: LiquidGlassDesign.specularRimBottom), location: 1),
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: 1.2
+                    )
+                    .allowsHitTesting(false)
+                }
+                .overlay {
+                    shape.strokeBorder(Color(nsColor: LiquidGlassDesign.specularRimInner), lineWidth: 0.7)
+                        .padding(1.8)
+                        .allowsHitTesting(false)
+                }
+        } else {
+            content
+        }
+    }
+}
+
+public extension View {
+    /// Layers the Liquid Glass specular sheen and bright glass rim onto this view using the
+    /// shared `LiquidGlassDesign` tokens. Shape follows the view bounds, so it tracks animated
+    /// morphing surfaces too.
+    func liquidGlassSpecularRim<S: InsettableShape>(in shape: S) -> some View {
+        modifier(LiquidGlassSpecularOverlay(shape: shape, isEnabled: true))
+    }
+}
+
 #if canImport(SwiftUI, _version: 7)
 @available(macOS 26.0, *)
 private func liquidGlass26Body<Content: View, S: InsettableShape>(
@@ -154,6 +234,7 @@ private func liquidGlass26Body<Content: View, S: InsettableShape>(
     style: LiquidGlassStyle,
     tint: Color?,
     stroke: LiquidGlassStroke?,
+    showsHighlight: Bool,
     shadow: LiquidGlassShadow?,
     interactive: Bool
 ) -> some View {
@@ -171,6 +252,7 @@ private func liquidGlass26Body<Content: View, S: InsettableShape>(
                 .allowsHitTesting(false)
         }
         .modifier(LiquidGlassStrokeOverlay(shape: shape, stroke: stroke))
+        .modifier(LiquidGlassSpecularOverlay(shape: shape, isEnabled: showsHighlight && stroke == nil))
 }
 #endif
 
@@ -218,7 +300,7 @@ private func liquidGlassSurfaceBody<Content: View, S: InsettableShape>(
     if #available(macOS 26.0, *) {
         liquidGlass26Body(
             content, shape: shape, style: style, tint: tint, stroke: stroke,
-            shadow: shadow, interactive: interactive
+            showsHighlight: showsHighlight, shadow: shadow, interactive: interactive
         )
     } else {
         liquidGlassFallbackBody(
@@ -254,8 +336,8 @@ public extension View {
     ///   - stroke: Optional explicit stroke drawn on both paths; `nil` means system rim on 26+
     ///     and the default adaptive hairline on the fallback. An explicit stroke replaces the
     ///     default hairline and suppresses the fallback top highlight (no double rim).
-    ///   - showsHighlight: Draws the top-edge highlight on the fallback path when no explicit
-    ///     stroke is given (26+ relies on the system rim).
+    ///   - showsHighlight: Draws the top-edge highlight on the fallback path and the specular
+    ///     sheen + bright rim on macOS 26+ when no explicit stroke is given.
     ///   - shadow: Optional drop shadow on the glass background layer only; defaults to
     ///     `LiquidGlassDesign.Shadow.card`. Pass `nil` to disable.
     ///   - interactive: Enables interactive glass feedback on macOS 26+.

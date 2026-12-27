@@ -94,6 +94,8 @@ public enum FloatingCompanionLayout {
     public static let collapsedHeight: CGFloat = capsuleHeight + collapsedBottomInset
     /// Expanded panel bottom inset.
     public static let expandedBottomInset: CGFloat = 16
+    /// Height of the expanded floating bar surface.
+    public static let expandedBarHeight: CGFloat = 52
     public static let minPanelHeight: CGFloat = 48
     public static let maxPanelHeight: CGFloat = 680
     public static let minPanelWidth: CGFloat = 80
@@ -102,8 +104,13 @@ public enum FloatingCompanionLayout {
     public static let hoverExpandDelay: TimeInterval = 0.18
     /// Grace period after the pointer leaves before collapsing back to the capsule.
     public static let hoverCollapseDelay: TimeInterval = 0.35
-    /// Duration of the AppKit panel frame animation used for expand/collapse.
-    public static let expandAnimationDuration: TimeInterval = 0.26
+    /// Native SwiftUI spring driving the glass capsule <-> bar morph.
+    public static let morphResponse: TimeInterval = 0.36
+    public static let morphDampingFraction: Double = 0.84
+    /// Delay before shrinking the transparent panel window back to capsule bounds after the
+    /// native SwiftUI collapse morph finishes (SwiftUI animates the glass; the NSWindow frame
+    /// itself only needs to catch up once the morph has settled).
+    public static let collapseWindowShrinkDelay: TimeInterval = 0.78
 
     public static func panelSize(forContentSize size: CGSize) -> CGSize {
         let width = min(max(ceil(size.width), minPanelWidth), expandedWidth)

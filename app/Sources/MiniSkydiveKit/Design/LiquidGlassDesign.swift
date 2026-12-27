@@ -147,6 +147,49 @@ public enum LiquidGlassDesign {
     )
     /// Top-edge highlight fades to clear at the bottom.
     public static let highlightBottom = NSColor.clear
+    /// Tint for compact floating companion surfaces: lifts dark-appearance system glass so the
+    /// capsule stays airy over bright windows while preserving legibility.
+    public static let floatingTint = adaptive(
+        light: NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.20),
+        dark: NSColor(srgbRed: 0.96, green: 0.98, blue: 1.0, alpha: 0.22)
+    )
+    /// Liquid Glass specular sheen: top-leading highlight fading through the body to a soft
+    /// bottom reflection. Layered by the SwiftUI glass modifiers on macOS 26+ so surfaces read
+    /// as curved glass instead of flat translucent blur.
+    public static let specularSheenTop = adaptive(
+        light: NSColor.white.withAlphaComponent(0.42),
+        dark: NSColor.white.withAlphaComponent(0.34)
+    )
+    public static let specularSheenMid = adaptive(
+        light: NSColor.white.withAlphaComponent(0.10),
+        dark: NSColor.white.withAlphaComponent(0.06)
+    )
+    public static let specularSheenBottom = adaptive(
+        light: NSColor.white.withAlphaComponent(0.14),
+        dark: NSColor.white.withAlphaComponent(0.10)
+    )
+    /// Bright glass rim gradient stops (top → mid → low → bottom).
+    public static let specularRimTop = adaptive(
+        light: NSColor.white.withAlphaComponent(0.96),
+        dark: NSColor.white.withAlphaComponent(0.92)
+    )
+    public static let specularRimMid = adaptive(
+        light: NSColor.white.withAlphaComponent(0.32),
+        dark: NSColor.white.withAlphaComponent(0.24)
+    )
+    public static let specularRimLow = adaptive(
+        light: NSColor.white.withAlphaComponent(0.12),
+        dark: NSColor.white.withAlphaComponent(0.10)
+    )
+    public static let specularRimBottom = adaptive(
+        light: NSColor.white.withAlphaComponent(0.62),
+        dark: NSColor.white.withAlphaComponent(0.52)
+    )
+    /// Subtle inner refraction line just inside the rim.
+    public static let specularRimInner = adaptive(
+        light: NSColor.white.withAlphaComponent(0.24),
+        dark: NSColor.white.withAlphaComponent(0.18)
+    )
     /// Base shadow color; combine with `Shadow` presets for opacity/radius/offset.
     public static let shadowColor = NSColor.black
 

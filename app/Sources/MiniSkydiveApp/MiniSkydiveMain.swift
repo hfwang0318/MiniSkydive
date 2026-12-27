@@ -1,7 +1,6 @@
 import AppKit
 import Combine
 import MiniSkydiveKit
-import QuartzCore
 import SwiftUI
 
 /// Borderless, draggable, non-activating floating NSPanel hosting the MiniSkydive Companion Bar.
@@ -52,12 +51,13 @@ final class HoverTrackingHostingView<Content: View>: NSHostingView<Content> {
 
     override func mouseEntered(with event: NSEvent) {
         super.mouseEntered(with: event)
-        onHoverChange?(true)
+        // Window frame animations can emit transient enter/exit pairs; always verify the real pointer.
+        syncHoverState()
     }
 
     override func mouseExited(with event: NSEvent) {
         super.mouseExited(with: event)
-        onHoverChange?(false)
+        syncHoverState()
     }
 
     override func viewDidMoveToWindow() {
@@ -84,9 +84,8 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
     private var statusMenu: NSMenu?
     private var floatingPanel: FloatingBarPanel?
     private weak var hoverHost: HoverTrackingHostingView<FloatingCompanionView>?
-    private var lastAppliedBarExpanded: Bool?
-    private var isResizeAnimationInFlight = false
-    private var pendingResizeContentSize: CGSize?
+    private var lastExpandedPanelSize: CGSize?
+    private var collapseShrinkWork: DispatchWorkItem?
     private var settingsWindow: NSWindow?
     private var historyWindow: NSWindow?
     private var editKeyMonitor: Any?
@@ -98,6 +97,12 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
         installEditShortcutMonitor()
         setupMenuBar()
         setupFloatingPanel()
+        barPresentation.onWillExpand = { [weak self] in
+            self?.prepareFloatingPanelForExpansion()
+        }
+        barPresentation.onExpandedChange = { [weak self] expanded in
+            self?.barPresentationDidChange(expanded: expanded)
+        }
 
         vm.overlay.floatingBarWindow = floatingPanel
         vm.onToggleBarRequested = { [weak self] in
@@ -295,6 +300,9 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
             }
         )
         let hostView = HoverTrackingHostingView(rootView: contentView)
+        // The SwiftUI root is laid out in a fixed expanded-width box that overflows the compact
+        // window; keep NSHostingView from resizing the panel window to its ideal size.
+        hostView.sizingOptions = []
         hostView.onHoverChange = { [weak self] hovering in
             self?.barPresentation.setHovering(hovering)
         }
@@ -312,51 +320,92 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Resizes the panel from the measured SwiftUI content size, keeping the bottom edge and
-    /// horizontal center anchored. Expand/collapse transitions animate the window frame so the
-    /// compact capsule grows smoothly into the full bar; dynamic content changes follow instantly.
+    private var collapsedContentSize: CGSize {
+        CGSize(width: FloatingCompanionLayout.collapsedWidth, height: FloatingCompanionLayout.collapsedHeight)
+    }
+
+    private func framesApproximatelyEqual(_ a: CGRect, _ b: CGRect) -> Bool {
+        abs(a.size.width - b.size.width) < 0.5
+            && abs(a.size.height - b.size.height) < 0.5
+            && abs(a.origin.x - b.origin.x) < 0.5
+            && abs(a.origin.y - b.origin.y) < 0.5
+    }
+
+    /// The window bounds follow the SwiftUI glass morph. On expand the transparent window grows
+    /// immediately so the native morph is never clipped; on collapse it stays large until the
+    /// native SwiftUI animation settles, then shrinks around the capsule (same center/bottom,
+    /// so the shrink itself is invisible).
+    /// Grows the transparent panel around the capsule before SwiftUI flips to the expanded
+    /// layout, so the first expanded frame already has the capsule centered in the wider window.
+    private func prepareFloatingPanelForExpansion() {
+        guard let panel = floatingPanel else { return }
+        collapseShrinkWork?.cancel()
+        collapseShrinkWork = nil
+        let size = lastExpandedPanelSize
+            ?? CGSize(width: FloatingCompanionLayout.expandedWidth, height: 82)
+        let targetFrame = FloatingCompanionLayout.panelFrame(current: panel.frame, contentSize: size)
+        if !framesApproximatelyEqual(panel.frame, targetFrame) {
+            panel.setFrame(targetFrame, display: true)
+        }
+    }
+
+    private func barPresentationDidChange(expanded: Bool) {
+        guard let panel = floatingPanel else { return }
+        if expanded {
+            prepareFloatingPanelForExpansion()
+        } else {
+            collapseShrinkWork?.cancel()
+            collapseShrinkWork = nil
+            guard panel.isVisible else { return }
+            if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+                shrinkFloatingPanelToCollapsed()
+                return
+            }
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, !self.barPresentation.isExpanded else { return }
+                self.collapseShrinkWork = nil
+                self.shrinkFloatingPanelToCollapsed()
+            }
+            collapseShrinkWork = work
+            DispatchQueue.main.asyncAfter(
+                deadline: .now() + FloatingCompanionLayout.collapseWindowShrinkDelay,
+                execute: work
+            )
+        }
+    }
+
+    private func shrinkFloatingPanelToCollapsed() {
+        guard let panel = floatingPanel, !barPresentation.isExpanded else { return }
+        let targetFrame = FloatingCompanionLayout.panelFrame(current: panel.frame, contentSize: collapsedContentSize)
+        if !framesApproximatelyEqual(panel.frame, targetFrame) {
+            panel.setFrame(targetFrame, display: true)
+        }
+    }
+
+    /// Keeps the transparent panel window sized around the measured SwiftUI content, anchored
+    /// at the bottom edge and horizontal center. The capsule <-> bar morph animation itself is
+    /// handled natively by SwiftUI Liquid Glass (`GlassEffectContainer` + `glassEffect`).
     private func resizeFloatingPanel(toContentSize contentSize: CGSize) {
         guard let panel = floatingPanel else { return }
-        if isResizeAnimationInFlight {
-            pendingResizeContentSize = contentSize
-            return
-        }
+        // While the capsule <-> bar spring runs, SwiftUI reports interpolated layout sizes
+        // (widths between 148 and 596). The transparent window must stay at its settled size so
+        // the native glass morph is never clipped or squeezed mid-flight.
+        let expectedWidth: CGFloat = barPresentation.isExpanded
+            ? FloatingCompanionLayout.expandedWidth
+            : FloatingCompanionLayout.collapsedWidth
+        guard abs(contentSize.width - expectedWidth) < 1 else { return }
 
-        let expanded = barPresentation.isExpanded
-        let presentationChanged = lastAppliedBarExpanded != nil && lastAppliedBarExpanded != expanded
-        lastAppliedBarExpanded = expanded
-
-        let targetFrame = FloatingCompanionLayout.panelFrame(current: panel.frame, contentSize: contentSize)
-        let currentFrame = panel.frame
-        guard abs(currentFrame.size.width - targetFrame.size.width) > 0.5
-            || abs(currentFrame.size.height - targetFrame.size.height) > 0.5
-            || abs(currentFrame.origin.x - targetFrame.origin.x) > 0.5 else { return }
-
-        let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        let shouldAnimate = presentationChanged
-            && !reduceMotion
-            && panel.isVisible
-            && NSEvent.pressedMouseButtons == 0
-
-        if shouldAnimate {
-            isResizeAnimationInFlight = true
-            NSAnimationContext.runAnimationGroup({ context in
-                context.duration = FloatingCompanionLayout.expandAnimationDuration
-                context.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-                context.allowsImplicitAnimation = true
-                panel.animator().setFrame(targetFrame, display: true)
-            }, completionHandler: { [weak self] in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.isResizeAnimationInFlight = false
-                    if let pending = self.pendingResizeContentSize {
-                        self.pendingResizeContentSize = nil
-                        self.resizeFloatingPanel(toContentSize: pending)
-                    }
-                }
-            })
-        } else {
-            panel.setFrame(targetFrame, display: true)
+        if barPresentation.isExpanded {
+            lastExpandedPanelSize = contentSize
+            let targetFrame = FloatingCompanionLayout.panelFrame(current: panel.frame, contentSize: contentSize)
+            if !framesApproximatelyEqual(panel.frame, targetFrame) {
+                panel.setFrame(targetFrame, display: true)
+            }
+        } else if collapseShrinkWork == nil || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
+            let targetFrame = FloatingCompanionLayout.panelFrame(current: panel.frame, contentSize: contentSize)
+            if !framesApproximatelyEqual(panel.frame, targetFrame) {
+                panel.setFrame(targetFrame, display: true)
+            }
         }
     }
 
@@ -375,9 +424,14 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
     func toggleFloatingPanel(focus: Bool = false) {
         guard let panel = floatingPanel else { return }
         if panel.isVisible {
+            collapseShrinkWork?.cancel()
+            collapseShrinkWork = nil
             panel.orderOut(nil)
             barPresentation.resetForHidden()
-            lastAppliedBarExpanded = false
+            let collapsedFrame = FloatingCompanionLayout.panelFrame(current: panel.frame, contentSize: collapsedContentSize)
+            if !framesApproximatelyEqual(panel.frame, collapsedFrame) {
+                panel.setFrame(collapsedFrame, display: true)
+            }
         } else {
             showFloatingPanel(focus: focus)
         }
