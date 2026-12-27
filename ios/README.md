@@ -1,0 +1,378 @@
+# MiniSkydive iOS 自控端（iCTRL 路线，MVP）
+
+> 版本：`0.1.0`（MVP，实验性） · 最低系统：iOS 17.4 · Bundle ID：`ai.miniskydive.ios`
+> 许可证：Apache-2.0（随 MiniSkydive 仓库发布）
+
+MiniSkydive 的 iOS 自控端由两部分组成：
+
+- **MiniSkydive App（本目录，自建 SwiftUI 工程）**：负责“脑”与界面——OpenAI 兼容视觉大模型调用、动作 DSL 解析与闭环状态机、对话记忆、步骤日志/字幕/截图预览、语音输入、设置与配对管理、静音音频后台保活。
+- **iCTRL runner（侧载的独立自动化引擎，不在本仓库）**：以常驻 XCUITest 进程的形式在手机上运行，默认只监听本机回环 `http://127.0.0.1:8200`，提供截图与点击/滑动/输入/启动 App 等 JSON-RPC 动作。
+
+App 与 runner 之间走 iCTRL 协议 v1：首次在本机回环上 `plain:true` 配对拿到 32 字节密钥，之后所有 `/rpc` 请求与响应都封装在加密信封（HMAC-SHA256 派生密钥 + PRF-CTR 流密码 + 时间戳窗口 + 请求/响应 tag 校验）中。
+
+## 1. 概述与当前完成范围
+
+**当前状态（已验证）**：工程可在 Xcode 27.2 / iOS 27.2 模拟器上干净构建，265 个单元测试全部通过（详见 [第 5 节](#5-构建与测试)）。**真机上的 iCTRL runner 端到端链路未在本机验证**（开发机没有真机，也没有可用的 runner），详见 [第 7 节](#7-已知限制与未验证项)。
+
+### MVP 必须项对应情况
+
+| # | 范围 | 实现情况 | 关键文件 |
+|---|---|---|---|
+| 1 | XcodeGen 工程脚手架、Info.plist（后台音频/麦克风/ATS 回环例外/竖屏）、零第三方依赖 | 已完成 | `project.yml`、`Config/Info.plist`、`Scripts/` |
+| 2 | Domain 层动作 DSL 解析、提示词、对话记忆 | 已完成（移植自 Android 端） | `Domain/Parsing/ActionParser.swift`、`Domain/Memory/{MobilePrompts,ConversationMemory}.swift` |
+| 3 | `SkydiveBrain` 闭环：FAST_ACTION 流式 → 执行 → 慢校验 → 终态；停止/取消/最大步数 | 已完成 | `Domain/Engine/SkydiveBrain.swift` |
+| 4 | iCTRL 客户端：`/whoami`、`/pair {plain:true}`、v1 加密信封、`/rpc` 错误映射、Keychain 密钥存储 | 已完成 | `Infrastructure/ICTRL/*` |
+| 5 | iCTRL 执行桥：截图（`scale=2`）、像素→point 坐标换算、动作映射、不支持指令优雅降级 | 已完成 | `Infrastructure/Executors/ICTRLExecutorBridge.swift` |
+| 6 | OpenAI 兼容 LLM 客户端：SSE 流式 FAST_ACTION、非流式 SLOW_REFLECT、错误中文可读 | 已完成 | `Infrastructure/LLM/OpenAICompatibleClient.swift` |
+| 7 | 设置持久化（Keychain）：iCTRL 地址、模型、ASR、保活开关 | 已完成 | `Infrastructure/Storage/KeychainSettingsStore.swift` |
+| 8 | SwiftUI 主界面 + 设置页 + 液态玻璃设计系统（iOS 26+ 原生 / 旧系统回退） | 已完成 | `Presentation/**` |
+| 9 | 连接检查、配对/解除配对、模型/ASR/保活设置界面与可见错误反馈 | 已完成 | `Presentation/Screens/SettingsScreen.swift`、`Presentation/ViewModels/AppModel.swift` |
+| 10 | 静音音频后台保活（`UIBackgroundModes: audio` + `AVAudioEngine` 静音循环）与 App 装配/生命周期 | 已完成 | `Infrastructure/Audio/SilentAudioKeeper.swift`、`App/AppContainer.swift` |
+
+### P1
+
+- **语音输入最小链路（已完成）**：主界面输入框旁麦克风按钮 → `VoiceRecorder` 录 AAC/m4a（44.1 kHz 单声道）→ `OpenAICompatibleASRClient` 调 `/audio/transcriptions` → 识别文本追加到任务输入框。录音前自动暂停静音保活、结束后按开关恢复；失败以顶部横幅可见提示。
+- **Live Activity / 灵动岛（未实现）**：未添加 Widget Extension target，`project.yml` 保持单 App target。
+
+### 界面说明
+
+App 只有两个界面（未随仓库附带截图）：
+
+- **主界面（`MainScreen`）**：顶部品牌栏 + 右上角设置齿轮；连接状态卡（iCTRL 状态胶囊：未启动/未配对/已就绪/检查中 + 模型配置胶囊）；「实时画面」卡片（`ScreenshotPreview`，任务中显示最新截图，空态为“等待第一张截图”）；字幕条（阶段标题 + 当前助手回复/状态）；「步骤记录」卡片（模型指令、执行动作、结果/警告/错误按顺序滚动，最多保留 200 条）；底部任务输入框 + 麦克风按钮 + 清空会话/停止任务/开始任务按钮；顶部错误/警告横幅。
+- **设置页（`SettingsScreen`，sheet 弹出）**：四组玻璃卡片——iCTRL 引擎（服务地址、检查连接、配对状态、配对/解除配对）、模型（OpenAI 兼容：Base URL / Model / API Key / 最大步数 2–48）、语音识别（ASR：启用开关、Base URL / Model / API Key / Language）、后台保活（开关、运行状态、测试开启/停止）。修改自动保存（失焦/提交/关闭时写回）。
+
+## 2. 架构
+
+### 2.1 分层与依赖方向
+
+```text
+        ┌──────────────────────────────────────────────┐
+        │ App/                                         │
+        │  MiniSkydiveIOSApp · RootView · AppContainer │  ← 入口 / DI 装配 / 生命周期
+        └───────────────┬──────────────────────────────┘
+                        │ 注入具体实现（只通过 Domain 协议）
+        ┌───────────────▼──────────────────────────────┐
+        │ Presentation/                                │  ← SwiftUI 视图、设计系统、AppModel
+        │  DesignSystem · Screens · ViewModels         │
+        └───────────────┬──────────────────────────────┘
+                        │
+        ┌───────────────▼──────────────────────────────┐
+        │ Domain/  （纯 Swift，只 import Foundation/    │  ← 状态机、DSL、记忆、协议、值类型
+        │           CoreGraphics/ImageIO）             │
+        └───────────────▲──────────────────────────────┘
+                        │ 实现 Domain 协议
+        ┌───────────────┴──────────────────────────────┐
+        │ Infrastructure/                              │  ← iCTRL 客户端/执行桥、LLM、ASR、
+        │  ICTRL · Executors · LLM · ASR · Storage ·   │     Keychain 存储、静音音频保活
+        │  Audio                                       │
+        └──────────────────────────────────────────────┘
+```
+
+依赖方向为 **App → Presentation → Domain ← Infrastructure**。`Presentation` 不直接构造 `Infrastructure` 具体类型，只在 `AppContainer` 中装配并注入；替换执行器/LLM/ASR/存储只需改 `AppContainer` 的默认参数或测试注入点。单 App target，全部类型为 `internal`，测试通过 `@testable import MiniSkydiveIOS` 访问。
+
+`Domain` 不允许依赖 UIKit/SwiftUI/AVFoundation/Observation，当前实际 import 只有 `Foundation`、`CoreGraphics`、`ImageIO`。
+
+### 2.2 数据流（一次任务）
+
+1. 用户在主界面输入任务（或语音输入转写后填入）并点「开始任务」→ `AppModel.startTask()` 校验输入与模型配置、清空上一轮状态、按需启动静音保活 → `SkydiveBrain.startTask(goal:)` 返回 `AsyncStream<BrainEvent>`。
+2. **`SkydiveBrain` 闭环**（`@MainActor`）：
+   1. 校验 `settings.llm.isConfigured`；`maxSteps = min(max(settings.maxSteps, 2), 48)`。
+   2. 每轮：`screenshotSource.captureScreenshot()`（经 iCTRL `screenshot` RPC）→ 产出 `.screenshot` 供界面预览；若上一条执行的是点击类动作，对发给模型的那份副本用 `CrosshairRenderer` 画红色十字（CoreGraphics + ImageIO）。
+   3. `ConversationMemory.appendUser(prompt, frame:)` 组装多模态消息（最近 6 张截图保留 base64，更早的降级为纯文本；超过 28 轮会压缩归档旧轮次）→ `buildOpenAIMessages()`。
+   4. `OpenAICompatibleClient.streamFastAction` 发起 `stream:true, temperature:0.1, max_tokens:512` 的 SSE 请求，`LineActionParser` 逐行解析 FAST_ACTION 指令。
+   5. 流式期间：覆盖层指令（`isOverlay`）只记一条 `.warning` 并忽略（同类去重）；`say` 播报为字幕；每个解析出的指令记一条 `.model` 步骤。
+   6. 若整轮没有任何指令 → 把模型原文作为纯文字回答，字幕播报并完成。
+   7. 执行循环：`noop/say/done` 不执行；`click/double_click/right_click` 走 `ICTRLExecutorBridge`（像素坐标 ÷ `scale` 换算为 point，并按开关屏点数钳制）→ 调 iCTRL `tap` / `double_tap` / `long_press`；同位置重复点击累计 2 次会升级为慢校验而不是死循环；点击后若紧跟 `type` 会在 300 ms 后同轮继续，否则 320 ms 后结束本轮；`type` 后若紧跟 `press enter/return/search` 160 ms 后同轮继续；`open_app/open_url` 重复调用会等待并升级慢校验；`drag/scroll/press` 执行后 420 ms 结束本轮。每条真实执行产出 `.action` 与 `.result`（失败为 `.error`，不终止任务，继续下一轮让模型看新截图）。
+   8. 收尾判定：`done` 且本轮无 UI 变更 → 完成；本轮无 UI 变更且没有 `escalate` → 完成。
+   9. 慢校验：出现 `escalate` / `done` / 连续 6 步（`maxFastBurst`）时，重新截图 → `OpenAICompatibleClient.reflect`（非流式，`temperature:0.1, max_tokens:256`）→ `ReflectionDecision.parse` 宽松解析 JSON：`task_completed` → 完成；`!should_continue` → 输出计划并完成；否则带着 `next_action_plan` 继续循环。
+   10. 终止条件：`done`/纯文字回答/慢校验完成/达到最大步数（`.failed("已达到最大步数（N）")`）/截图失败（`.failed("无法截取屏幕：…")`，直接使用 `error.localizedDescription` 区分未配对与 runner 未启动）/LLM 报错（`.failed("调用模型出错：…")`）/用户停止（`.stopped`）。
+3. `AppModel` 消费事件流：更新 `phase`、`steps`、`caption`、`latestScreenshot`、顶部错误横幅；终态时复位运行状态（开关开启时保持静音保活）。
+4. 用户点「停止任务」→ `SkydiveBrain.stop()` 取消在途 LLM 请求与任务、写入取消记忆、产出 `.stopped`；消费方取消迭代也会走同等清理。
+
+### 2.3 iCTRL 协议要点
+
+实现位于 `Infrastructure/ICTRL/ICTRLClient.swift` 与 `SecureEnvelope.swift`，时间常量：`/whoami` 5 s、`/pair` 100 s、`/rpc` 35 s；回环会话显式清空 `connectionProxyDictionary`（防止系统代理吞掉 `127.0.0.1` 请求）、不缓存、不可达时快速失败。
+
+- **`GET /whoami`**：返回 `device_id`、`protocol_version`、`server_version`（数字或字符串都接受），用于判断 runner 是否可达与定位该设备的配对密钥。
+- **`POST /pair`**：请求体 `{"client_name":"MiniSkydive","plain":true}`；`plain:true` 只被 iCTRL 接受来自 `127.0.0.1` 的请求，服务端会阻塞等待机主在通知中点击允许（最长等待 60 s 以上，客户端超时 100 s）。成功返回 32 字节密钥 `token`（hex）与 `expires`，App 侧计算 `tokenID = SHA256(K)` 前 4 字节 hex，把 `ICTRLTokenRecord` 存入 Keychain（service `ai.miniskydive.ios.ictrl-token`，`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`）。
+- **`POST /rpc` v1 信封**：请求体 `{v:1, tok, ts, nonce, ct, tag}`；响应为 `{v:1, nonce, ct, tag}`（同一 nonce）。
+  - 密钥派生：`K_enc_req = HMAC-SHA256(K, "ictrl-v1|enc-req" ‖ nonce)`，`K_enc_resp = HMAC-SHA256(K, "ictrl-v1|enc-resp" ‖ nonce)`，`K_mac = HMAC-SHA256(K, "ictrl-v1|mac" ‖ nonce)`。
+  - 加密：PRF-CTR 流密码，密钥流块 `HMAC-SHA256(K_enc, nonce ‖ be32(i))`，`ct = plaintext XOR keystream`。
+  - 认证：请求 `tag = HMAC-SHA256(K_mac, "v1" ‖ tok_4B ‖ be64(ts) ‖ nonce ‖ ct)`；响应 `tag = HMAC-SHA256(K_mac, "resp" ‖ nonce ‖ ct)`。先验 tag 再解密（encrypt-then-MAC），常量时间比较。
+  - 防重放：服务端接受 `|ts - now| ≤ 120 s`；`ts_skew`、`401` / `auth_failed` / `bad_tag` 等会映射为中文可读错误，`401` 时清除本地设备 ID 缓存并提示重新配对；响应 nonce 必须与请求一致。
+  - 错误映射：`404/连接拒绝/超时/网络不可用` → `runnerUnreachable`；`403 pair_denied` → `pairingDenied`；`429 pair_busy/pair_cooldown`（带 `retry_after`）→ `pairingBusy`；密封体内 JSON-RPC 错误码 `-32099` → `unauthorized`，`-32000` 且文案含 timeout/exceeded/queued → `serverTimeout`，含 “has NOT run yet” → `queued`；其他 → `rpcError`。
+- **`screenshot`**：`params: {"scale": 2, "format": "jpeg"}`，响应 `data`（JPEG base64）、`pixel_width`、`pixel_height`、`scale`（缺省回退 2）、可选 `point_width/point_height`（按 `pixel / scale` 推导），构造成 `ScreenSnapshot`。
+- **动作 RPC 映射**（`Infrastructure/Executors/ICTRLExecutorBridge.swift`）：
+
+| App 动作 DSL（截图像素坐标） | iCTRL RPC（point 坐标） | 说明 |
+|---|---|---|
+| `click X Y` | `tap {x, y}` | `button=right` 时映射为 `long_press` |
+| `double_click X Y` | `double_tap {x, y}` | |
+| `right_click X Y` | `long_press {x, y}` | |
+| `drag X1 Y1 X2 Y2` | `drag {from_x, from_y, to_x, to_y}` | 无起终点但有 `points` 时发 `drag {points:[{x,y}…]}` |
+| `scroll X Y DX DY` | `swipe {direction, distance, x?, y?}` | 方向按 `|dy|≥|dx|` 取 up/down/left/right；距离 = `max(|dx|,|dy|)/scale` 钳制在 30 pt 与屏幕 80% 之间；起始点可选 |
+| `type "…"` | `type {text}` | 空文本忽略 |
+| `press enter/return/search` | `type {text:"", submit:true}` | 由 iCTRL 追加回车/搜索键 |
+| `press home` / `press lock` / `press unlock` | `home` / `lock` / `unlock` | 其他按键 → `.unsupported` |
+| `open_app "名称"` | `resolve_app {text, distance:3}` → `launch_app {bundle_id}` | 优先选 `installed_here` 或 `source=opened_here` 的条目，否则取第一个；解析不到抛 `app_not_resolved` |
+| `open_url "https://…"` | `open_url {url}` | 空地址忽略 |
+| `wait MS` | `wait {duration}` | 秒，钳制 0.05–10 s |
+| `pen`/`marker`/`stroke`/`circle`/`ellipse`/`caption`/`label`/`move`/`escalate`、覆盖层指令 | 不发 RPC | 返回 `.unsupported`；`clear`、`noop`、`say`、`done` 返回 `.ignored`；步骤日志以 `.warning` 可见提示，不中断任务 |
+
+坐标换算：`point = round(pixel / scale, 1)`，再钳制到 `[0, pointWidth] × [0, pointHeight]`（来自当前或上一张截图的 `scale` 与点尺寸，缺失时用默认 `scale=2`）。
+
+### 2.4 后台保活
+
+- `Config/Info.plist` 声明 `UIBackgroundModes: [audio]`。
+- `SilentAudioKeeper`（`@MainActor @Observable`）：`AVAudioSession` 设为 `.playback` + `.mixWithOthers`（不抢占别的 App 音频、不接管 Now Playing），`AVAudioEngine` + `AVAudioPlayerNode` 循环调度 0.75 s 的全零 PCM buffer（单声道、跟随输出采样率、`player.volume = 0`，播完回调自动续播）。
+- 生命周期恢复：监听 `interruptionNotification`（打断结束后重新激活并重启）、`routeChangeNotification`（路由变化后重配重启）、`mediaServicesResetNotification`（丢弃旧引擎重建）；失败写入 `lastError` 并自动重试（重试延迟 0.6 s / 1.0 s），`stop()` 后不再重试；幂等。
+- 开关：设置页「静音音频后台保活」默认开启（`AppSettings.keepAliveEnabled = true`）；开启时开始任务/切后台自动确保运行，关闭后任务终态停止；语音录音期间临时暂停，转写结束后恢复；设置页可手动「测试开启/停止」并查看运行状态与错误。
+
+### 2.5 液态玻璃界面
+
+- `Presentation/DesignSystem/GlassSurface.swift`：统一玻璃表面修饰符 `glassSurface(...)` / `glassCapsule(...)`，全部带 `if #available(iOS 26.0, *)` 守卫。
+  - **iOS 26+**：原生 Liquid Glass —— `glassEffect(_:in:)`（可选 `.tint` 与 `.interactive()`），胶囊形用 `Capsule` 形状，玻璃组用原生 `GlassEffectContainer(spacing:)` 包裹。
+  - **iOS 17.4–18.x**：回退为 `.ultraThinMaterial` + 自适应半透明 tint 填充 + 发丝描边 + 顶部高光渐变 + 阴影，尽量贴近原生玻璃质感。
+- `SkydiveTheme.swift`：浅色/深色自适应色板（珊瑚主强调色 + 靛蓝/琥珀辅助，与 Android 默认墨迹色呼应）、圆角/间距/字号/阴影/动效 token。
+- `SkydiveComponents.swift`：`StatusPill`、`GlassCard`、`GlassButtonStyle`、`StepRow`、`CaptionBar`、`ScreenshotPreview`（含加载 shimmer 与空态）、`ErrorBanner`。
+- `SkydiveBackdrop.swift`：全局渐变背景 + 缓慢漂浮的光斑（`TimelineView`/`Canvas` 低频绘制，尊重「减弱动态效果」）。
+
+## 3. 目录结构
+
+```text
+ios/
+├── project.yml                         XcodeGen 工程定义（App target + 单测 target + scheme，syncedFolder 同步源码）
+├── Config/Info.plist                   真实 Info.plist（后台音频、麦克风说明、ATS 回环例外、竖屏、显示名）
+├── Scripts/
+│   ├── build.sh                        构建脚本（xcodebuild build；支持 DESTINATION / DERIVED_DATA 环境变量）
+│   └── test.sh                         测试脚本（xcodebuild test；同上）
+├── MiniSkydiveIOS.xcodeproj/           xcodegen 生成并提交的 Xcode 工程（含共享 scheme）
+├── MiniSkydiveIOS/
+│   ├── App/                            入口（@main）、RootView、AppContainer（依赖装配/DI）
+│   ├── Presentation/
+│   │   ├── DesignSystem/               设计 token、玻璃表面、通用组件、背景
+│   │   ├── Screens/                    MainScreen（主界面）、SettingsScreen（设置页）
+│   │   └── ViewModels/                 AppModel（@Observable 全局状态与动作）
+│   ├── Domain/
+│   │   ├── Models/                     ActionCommand、ScreenSnapshot、ChatMessage、ReflectionDecision、AppSettings、BrainModels、AutomationModels
+│   │   ├── Protocols/                  LlmService、ASRService、ScreenshotSource、AutomationExecutor、SettingsRepository、ICTRLClientProtocol
+│   │   ├── Parsing/                    ActionParser / LineActionParser（动作 DSL 词法与流式按行解析）
+│   │   ├── Memory/                     MobilePrompts（系统提示词）、ConversationMemory（多模态记忆与压缩）
+│   │   ├── Engine/                     SkydiveBrain（FAST_ACTION / SLOW_REFLECT 闭环状态机）
+│   │   └── Imaging/                    CrosshairRenderer（CoreGraphics/ImageIO 画十字标记）
+│   ├── Infrastructure/
+│   │   ├── ICTRL/                      SecureEnvelope（v1 信封）、ICTRLTokenStore（Keychain）、ICTRLClient（whoami/pair/rpc）
+│   │   ├── Executors/                  ICTRLExecutorBridge（截图源 + 动作执行器 + 坐标换算）
+│   │   ├── LLM/                        OpenAICompatibleClient（SSE 流式 / reflect）、LlmError
+│   │   ├── ASR/                        OpenAICompatibleASRClient（multipart 转写）、ASRError
+│   │   ├── Storage/                    KeychainSettingsStore（设置持久化）
+│   │   └── Audio/                      SilentAudioKeeper（后台保活）、VoiceRecorder（语音输入录音）
+│   └── Resources/Assets.xcassets/      App 图标与强调色
+└── MiniSkydiveIOSTests/
+    ├── DomainTests/                    ActionParser、ConversationMemory、CrosshairRenderer、ReflectionDecision、SkydiveBrain
+    ├── ICTRLTests/                     SecureEnvelopeVector（Python 交叉向量）、ICTRLClient、ICTRLExecutorBridge
+    ├── LLMTests/                       LlmClientStream、LlmClientReflect、ASRClient、URLResolution、SettingsStore
+    └── AppTests/                       AppModelStatus、AppModelTask、AppModelVoice、SilentAudioKeeper
+```
+
+## 4. 扩展点
+
+- **新增执行器 / 截图源**：在 `Infrastructure/` 下实现 `ScreenshotSource`（`captureScreenshot() async throws -> ScreenSnapshot`）与/或 `AutomationExecutor`（`execute(_:snapshot:) async throws -> ActionOutcome`），然后在 `AppContainer.init` 传入（或替换默认的 `ICTRLExecutorBridge`）。不支持的动作请返回 `.unsupported`/`.ignored`，只有真实失败才抛错。`AppContainer` 的 `baseURLProvider` 实时读取 `SettingsBox`，设置页改地址无需重建。
+- **新增 LLM 服务**：实现 `LlmService`（`streamFastAction` 返回 `AsyncThrowingStream<String, Error>`、`reflect` 返回 `ReflectionDecision`、`cancelActiveCall()` 可取消在途请求），在 `AppContainer` 的 `llm:` 参数替换。
+- **新增 ASR 服务**：实现 `ASRService`（`transcribe(audio:filename:settings:) async throws -> String`），在 `AppContainer` 的 `asr:` 参数替换。
+- **新增设置项**：在 `Domain/Models/AppSettings.swift` 增加字段（`Codable` 需用 `decodeIfPresent` + 默认值兼容旧数据），在 `AppModel.saveSettings` 做清洗/钳制，在 `SettingsScreen` 增加对应玻璃卡片组；如需在主界面展示，在 `AppModel` 增加计算属性。
+- **未来扩展方向**：
+  - 本地 ASR（如 SenseVoice / sherpa-onnx）：实现 `ASRService` 并在 `AppContainer` 替换，录音链路无需改动。
+  - 多指手势 / 捏合 / 直接返回键：iCTRL 当前没有对应 RPC，需要 fork iCTRL（Apache-2.0）新增方法后在 `ICTRLExecutorBridge` 补映射。
+  - Live Activity / 灵动岛展示任务状态与审批：需要新增 Widget Extension target（修改 `project.yml` 并重新生成工程）与 ActivityKit。
+  - `screen_text` / `page_source` 辅助观察：iCTRL 已提供 OCR 文本与无障碍树 RPC，可在 `ScreenshotSource` 旁新增观察协议，把结构化屏幕文本并入提示词或在找不到坐标时兜底。
+  - 多机 / 远程访问：当前仅支持本机回环 `127.0.0.1:8200`，`plain:true` 配对也仅回环可用；远程访问开关在 iCTRL 侧默认关闭，如未来支持需改用 X25519 `pub` 配对并注意网络安全。
+
+## 5. 构建与测试
+
+### 环境要求
+
+- macOS + Xcode（实测 **Xcode 27.2 / Build 27B52**，iOS 27.2 模拟器运行时）。
+- [XcodeGen](https://github.com/yonaskolb/XcodeGen)：`brew install xcodegen`（实测 2.49.1；`project.yml` 使用 `type: syncedFolder`，要求 Xcode 16+）。
+- 零第三方依赖：无 `Package.swift` / `Package.resolved` / SPM 配置，全部使用系统框架（SwiftUI、Observation、Foundation、CryptoKit、Security、AVFoundation、CoreGraphics、ImageIO）。
+
+### 生成工程
+
+```bash
+# 在仓库根目录执行
+xcodegen generate --spec ios/project.yml --project ios
+```
+
+`project.yml` 对 `MiniSkydiveIOS/` 与 `MiniSkydiveIOSTests/` 使用 `syncedFolder`：在 Xcode 16+ 下新增/删除源文件一般无需重新生成工程；若修改 `project.yml`、scheme 或 build settings，再重新执行上面的命令。
+
+### 模拟器
+
+实测使用的模拟器为 `MiniSkydive-iPhone17`（iOS 27.2）。若本机没有，可创建：
+
+```bash
+# 查看可用运行时与机型
+xcrun simctl list runtimes
+xcrun simctl list devicetypes | grep -i iphone
+
+# 创建一个 iPhone 17（iOS 27.2 运行时）模拟器
+xcrun simctl create MiniSkydive-iPhone17 com.apple.CoreSimulator.SimDeviceType.iPhone-17 com.apple.CoreSimulator.SimRuntime.iOS-27-2
+```
+
+### 脚本与直接命令
+
+```bash
+# 1) 脚本（默认 DESTINATION=platform=iOS Simulator,name=MiniSkydive-iPhone17，DERIVED_DATA=/tmp/dd-miniskydive-ios）
+ios/Scripts/build.sh
+ios/Scripts/test.sh
+
+# 2) 自定义模拟器 / 派生数据目录
+DESTINATION='platform=iOS Simulator,name=MiniSkydive-iPhone17' DERIVED_DATA=/tmp/dd-final ios/Scripts/build.sh
+DESTINATION='platform=iOS Simulator,name=MiniSkydive-iPhone17' DERIVED_DATA=/tmp/dd-final ios/Scripts/test.sh
+
+# 3) 等价的直接 xcodebuild 命令（在仓库根执行）
+xcodebuild -project ios/MiniSkydiveIOS.xcodeproj -scheme MiniSkydiveIOS \
+  -destination 'platform=iOS Simulator,name=MiniSkydive-iPhone17' \
+  -derivedDataPath /tmp/dd-final clean build
+
+xcodebuild -project ios/MiniSkydiveIOS.xcodeproj -scheme MiniSkydiveIOS \
+  -destination 'platform=iOS Simulator,name=MiniSkydive-iPhone17' \
+  -derivedDataPath /tmp/dd-final test
+```
+
+`build.sh` / `test.sh` 会先 `cd` 到仓库根再调用 `xcodebuild`，额外参数原样透传（例如 `ios/Scripts/test.sh -only-testing:MiniSkydiveIOSTests/ICTRLTests/ICTRLClientTests`）。
+
+### 签名说明
+
+- **模拟器**：`project.yml` 使用手动签名 `CODE_SIGN_STYLE: Manual`、`CODE_SIGN_IDENTITY: "-"`（ad-hoc），`DEVELOPMENT_TEAM` 为空。ad-hoc 签名在模拟器上可用，Keychain 读写（设置与 iCTRL 配对密钥）正常，无需开发者账号。
+- **真机**：在 Xcode 中打开 `ios/MiniSkydiveIOS.xcodeproj`，为 `MiniSkydiveIOS` target 选择自己的 Development Team 与唯一 Bundle ID（免费账号也可），或命令行覆盖：`xcodebuild ... DEVELOPMENT_TEAM=YOURTEAMID -allowProvisioningUpdates`。免费 Apple 账号的签名 7 天过期，需要在 Xcode / 侧载工具里续签；付费开发者账号按 Apple 证书有效期。
+
+### 实测验证结果（2026-12-27，Xcode 27.2 / iOS 27.2 模拟器 `MiniSkydive-iPhone17`）
+
+| 检查项 | 命令 / 方法 | 结果 |
+|---|---|---|
+| 工程可复现 | `xcodegen generate --spec ios/project.yml --project ios` | 成功生成 `ios/MiniSkydiveIOS.xcodeproj`，工程文件内无绝对路径/用户名，无 `xcuserdata`/`DerivedData`/`.xcresult` 产物 |
+| 干净构建 | `xcodebuild ... -derivedDataPath /tmp/dd-final clean build` | `** BUILD SUCCEEDED **` |
+| 全量单元测试 | `xcodebuild ... -derivedDataPath /tmp/dd-final test` | `Executed 265 tests, with 0 failures (0 unexpected)`，`** TEST SUCCEEDED **`，无跳过测试 |
+| 构建产物 Info.plist | `plutil -p …/MiniSkydiveIOS.app/Info.plist` | `CFBundleIdentifier = ai.miniskydive.ios`、`MinimumOSVersion = 17.4`、`CFBundleDisplayName = MiniSkydive`、`UIBackgroundModes = [audio]`、`NSMicrophoneUsageDescription` 存在、`NSAppTransportSecurity` 含 `NSAllowsLocalNetworking = true` 及 `127.0.0.1`/`localhost` 的 `NSExceptionAllowsInsecureHTTPLoads = true` |
+| Domain 依赖边界 | `grep -rhn "^import " ios/MiniSkydiveIOS/Domain \| sort -u` | 仅 `CoreGraphics`、`Foundation`、`ImageIO` |
+| Liquid Glass 守卫 | `grep -rn "if #available(iOS 26" ios/MiniSkydiveIOS` + `grep -rn "glassEffect" …` | 3 处 `if #available(iOS 26.0, *)` 守卫；`glassEffect` 用于卡片/胶囊，`GlassEffectContainer` 用于控件组 |
+| iCTRL 来源注释 | `head -3 ios/MiniSkydiveIOS/Infrastructure/ICTRL/SecureEnvelope.swift` | 文件头保留 `Adapted from iCTRL (https://github.com/OpenMinis/iCTRL, Apache-2.0, Copyright OpenMinis)` |
+| 无 poki / fish-pocket 代码 | `grep -rni "poki\|fish-pocket" ios/` | 无匹配 |
+| 无第三方依赖 | 查找 `Package.swift` / `Package.resolved` / SPM 配置 | 无 |
+| 主界面可渲染（可选） | `xcrun simctl install/launch` + `xcrun simctl io … screenshot` | App 正常启动渲染主界面（标题栏、iCTRL「未启动」状态卡、实时画面空态、字幕条、步骤记录空态、底部输入栏与麦克风/开始任务按钮）；模拟器上连接 `127.0.0.1:8200` 显示 runner 未启动 |
+
+测试类明细（共 17 个测试类 / 265 个用例，全部通过）：
+
+| 目录 | 测试类（用例数） | 小计 |
+|---|---|---|
+| `DomainTests` | `ActionParserTests` (32)、`ConversationMemoryTests` (8)、`CrosshairRendererTests` (3)、`ReflectionDecisionTests` (8)、`SkydiveBrainTests` (17) | 68 |
+| `ICTRLTests` | `ICTRLClientTests` (43)、`ICTRLExecutorBridgeTests` (37)、`SecureEnvelopeVectorTests` (14) | 94 |
+| `LLMTests` | `ASRClientTests` (9)、`LlmClientReflectTests` (9)、`LlmClientStreamTests` (15)、`SettingsStoreTests` (6)、`URLResolutionTests` (11) | 50 |
+| `AppTests` | `AppModelStatusTests` (18)、`AppModelTaskTests` (12)、`AppModelVoiceTests` (13)、`SilentAudioKeeperTests` (10) | 53 |
+
+> 单元测试全部在模拟器上以 mock / fake / `URLProtocol` / 内存存储运行，不访问真实网络与真实设备。测试日志里 `CVPixelBufferCreate returned err -6680` 是模拟器上 CoreGraphics/ImageIO 处理测试用小图（如 `CrosshairRendererTests`、`SkydiveBrainTests`）时的系统日志，不影响测试结果；`Metadata extraction skipped, no AppIntents.framework dependency found` 为无 AppIntents 依赖的常规警告。
+
+## 6. 真机安装 iCTRL runner 与配对步骤要点
+
+> 以下流程依据 iCTRL 官方 `README.md` / `SKILL.md`（调研时 v1.98.26，协议 v1）与本次调研报告整理，**本次开发未在真机上验证端到端流程**；遇到细节差异请以 iCTRL 上游文档与真机界面为准。
+
+### 6.1 准备
+
+- **设备**：iPhone，iOS 17.4 及以上；在 **设置 → 隐私与安全性 → 开发者模式** 打开开发者模式并重启。
+- **安装 runner**：需要侧载 `iCTRLUITests-Runner.ipa`（**必需**，自动化引擎本体）；`iCTRL.ipa` 伴侣 App 可选（用于在手机上挂载/重挂 DDI、启停 runner、查看日志与授权客户端）。
+  - **免费 Apple 账号**：用**最新版 SideStore** 签名安装（7 天证书，到期前在 SideStore 刷新；免费账号同时最多 3 个侧载 App：SideStore + runner 已占 2 个，挂 DDI 的 iCTRL App 与 StikDebug 二选一）。注意 runner 的 IPA 内含嵌套 `.xctest`，需要支持单独签名的侧载工具；上游当前有相关开放 issue（#16/#19 等），若报找不到 `iCTRLUITests.xctest`，优先升级 SideStore 或改用付费开发证书路线。
+  - **付费开发证书**：用 Xcode 打开 iCTRL 工程对真机跑 Product → Test（⌘U），或使用 iCTRL 仓库的 `Scripts/sign-ipa.sh -i iCTRLUITests-Runner.ipa` 生成已签名 IPA 后用 Xcode / Apple Configurator / `ideviceinstaller` 安装。
+- 首次启动需在系统里信任开发证书；首次启动 UI 自动化会话时要求输入锁屏密码；允许通知（长按通知是控制 runner 的主要入口）；允许本地网络。
+
+### 6.2 挂载 Developer Disk Image（DDI）
+
+- XCUITest 依赖 `testmanagerd`，只有在 DDI 挂载期间才存在；**重启后 DDI 会脱落，需要重新挂载再启动 runner**（iCTRL 源码与界面提示称 26.4+ 重启后同样需要重挂；关于是否保持到下次系统更新存在文档冲突，需真机确认）。
+- iOS 17.4–26.3 使用 personalized DDI（约 100 MB，首次挂载需联网让 Apple 签发本机票据）；iOS 26.4+ 使用 cryptex DDI（约 17 MB）。
+- 挂载方式任选其一：
+  - **Mac + Xcode**：连接手机后 Xcode 自动挂载（之后可断开）。
+  - **手机内挂载（无需 Mac）**：iCTRL 伴侣 App「设置 → Runtime requirements → Mount without a Mac…」，或 StikDebug（需要 RemotePairing 格式的配对文件，iLoader 可提供）。
+  - 手机内挂载需要 Wi‑Fi 与 10.7.0.1 回环隧道：iCTRL 文档仍指向 App Store 的 LocalDevVPN（注意 LocalDevVPN 已被 App Store 下架，曾下载过可重下；StikDebug 最新文档改用 Clash Mi + `loopback.yaml` 之类的代理 App 做 10.7.0.1 反射）。**日常调用 runner 不需要 VPN / 本地隧道**，只需挂 DDI 与 SideStore 刷新时使用。
+
+### 6.3 启动 runner
+
+- 点主屏幕上的 `iCTRLUITests-Runner`（或在 iCTRL App 里点「Start Server」）。runner 启动后转到后台常驻，监听 `http://127.0.0.1:8200`；屏幕顶部出现 **“Automation Running”** 横幅，**同时按两个音量键可随时停止**。
+- runner 无界面，控制入口是它的通知（长按展开）：🟢 Server Ready（显示可见性：本机/LAN/附近；可启停远程访问与附近发现、停止服务）、配对请求（✅ Allow / ⛔️ Deny）、停止通知。除 Deny 外都需要手机解锁才能操作。
+- **保持解锁**：建议把自动锁定设为「永不」。锁屏后截图为黑屏、点击无效；操作期间这台手机被“共享”，用户不能同时使用手机。熄屏状态下只读调用可能仍可工作。
+- 默认只监听本机回环（Remote Access 关闭）；MiniSkydive 与 runner 在同一台手机上，**不需要开启远程访问**。
+
+### 6.4 配对（MiniSkydive App）
+
+1. 构建并安装 MiniSkydive App 到同一台 iPhone。
+2. 打开 App → 右上角齿轮进入 **设置** →「iCTRL 引擎」→ 服务地址保持默认 `http://127.0.0.1:8200` → 点 **「检查连接」**：
+   - runner 未启动 / 地址错误 → 状态显示「未启动」并给出连接失败原因；
+   - runner 已启动但尚未配对 → 显示「未配对」；
+   - 已配对且校验通过 → 显示「已就绪」。
+3. 点 **「配对 iCTRL」**：App 会先 `GET /whoami` 取设备 ID，再 `POST /pair {"client_name":"MiniSkydive","plain":true}`（仅接受来自 `127.0.0.1` 的请求，超时 100 s 等待机主操作）。
+4. 在 iPhone 上长按 iCTRL 的**配对请求通知** → 点 **Allow**（需要解锁）。成功后 App 提示「配对成功」，密钥（32 字节）存入 Keychain（service `ai.miniskydive.ios.ictrl-token`）。
+5. 配对密钥在 **30 天无调用后过期**；若 runner 返回 `401` / `auth_failed` / `bad_tag`，App 会清缓存并显示未配对，需要重新点「配对 iCTRL」。设置页也可「解除配对」（仅删除本机 Keychain 记录）。
+
+### 6.5 配置模型
+
+设置 →「模型（OpenAI 兼容）」：
+
+- **Base URL**：默认 `https://api.openai.com/v1`。路径自动补全规则与 Android 端一致：留空回退到 OpenAI 官方 `/v1/chat/completions`；已以 `/chat/completions` 结尾则原样使用；只填主机（无路径或 `/`）补 `/v1/chat/completions`；其他路径后追加 `/chat/completions`。例如 `http://localhost:11434/v1` → `…/v1/chat/completions`，`http://localhost:11434` → `…/v1/chat/completions`。
+- **Model**：例如 `gpt-4o-mini`、`qwen-vl-max` 等支持图像输入（`image_url`）的模型。
+- **API Key**：可留空（本地 Ollama 等无需鉴权的服务）；非空时以 `Authorization: Bearer <key>` 发送。
+- **最大步数**：默认 24，界面范围 2–48。
+- **HTTPS**：ATS 仅对 `127.0.0.1` / `localhost` 配置明文 HTTP 例外并开启 `NSAllowsLocalNetworking`；**远程端点需使用 `https`**。
+- 模型是否已配置只要求 Base URL 与 Model 非空（与 API Key 无关）；未配置时点击开始任务会在界面提示，不会发起调用。
+
+### 6.6 配置语音输入（P1，可选）
+
+设置 →「语音识别（ASR）」：打开「启用语音识别」，填写 Base URL（同上自动补 `/audio/transcriptions` 规则，默认 `https://api.openai.com/v1`）、Model（默认 `whisper-1`）、API Key、Language（默认 `zh`）。启用后主界面输入框右侧出现麦克风按钮：点一下开始录音，再点一下结束并转写，识别文本追加到输入框；失败会在顶部横幅显示原因。
+
+## 7. 已知限制与未验证项
+
+**未验证（本次开发环境限制，如实列出）**：
+
+1. **真机 iCTRL 端到端未验证**：开发机没有真机与可用的 runner；配对、加密信封、截图、动作执行、慢校验只在单元测试与模拟器（runner 未启动时的错误提示）中验证过，未在真机上跑通完整任务。
+2. **后台保活长时间稳定性未验证**：`SilentAudioKeeper` 的状态机与恢复逻辑有单元测试、模拟器上真引擎可启动不崩溃，但锁屏/低电量模式/内存压力/长时间后台（数十分钟至数小时）下能否持续保活未在真机验证；被系统挂起或终止属于预期风险。
+3. **真实麦克风录音未验证**：`VoiceRecorder` / 语音输入链路以 fake 录音器与 mock ASR 单测覆盖，未在真机上验证真实麦克风录音、系统隐私权限弹窗与后台录音行为。
+4. **旧系统回退玻璃材质未实测**：iOS 17.4–18.x 的 `.ultraThinMaterial` 回退路径仅经过编译期与代码路径校验；模拟器运行时为 iOS 27.2，实际走的是 iOS 26+ 原生 `glassEffect`。
+5. **iCTRL runner 真机安装与 DDI 挂载未验证**：第 6 节步骤来自 iCTRL 源码与调研报告，SideStore 免费签名（含 `.xctest` 相关开放 issue #16/#19）、LocalDevVPN/Clash Mi 回环、重启后重挂 DDI 的实际成功率需真机确认。
+
+**已知限制**：
+
+- **Live Activity / 灵动岛未实现**：无 Widget Extension；任务状态与审批提示只在 App 内展示。
+- **锁屏后 iCTRL 不可操作**：锁屏截图为黑、点击无效；长任务需保持解锁并设自动锁定为「永不」，操作期间用户不能同时使用手机。
+- **无多指手势/捏合/直接返回键**：iCTRL 当前无对应 RPC，这些指令会被降级忽略；批注/覆盖层指令（pen/circle/ellipse/caption/label 等）同样只记警告不执行。
+- **中文输入**：经 iCTRL 输入可能走屏幕键盘（拼音逐字，约 1 s/字），速度较慢。
+- **模拟器无法验证真实 runner**：模拟器上连接 `127.0.0.1:8200` 只会得到“未启动”提示，这是预期行为。
+- **iCTRL runner 依赖私有 XCTest/DDI 接口**：随 iOS 版本升级或新硬件形态可能失效，修复取决于上游或自行维护 fork。
+- **免费账号签名/续签运维风险**：7 天证书需定期刷新，过期后 runner 无法启动；免费账号侧载名额仅 3 个。
+- **模型费用与隐私**：任务文本与截图（JPEG）会发送到用户配置的模型服务；ASR 录音在启用语音输入时会发送到配置的 ASR 服务。
+- **屏幕截图分辨率**：默认 `scale=2` 的 JPEG 截图，压缩与缩放可能影响小字识别；模型按截图实际像素坐标输出指令，执行桥负责换算。
+
+## 8. 第三方声明与许可
+
+- 本目录代码随 MiniSkydive 仓库以 **Apache-2.0** 发布。
+- `MiniSkydiveIOS/Infrastructure/ICTRL/SecureEnvelope.swift` 改编自 [iCTRL](https://github.com/OpenMinis/iCTRL)（**Apache-2.0**，Copyright OpenMinis）的协议 v1 信封实现，保留文件头来源署名；信封构造与测试向量与 iCTRL 的 Python 参考客户端交叉验证。
+- `Domain/` 中的脑循环、动作 DSL 解析、对话记忆、提示词与 OpenAI 兼容客户端逻辑移植自本仓库 Android 端 `SkydiveMobileBrain.kt`、`ActionParser.kt`、`ConversationMemory.kt`（含 `MobilePrompts`）、`OpenAICompatibleClient.kt`（Apache-2.0），并按 iOS/iCTRL 能力做了适配（如覆盖层指令忽略、坐标换算、慢校验提示）。
+- 未复制 **poki**（AGPL-3.0）或 **fish-pocket**（MIT + 商业限制）的任何代码。
+- 未引入任何第三方 SPM / CocoaPods / 二进制包依赖，全部使用系统框架（SwiftUI、Observation、Foundation、CryptoKit、Security、AVFoundation、CoreGraphics、ImageIO）。
+
+## 9. 开发 / 调试提示
+
+- **模拟器安装与启动**：
+  ```bash
+  xcrun simctl boot MiniSkydive-iPhone17     # 如尚未启动
+  xcrun simctl install MiniSkydive-iPhone17 /tmp/dd-final/Build/Products/Debug-iphonesimulator/MiniSkydiveIOS.app
+  xcrun simctl launch MiniSkydive-iPhone17 ai.miniskydive.ios
+  xcrun simctl io MiniSkydive-iPhone17 screenshot /tmp/main.png
+  ```
+- **日志**：`xcrun simctl spawn booted log stream --predicate 'process == "MiniSkydiveIOS"'`；Keychain 读写失败会以 `[KeychainSettingsStore]` / `[ICTRLTokenStore]` 前缀打到统一日志。
+- **只跑某组测试**：
+  ```bash
+  xcodebuild -project ios/MiniSkydiveIOS.xcodeproj -scheme MiniSkydiveIOS \
+    -destination 'platform=iOS Simulator,name=MiniSkydive-iPhone17' \
+    -derivedDataPath /tmp/dd-final \
+    -only-testing:MiniSkydiveIOSTests/ICTRLTests test
+  ```
+- **Mock / Fake 位置**：`MiniSkydiveIOSTests/DomainTests/TestSupport.swift`（假截图源、假执行器、假 LLM）、`MiniSkydiveIOSTests/ICTRLTests/ICTRLTestSupport.swift`（URLProtocol mock、信封向量工具）、`MiniSkydiveIOSTests/LLMTests/W3TestSupport.swift`（mock URLProtocol、假密钥存储）、`MiniSkydiveIOSTests/AppTests/AppTestFakes.swift`（假 iCTRL 客户端、假录音器、假音频驱动）。
+- **模拟器卡在 `testmanagerd`**：先 `xcrun simctl shutdown MiniSkydive-iPhone17` 再 `xcrun simctl boot MiniSkydive-iPhone17`，或新建一个干净模拟器（见第 5 节）。
+- **并发构建**：多个 `xcodebuild` 并发会争抢模拟器与 CPU，建议串行并为每次任务使用独立的 `-derivedDataPath`。
