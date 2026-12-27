@@ -133,11 +133,18 @@ struct FloatingCompanionView: View {
     }
 
     private var expandedTransition: AnyTransition {
-        reduceMotion ? .opacity : .opacity.combined(with: .scale(scale: 0.97, anchor: .bottom))
+        reduceMotion
+            ? .identity
+            : .asymmetric(
+                insertion: .opacity.combined(with: .scale(scale: 0.97, anchor: .bottom)),
+                removal: .identity
+            )
     }
 
     private var collapsedTransition: AnyTransition {
-        .opacity
+        reduceMotion
+            ? .identity
+            : .asymmetric(insertion: .opacity, removal: .identity)
     }
 
     // MARK: - Expanded Layout (full floating bar + drawers + cards)
@@ -214,7 +221,7 @@ struct FloatingCompanionView: View {
             style: .regular,
             tint: LiquidGlassDesign.tintColor,
             showsHighlight: true,
-            shadow: LiquidGlassDesign.Shadow.floating
+            shadow: nil
         )
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("MiniSkydive, \(status.label)")
