@@ -30,6 +30,8 @@ struct LiveActivityStatus: Equatable, Sendable {
     var step: Int
     /// 是否有可停止的任务在运行（灵动岛展开态据此显示「停止任务」按钮）。
     var canStop: Bool = false
+    /// 聆听时的输入音量（0…1，量化分档）：灵动岛/锁屏用它驱动语音波形反馈；其它阶段为 0。
+    var audioLevel: Double = 0
 }
 
 /// 灵动岛 / 锁屏实时状态控制器抽象。

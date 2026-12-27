@@ -78,6 +78,8 @@ final class AppModel {
     /// 灵动岛在任务终态（已完成/失败/已停止）停留到该时间点后再切回聆听，给用户结果反馈。
     @ObservationIgnored private var liveActivityHoldUntil: Date?
     @ObservationIgnored private var liveActivityHoldTask: Task<Void, Never>?
+    /// 聆听时向灵动岛低频推送语音音量（分档），避免高频刷新触发系统限流。
+    @ObservationIgnored private var lastLiveActivityLevelPush: TimeInterval = 0
     /// 终态展示保持时长（秒）；测试可缩短。
     static var liveActivityTerminalHold: TimeInterval = 1.2
     /// 当前场景阶段（用于判断是否允许/需要展示灵动岛实时活动）。
@@ -656,7 +658,14 @@ final class AppModel {
             } else {
                 detail = settings.asr.autoStartTask ? "说完自动开始任务" : "说完显示识别文本"
             }
-            return LiveActivityStatus(phase: .listening, headline: "正在聆听…", detail: detail, goal: "", step: 0)
+            return LiveActivityStatus(
+                phase: .listening,
+                headline: "正在聆听…",
+                detail: detail,
+                goal: "",
+                step: 0,
+                audioLevel: Self.quantizedAudioLevel(voiceInputLevel)
+            )
         }
         if isRecordingVoice {
             return LiveActivityStatus(phase: .listening, headline: "正在录音…", detail: "再次点按麦克风结束并识别", goal: "", step: 0)
@@ -1771,9 +1780,11 @@ final class AppModel {
         syncLiveActivity()
     }
 
-    /// 开始以约 20 Hz 采样实时输入音量并平滑，供语音球随音量做形变与脉动。
+    /// 开始以约 20 Hz 采样实时输入音量并平滑，供语音球随音量做形变与脉动；
+    /// 后台灵动岛展示聆听状态时，另以约 1–3 Hz 低频（分 4 档）推送音量驱动波形反馈。
     private func startVoiceLevelMonitor() {
         voiceLevelTask?.cancel()
+        lastLiveActivityLevelPush = 0
         voiceLevelTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: 50_000_000)
@@ -1784,9 +1795,10 @@ final class AppModel {
                 }
                 let target = min(max(self.liveSpeech.audioLevel, 0), 1)
                 let current = self.voiceInputLevel
-                // 上升快、回落慢，接近人声包络的自然起伏。
-                let factor = target > current ? 0.45 : 0.22
+                // 上升快、回落稍慢，接近人声包络的自然起伏。
+                let factor = target > current ? 0.60 : 0.28
                 self.voiceInputLevel = current + (target - current) * factor
+                self.pushVoiceLevelToLiveActivityIfNeeded()
             }
         }
     }
@@ -1795,7 +1807,29 @@ final class AppModel {
     private func stopVoiceLevelMonitor() {
         voiceLevelTask?.cancel()
         voiceLevelTask = nil
+        lastLiveActivityLevelPush = 0
         if voiceInputLevel != 0 { voiceInputLevel = 0 }
+    }
+
+    /// 把 0…1 音量量化成 4 档（0、1/3、2/3、1），降低灵动岛刷新频率与抖动。
+    static func quantizedAudioLevel(_ level: Double) -> Double {
+        let clamped = min(max(level, 0), 1)
+        return (clamped * 3.0).rounded() / 3.0
+    }
+
+    /// 聆听状态且灵动岛正在后台展示时，按音量档位低频推送新状态：
+    /// 有声音约 2.5 次/秒，安静时约 1 次/秒做轻微波形起伏（系统对 Live Activity 更新有限流，避免高频）。
+    private func pushVoiceLevelToLiveActivityIfNeeded() {
+        guard liveActivity.isActive,
+              isLiveListening,
+              !isRunning,
+              liveActivityHoldUntil == nil else { return }
+        let bucket = Self.quantizedAudioLevel(voiceInputLevel)
+        let now = ProcessInfo.processInfo.systemUptime
+        let interval: TimeInterval = bucket > 0 ? 0.4 : 0.9
+        guard now - lastLiveActivityLevelPush >= interval else { return }
+        lastLiveActivityLevelPush = now
+        liveActivity.update(status: liveActivityStatus)
     }
 
     private static func joinVoiceParts(_ parts: [String]) -> String {

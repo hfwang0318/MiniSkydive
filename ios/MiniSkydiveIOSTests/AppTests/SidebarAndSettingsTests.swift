@@ -11,15 +11,15 @@ final class SidebarAndSettingsTests: XCTestCase {
     func testSidebarStateOpenCloseToggleAndTabs() {
         var state = SidebarState()
         XCTAssertFalse(state.isOpen, "默认关闭")
-        XCTAssertEqual(state.selectedTab, .settings, "默认打开设置分组")
+        XCTAssertEqual(state.selectedTab, .records, "默认打开排在第一位的「历史」分组")
 
         state.open()
         XCTAssertTrue(state.isOpen)
-        XCTAssertEqual(state.selectedTab, .settings)
-
-        state.open(tab: .records)
-        XCTAssertTrue(state.isOpen)
         XCTAssertEqual(state.selectedTab, .records)
+
+        state.open(tab: .settings)
+        XCTAssertTrue(state.isOpen)
+        XCTAssertEqual(state.selectedTab, .settings)
 
         state.select(.about)
         XCTAssertTrue(state.isOpen)
@@ -34,11 +34,89 @@ final class SidebarAndSettingsTests: XCTestCase {
         state.toggle()
         XCTAssertFalse(state.isOpen)
 
-        XCTAssertEqual(SidebarTab.allCases, [.settings, .records, .about])
+        XCTAssertEqual(SidebarTab.allCases, [.records, .settings, .about], "历史固定在第一个 tab")
+        XCTAssertEqual(SidebarTab.records.title, "历史")
         XCTAssertEqual(SidebarTab.settings.title, "设置")
-        XCTAssertEqual(SidebarTab.records.title, "记录")
         XCTAssertEqual(SidebarTab.about.title, "关于")
         XCTAssertFalse(SidebarTab.settings.systemImage.isEmpty)
+    }
+
+    // MARK: - 侧边栏左滑关闭手势：垂直滚动不误触
+
+    func testDrawerDragTrackerIgnoresVerticalScroll() {
+        var tracker = SidebarDrawerDragTracker()
+        // 在列表里向下滑：垂直位移大，带一点向左偏移也不能判定为关闭拖动
+        tracker.update(translation: CGSize(width: -8, height: 42))
+        XCTAssertFalse(tracker.isEngaged, "垂直下滑不应触发左滑关闭")
+        XCTAssertTrue(tracker.isRejected)
+        XCTAssertEqual(tracker.offset(translation: CGSize(width: -40, height: 120), drawerWidth: 360), 0)
+        XCTAssertFalse(
+            tracker.shouldClose(
+                translation: CGSize(width: -40, height: 120),
+                predictedEndTranslation: CGSize(width: -220, height: 260),
+                drawerWidth: 360
+            ),
+            "一旦被判定为垂直滚动，本次手势保持忽略"
+        )
+    }
+
+    func testDrawerDragTrackerRejectsDiagonalAndRightwardDrags() {
+        var diagonal = SidebarDrawerDragTracker()
+        diagonal.update(translation: CGSize(width: -22, height: 18))
+        XCTAssertFalse(diagonal.isEngaged, "斜向拖动（水平不足垂直的 1.8 倍）不触发关闭")
+        XCTAssertTrue(diagonal.isRejected)
+
+        var rightward = SidebarDrawerDragTracker()
+        rightward.update(translation: CGSize(width: 30, height: 2))
+        XCTAssertFalse(rightward.isEngaged)
+        XCTAssertTrue(rightward.isRejected)
+
+        var small = SidebarDrawerDragTracker()
+        small.update(translation: CGSize(width: -10, height: 2))
+        XCTAssertFalse(small.isEngaged)
+        XCTAssertFalse(small.isRejected, "未超过最小距离时继续等待方向判定")
+    }
+
+    func testDrawerDragTrackerHorizontalLeftEngagesAndCloses() {
+        var tracker = SidebarDrawerDragTracker()
+        tracker.update(translation: CGSize(width: -26, height: 6))
+        XCTAssertTrue(tracker.isEngaged, "明显向左的水平拖动应跟手")
+        XCTAssertFalse(tracker.isRejected)
+        XCTAssertEqual(tracker.offset(translation: CGSize(width: -80, height: 12), drawerWidth: 360), -80)
+        XCTAssertEqual(tracker.offset(translation: CGSize(width: -500, height: 0), drawerWidth: 360), -360, "偏移不超过侧边栏宽度")
+
+        // 拖动超过宽度 28%：关闭
+        XCTAssertTrue(
+            tracker.shouldClose(
+                translation: CGSize(width: -110, height: 10),
+                predictedEndTranslation: CGSize(width: -140, height: 10),
+                drawerWidth: 360
+            )
+        )
+        // 仅轻微拖动：回弹不关闭
+        XCTAssertFalse(
+            tracker.shouldClose(
+                translation: CGSize(width: -30, height: 4),
+                predictedEndTranslation: CGSize(width: -40, height: 6),
+                drawerWidth: 360
+            )
+        )
+        // 快速水平甩动：预测终点超过一半且仍为水平方向
+        XCTAssertTrue(
+            tracker.shouldClose(
+                translation: CGSize(width: -60, height: 6),
+                predictedEndTranslation: CGSize(width: -240, height: 20),
+                drawerWidth: 360
+            )
+        )
+        // 结束位移突然变成垂直为主：不关闭
+        XCTAssertFalse(
+            tracker.shouldClose(
+                translation: CGSize(width: -60, height: 90),
+                predictedEndTranslation: CGSize(width: -260, height: 300),
+                drawerWidth: 360
+            )
+        )
     }
 
     // MARK: - SettingsEditor：读取

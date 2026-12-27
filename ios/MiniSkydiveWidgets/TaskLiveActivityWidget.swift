@@ -19,8 +19,21 @@ struct TaskLiveActivityWidget: Widget {
             let state = context.state
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    PhaseIcon(phase: state.phase, size: 32)
+                    if state.phase == .listening {
+                        ListeningWaveform(
+                            level: state.audioLevel,
+                            seed: state.updatedAt.timeIntervalSinceReferenceDate,
+                            tint: TaskPhaseStyle.tint(.listening),
+                            barCount: 5,
+                            maxHeight: 28,
+                            barWidth: 3,
+                            spacing: 2
+                        )
                         .padding(.leading, 4)
+                    } else {
+                        PhaseIcon(phase: state.phase, size: 32)
+                            .padding(.leading, 4)
+                    }
                 }
                 DynamicIslandExpandedRegion(.trailing) {
                     PhaseBadge(phase: state.phase)
@@ -42,13 +55,37 @@ struct TaskLiveActivityWidget: Widget {
                     ExpandedFooter(state: state)
                 }
             } compactLeading: {
-                PhaseIcon(phase: state.phase, size: 18)
+                if state.phase == .listening {
+                    ListeningWaveform(
+                        level: state.audioLevel,
+                        seed: state.updatedAt.timeIntervalSinceReferenceDate,
+                        tint: TaskPhaseStyle.tint(.listening),
+                        barCount: 4,
+                        maxHeight: 15,
+                        barWidth: 2.2,
+                        spacing: 1.5
+                    )
+                } else {
+                    PhaseIcon(phase: state.phase, size: 18)
+                }
             } compactTrailing: {
                 Text(TaskPhaseStyle.shortLabel(state.phase))
                     .font(.system(size: 11, weight: .bold))
                     .foregroundStyle(TaskPhaseStyle.tint(state.phase))
             } minimal: {
-                PhaseIcon(phase: state.phase, size: 18)
+                if state.phase == .listening {
+                    ListeningWaveform(
+                        level: state.audioLevel,
+                        seed: state.updatedAt.timeIntervalSinceReferenceDate,
+                        tint: TaskPhaseStyle.tint(.listening),
+                        barCount: 3,
+                        maxHeight: 12,
+                        barWidth: 2.2,
+                        spacing: 1.5
+                    )
+                } else {
+                    PhaseIcon(phase: state.phase, size: 18)
+                }
             }
             .widgetURL(Self.deepLink)
             .keylineTint(TaskPhaseStyle.tint(state.phase))
@@ -67,7 +104,21 @@ private struct LockScreenStatusView: View {
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
-            PhaseIcon(phase: state.phase, size: 40)
+            if state.phase == .listening {
+                ListeningWaveform(
+                    level: state.audioLevel,
+                    seed: state.updatedAt.timeIntervalSinceReferenceDate,
+                    tint: TaskPhaseStyle.tint(.listening),
+                    barCount: 5,
+                    maxHeight: 26,
+                    barWidth: 2.8,
+                    spacing: 2.2
+                )
+                .frame(width: 40, height: 40)
+                .background(TaskPhaseStyle.tint(.listening).opacity(0.18), in: Circle())
+            } else {
+                PhaseIcon(phase: state.phase, size: 40)
+            }
 
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 8) {
@@ -154,6 +205,41 @@ private struct ExpandedFooter: View {
             }
         }
         .padding(.horizontal, 4)
+    }
+}
+
+// MARK: - 聆听语音波形
+
+/// 聆听阶段的语音波形反馈：几根圆角竖条的高度由 App 低频推送的音量档位（0…1，4 档）
+/// 与最近一次更新的时间共同决定；每次状态更新（有声音约 2.5 次/秒、安静约 1 次/秒）
+/// 高度随之起伏，形成类似系统录音的动态效果，避免高频推送被系统限流。
+private struct ListeningWaveform: View {
+    let level: Double
+    let seed: TimeInterval
+    let tint: Color
+    var barCount: Int = 4
+    var maxHeight: CGFloat = 16
+    var barWidth: CGFloat = 2.4
+    var spacing: CGFloat = 1.6
+
+    var body: some View {
+        let clamped = min(max(level, 0), 1)
+        HStack(alignment: .center, spacing: spacing) {
+            ForEach(0..<barCount, id: \.self) { index in
+                let middle = Double(max(barCount - 1, 1)) / 2.0
+                let envelope = 1.0 - abs(Double(index) - middle) / max(middle, 0.5) * 0.34
+                let phase = seed * 5.2 + Double(index) * 1.15
+                let wave = 0.55 + 0.45 * sin(phase) * cos(phase * 0.61 + 0.9)
+                let activity = 0.18 + 0.82 * clamped
+                let ratio = min(1.0, max(0.14, activity * envelope * (0.42 + 0.58 * wave) + 0.10 * clamped))
+                Capsule(style: .continuous)
+                    .fill(tint)
+                    .frame(width: barWidth, height: max(barWidth, maxHeight * ratio))
+            }
+        }
+        .frame(height: maxHeight)
+        .animation(.easeInOut(duration: 0.28), value: level)
+        .accessibilityHidden(true)
     }
 }
 

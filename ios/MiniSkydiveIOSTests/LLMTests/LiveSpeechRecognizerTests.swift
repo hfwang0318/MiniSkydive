@@ -29,6 +29,25 @@ final class LiveSpeechRecognizerTests: XCTestCase {
         XCTAssertFalse(recognizer.isListening)
     }
 
+    func testNormalizedAudioLevelMapsRMSLogarithmically() {
+        // 安静环境 / 无声 → 0
+        XCTAssertEqual(LiveSpeechRecognizer.normalizedAudioLevel(rms: 0), 0, accuracy: 0.0001)
+        XCTAssertEqual(LiveSpeechRecognizer.normalizedAudioLevel(rms: 0.0005), 0, accuracy: 0.0001)
+        // 正常说话（RMS ≈ 0.02）应落在可见中段，而不是被线性映射压得很低
+        let conversational = LiveSpeechRecognizer.normalizedAudioLevel(rms: 0.02)
+        XCTAssertGreaterThan(conversational, 0.35)
+        XCTAssertLessThan(conversational, 0.65)
+        // 较大声音接近 1，并钳制到 0…1
+        XCTAssertGreaterThan(LiveSpeechRecognizer.normalizedAudioLevel(rms: 0.12), 0.8)
+        XCTAssertLessThanOrEqual(LiveSpeechRecognizer.normalizedAudioLevel(rms: 2.0), 1.0)
+        XCTAssertGreaterThanOrEqual(LiveSpeechRecognizer.normalizedAudioLevel(rms: -1.0), 0.0)
+        XCTAssertGreaterThan(
+            LiveSpeechRecognizer.normalizedAudioLevel(rms: 0.08),
+            LiveSpeechRecognizer.normalizedAudioLevel(rms: 0.01),
+            "声音越大映射值越高"
+        )
+    }
+
     func testUnsupportedLocaleWhenRecognizerMissingThrowsUnavailable() async {
         let recognizer = makeRecognizer(recognizerMissing: true)
         do {

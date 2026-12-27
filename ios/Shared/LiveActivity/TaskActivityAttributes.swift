@@ -35,6 +35,8 @@ struct TaskActivityAttributes: ActivityAttributes {
         var canStop: Bool
         /// 最近一次状态变化的时间。
         var updatedAt: Date
+        /// 聆听时的输入音量（0…1，App 侧按 4 档量化后低频推送）；其它阶段为 0。
+        var audioLevel: Double = 0
     }
 
     /// 活动创建时间（整条活动期间不变）。

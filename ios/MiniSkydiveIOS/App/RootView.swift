@@ -11,7 +11,8 @@ struct RootView: View {
 
     @State private var sidebar = SidebarState()
     @State private var detailRoute: HistoryDetailRoute?
-    @GestureState private var drawerDragOffset: CGFloat = 0
+    @State private var drawerDragTracker = SidebarDrawerDragTracker()
+    @State private var drawerDragOffset: CGFloat = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -42,7 +43,7 @@ struct RootView: View {
                     )
                     .frame(width: drawerWidth)
                     .frame(maxHeight: .infinity, alignment: .top)
-                    .offset(x: min(0, drawerDragOffset))
+                    .offset(x: drawerDragOffset)
                     .transition(.move(edge: .leading))
                     .zIndex(2)
                     .simultaneousGesture(drawerDragGesture(width: drawerWidth))
@@ -50,8 +51,11 @@ struct RootView: View {
             }
             .frame(width: proxy.size.width, height: proxy.size.height)
             .animation(reduceMotion ? nil : SkydiveTheme.Motion.standard, value: sidebar.isOpen)
-            .animation(reduceMotion ? nil : SkydiveTheme.Motion.quick, value: drawerDragOffset)
             .simultaneousGesture(edgeOpenGesture)
+            .onChange(of: sidebar.isOpen) { _, _ in
+                drawerDragTracker.reset()
+                drawerDragOffset = 0
+            }
         }
         .task {
             await model.refreshStatus()
@@ -94,17 +98,35 @@ struct RootView: View {
             }
     }
 
-    /// 侧边栏打开时向左拖动关闭（超过宽度 28% 或预测终点超过一半即关闭，否则回弹）。
+    /// 侧边栏打开时向左水平拖动关闭（必须水平向左为主才跟手；超过宽度 28% 或水平预测终点超过一半即关闭，
+    /// 否则回弹）。垂直上下滚动列表不会触发，避免下滑误触收起侧边栏。
     private func drawerDragGesture(width: CGFloat) -> some Gesture {
-        DragGesture(minimumDistance: 16)
-            .updating($drawerDragOffset) { value, state, _ in
-                state = min(0, value.translation.width)
+        DragGesture(minimumDistance: 12)
+            .onChanged { value in
+                guard sidebar.isOpen else { return }
+                drawerDragTracker.update(translation: value.translation)
+                drawerDragOffset = drawerDragTracker.offset(translation: value.translation, drawerWidth: width)
             }
             .onEnded { value in
-                guard sidebar.isOpen else { return }
-                if value.translation.width < -width * 0.28
-                    || value.predictedEndTranslation.width < -width * 0.5 {
+                guard sidebar.isOpen else {
+                    drawerDragTracker.reset()
+                    drawerDragOffset = 0
+                    return
+                }
+                drawerDragTracker.update(translation: value.translation)
+                let shouldClose = drawerDragTracker.shouldClose(
+                    translation: value.translation,
+                    predictedEndTranslation: value.predictedEndTranslation,
+                    drawerWidth: width
+                )
+                drawerDragTracker.reset()
+                if shouldClose {
+                    drawerDragOffset = 0
                     closeSidebar()
+                } else {
+                    withAnimation(reduceMotion ? nil : SkydiveTheme.Motion.quick) {
+                        drawerDragOffset = 0
+                    }
                 }
             }
     }

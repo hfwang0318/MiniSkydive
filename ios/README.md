@@ -5,14 +5,14 @@
 
 MiniSkydive 的 iOS 自控端由两部分组成：
 
-- **MiniSkydive App（本目录，自建 SwiftUI 工程）**：负责“脑”与界面——极简语音球主页（只支持语音交互，无文字输入框）、侧边栏（设置 / 记录 / 关于）、任务历史持久化与详情页、OpenAI 兼容视觉大模型调用、动作 DSL 解析与闭环状态机、对话记忆、持续语音监听、iCTRL 自动检测拉起与语音联动启停、配对管理、灵动岛 / 锁屏实时状态、静音音频后台保活。
+- **MiniSkydive App（本目录，自建 SwiftUI 工程）**：负责“脑”与界面——极简语音球主页（只支持语音交互，无文字输入框）、侧边栏（历史 / 设置 / 关于，历史在第一个 tab）、任务历史持久化与详情页、OpenAI 兼容视觉大模型调用、动作 DSL 解析与闭环状态机、对话记忆、持续语音监听、iCTRL 自动检测拉起与语音联动启停、配对管理、灵动岛 / 锁屏实时状态、静音音频后台保活。
 - **iCTRL runner（侧载的独立自动化引擎，不在本仓库）**：以常驻 XCUITest 进程的形式在手机上运行，默认只监听本机回环 `http://127.0.0.1:8200`，提供截图与点击/滑动/输入/启动 App 等 JSON-RPC 动作。
 
 App 与 runner 之间走 iCTRL 协议 v1：首次在本机回环上 `plain:true` 配对拿到 32 字节密钥，之后所有 `/rpc` 请求与响应都封装在加密信封（HMAC-SHA256 派生密钥 + PRF-CTR 流密码 + 时间戳窗口 + 请求/响应 tag 校验）中。
 
 ## 1. 概述与当前完成范围
 
-**当前状态（已验证，2026-12-27）**：分支 `hfwang0318/ios-voice-ui` 已 rebase 到最新主干 `origin/main`（`d85c166`，含 PR #4：即时快路径、partial 抢先执行、快慢请求模式、微信别名归并与冷启动自动监听重试），双方能力均保留。工程可在 Xcode 27.2 / iOS 27.2 模拟器上干净构建，**全量 442 个单元测试（33 个测试类）全部通过，0 失败**（详见 [第 5 节](#5-构建与测试)）。本轮 UI 优化与交互调整（极简语音球主页 + 侧边栏 + 任务详情页、纯色背景 + 液态玻璃 + 蓝紫液态渐变语音球、只支持语音交互无输入框、iCTRL 自动检测拉起与语音球启停联动、任务历史本地持久化与详情页、灵动岛新展示条件）已在模拟器构建/单测/截图中验证（截图见 `ios/docs/screenshots/`）。
+**当前状态（已验证，2026-12-27）**：分支 `hfwang0318/ios-voice-ui` 已 rebase 到最新主干 `origin/main`（`d85c166`，含 PR #4：即时快路径、partial 抢先执行、快慢请求模式、微信别名归并与冷启动自动监听重试），双方能力均保留。工程可在 Xcode 27.2 / iOS 27.2 模拟器上干净构建，**全量 447 个单元测试（33 个测试类）全部通过，0 失败**（详见 [第 5 节](#5-构建与测试)）。本轮 UI 优化与交互调整（极简语音球主页 + 侧边栏 + 任务详情页、纯色背景 + 液态玻璃 + **Metal 渲染的天蓝液态玻璃语音球（天蓝主体 + 白色高光，实时音量驱动形变 / 波形 / 声波）**、只支持语音交互无输入框、iCTRL 自动检测拉起与语音球启停联动、任务历史本地持久化与详情页、灵动岛新展示条件与**聆听动态语音波形（低频分档音量）**、侧边栏「历史」置于第一个 tab、左滑关闭手势仅识别水平拖动避免下滑误触）已在模拟器构建/单测/截图中验证（截图见 `ios/docs/screenshots/`）。
 
 **此前真机链路（2026-12-27，iPhone 17 Pro / iOS 27.3，旧版界面）已验证**：Xcode 27.2 + 免费个人团队签名安装 App、经 `xcodebuild build-for-testing` / `test-without-building` 启动 iCTRL runner、完成 `plain:true` 配对、跑通一条真实任务（“Open the Settings app”）；iOS 自带语音识别实时监听（持续监听、说完一句自动续听）、后台与锁屏继续识别；语音说一句后自动开始任务；灵动岛 / 锁屏实时状态（聆听 → 思考 → 执行 → 完成 → 约 1.2 s 回到聆听）、展开态「停止任务」按钮、任务执行中语音新指令（barge-in）均已验证。**2026-12-27 真机新增验证（main PR #4）**：语音“打开备忘录/相机/设置/微信”均走零模型即时快路径（4 条步骤、约 1–3 s 完成、未进入模型与慢校验，部分在语音未说完时即由 partial 抢先执行），“打开安居客”（未命中离线目录、回退 App Store 解析）同样即时打开；修复微信被误选为企业微信的问题；实测揭示的冷启动自动监听偶发 `CoreAudio 2003329396` 已改为自动重试一次；barge-in、灵动岛状态/停止按钮与即时路径联动再次实测通过。**2026-12-27 真机补测（hfwangdeiPhone / iPhone 17 Pro / iOS 27.3）**：新版极简语音球主页、任务历史与详情页（含步骤与截图）正常显示；连续「开语音 → 停语音停止 iCTRL → 再开语音自动拉起 iCTRL」在补注册 runner 的 `ictrl://` URL scheme 且 DDI 保持挂载后通过（DDI 由 Mac 挂载，重启需重挂，详见 [第 7 节](#7-已知限制与未验证项) 真机运行环境限制）。真实麦克风音量形变动效、灵动岛新展示条件、失败引导文案真机表现、iOS 17.4–18 回退玻璃仍以模拟器/单测为准。
 
@@ -27,7 +27,7 @@ App 与 runner 之间走 iCTRL 协议 v1：首次在本机回环上 `plain:true`
 | 5 | iCTRL 执行桥：截图（`scale=2`）、像素→point 坐标换算、动作映射、不支持指令优雅降级 | 已完成 | `Infrastructure/Executors/ICTRLExecutorBridge.swift` |
 | 6 | OpenAI 兼容 LLM 客户端：SSE 流式 FAST_ACTION、非流式 SLOW_REFLECT、错误中文可读 | 已完成 | `Infrastructure/LLM/OpenAICompatibleClient.swift` |
 | 7 | 设置持久化（Keychain）：iCTRL 地址、模型、ASR、保活开关 | 已完成 | `Infrastructure/Storage/KeychainSettingsStore.swift` |
-| 8 | SwiftUI 极简语音球主页 + 侧边栏（设置 / 记录 / 关于）+ 全屏任务详情页 + 液态玻璃设计系统（iOS 26+ 原生 / 旧系统回退）+ 纯色深浅背景 + 蓝紫液态渐变语音球（Canvas） | 已完成 | `Presentation/**`、`Presentation/DesignSystem/VoiceOrbView.swift` |
+| 8 | SwiftUI 极简语音球主页 + 侧边栏（历史 / 设置 / 关于）+ 全屏任务详情页 + 液态玻璃设计系统（iOS 26+ 原生 / 旧系统回退）+ 纯色深浅背景 + Metal 渲染天蓝液态玻璃语音球（天蓝主体 + 白色高光，随实时音量形变/波形/声波）+ 灵动岛聆听动态语音波形 | 已完成 | `Presentation/**`、`Presentation/DesignSystem/VoiceOrbView.swift`、`VoiceOrbMetalView.swift`、`MiniSkydiveWidgets/TaskLiveActivityWidget.swift` |
 | 9 | 连接检查、配对/解除配对、手动启动/停止/重新连接 iCTRL、自动启停开关、模型/ASR/保活/外观等设置界面与可见错误反馈 | 已完成 | `Presentation/Screens/SettingsPanel.swift`、`Presentation/ViewModels/SettingsEditor.swift`、`Presentation/ViewModels/AppModel.swift` |
 | 10 | 静音音频后台保活（`UIBackgroundModes: audio` + `AVAudioEngine` 静音循环）与 App 装配/生命周期 | 已完成 | `Infrastructure/Audio/SilentAudioKeeper.swift`、`App/AppContainer.swift` |
 | 11 | 语音球↔iCTRL 启停联动：开启语音前自动检测并拉起 iCTRL（`ictrl://start` + 轮询 `/whoami` 超时）；关闭语音时停止监听、先停运行中任务再 RPC `config{stop_server:true}` 关闭 iCTRL；未安装/超时/未配对/关闭失败可见引导且不阻塞 | 已完成 | `Domain/Services/ICTRLServiceLauncher.swift`、`Domain/Protocols/ICTRLServiceLaunching.swift`、`Infrastructure/Launcher/SystemICTRLURLOpener.swift`、`AppModel.swift` |
@@ -40,23 +40,23 @@ App 与 runner 之间走 iCTRL 协议 v1：首次在本机回环上 `plain:true`
   - **交互入口只有主页语音球**：轻点语音球开启语音（先检测并拉起 iCTRL，见下方「iCTRL 自动拉起与语音联动」），再轻点停止语音并关闭 iCTRL；主页与侧边栏都不再提供文本输入框、发送按钮或「开始任务」文字入口。识别文本只作为字幕实时显示在语音球下方（内部 `taskInput` 仅用于累积当前语音指令，不暴露输入界面）。
   - **实时监听（`ASRSettings.provider == .system`）**：`LiveSpeechRecognizer`（`AVAudioEngine` + `SFSpeechAudioBufferRecognitionRequest`，设备端可用时离线识别，否则系统回退 Apple 服务器）持续监听——中间结果实时显示在语音球下方，检测到人声后连续静音 1.5 s 自动收尾为一句（`final`）并自动开始听下一句（单句 50 s 上限自动轮换）。**说到一半提前执行**：设置「说到一半提前执行」（`ASRSettings.earlyActionOnPartial`，默认开启）打开时，实时中间句命中零模型即时匹配（如“打开备忘录”）立即以 partial 文本抢先启动任务（`partialInstant` 来源，后续同意图 `final` 不重复启动，不同意图取代），未命中即时匹配的中间句满足阈值时发快模型安全试探（`speculativePartialStep`），详见 2.2 节；关闭后只按完整句开始。**识别到一句后立即开始任务**：设置「识别到后立即开始任务」（`ASRSettings.autoStartTask`，默认开启）打开时，收尾出的文本直接作为任务目标自动开始（模型未配置时只提示错误并继续监听）；关闭时只累积并显示识别文本、不自动执行任务（因无文字发送入口，需重新打开该开关后说出新指令才会开始）。手动暂停监听（`liveAutoPaused`）时不自动开始。**任务期间保持监听，新指令打断当前任务（barge-in）**：开始任务时不暂停、不关闭麦克风会话（任务期间的中间结果不写入字幕与灵动岛，避免打断任务显示）；任务执行中识别到新的一句（`final`）时：默认立即中止当前任务——停止旧循环并取消在途模型请求，旧任务剩余动作与结果全部丢弃——并把新句子作为目标自动开始新任务；若该开关关闭，只累积新句子，等当前任务结束后不自动开始。任务到达终态后无需重新开麦即可继续听下一轮（即使任务把别的 App 调到前台、本 App 在后台）；灵动岛先保留「已完成/失败/已停止」约 1.2 s 再切回「聆听」（语音仍开启时；期间用户继续说话会提前结束停留），语音已关闭且无任务运行时活动结束后不再显示。**App 启动不会自动开始监听**（语音球初始静止待命）；点语音球开启后，回到前台 / 任务结束 / 清空会话时自动恢复聆听（仅当语音开关仍开启且 iCTRL 已就绪）；若监听启动失败（如从其他 App 冷启动/首次进入前台偶发 `CoreAudio 2003329396`），且非权限/取消类错误，自动监听会延迟约 0.5 s 自动重试一次，仍失败才暂停并显示错误横幅；App 退到后台或锁屏后已开始的监听仍继续（依赖 `UIBackgroundModes: audio` + 活跃录音音频会话，状态栏显示麦克风使用指示）；若音频会话被系统打断（如来电）或识别失败/结束导致语音被动停止，会同步关闭语音并通过 RPC 停止 iCTRL（若当时无任务运行），回到前台后需再点语音球重开。
   - **云端录音转写（`provider == .openAICompatible`）**：`VoiceRecorder` 录 AAC/m4a（44.1 kHz 单声道）→ `RoutingASRClient` → `OpenAICompatibleASRClient` 调 `/audio/transcriptions`；仍由语音球开启/停止（开启时先拉起 iCTRL），停止时先结束录音转写再关闭 iCTRL。
-  - **实时音量驱动**：`LiveSpeechRecognizing.audioLevel`（默认 0；`LiveSpeechRecognizer` 从音频 tap RMS 计算归一化音量并平滑）→ `AppModel.voiceInputLevel`（20 Hz 平滑采样，上升快/回落慢）→ 语音球 `speechLevel` 驱动边界液态形变、脉动、外晕与波形起伏；非监听阶段回落为 0。
+  - **实时音量驱动**：`LiveSpeechRecognizing.audioLevel`（默认 0；`LiveSpeechRecognizer` 在音频 tap 每帧按 dB 映射 RMS：约 -52 dB→0、-14 dB→1，两句空档也持续计算，带起音快/释放慢平滑）→ `AppModel.voiceInputLevel`（20 Hz 采样，上升系数 0.60 / 回落 0.28）→ 语音球 `speechLevel` 驱动 Metal 球体边界形变、体积脉动、内部声波高光、外圈白色声波环与中心波形条高度/柔光；后台聆听时另按 4 档量化低频推送到灵动岛。非监听阶段回落为 0。
   - 两种方式都会在录音/监听前暂停静音保活、结束后按开关恢复；失败以顶部横幅 / 语音球失败态可见提示。
 - **Live Activity / 灵动岛（已完成，本轮更新展示条件）**：新增 Widget 扩展 `MiniSkydiveWidgets`（`project.yml` 中为 app-extension target，由主 App 嵌入 `PlugIns/MiniSkydiveWidgets.appex`）与 ActivityKit 控制器 `TaskLiveActivityController`。App 退到后台 / 锁屏时（`scenePhase == .inactive` 发起请求，`.background` 兜底重试）在灵动岛与锁屏显示实时状态：紧凑态为阶段图标 + 2 字标签（聆听 / 思考 / 执行 / 完成 / 失败 / 停止 / 待命），展开态为图标 + 主文案 + 说明（中间识别文本 / 动作原文 / 摘要 / 错误）+ 目标行与步骤号，最小态为图标；任务运行中展开态底部提供「停止任务」按钮（`StopTaskLiveActivityIntent`，在 App 进程内后台执行，点按直接停止当前任务、不把 App 切到前台）；回到 App 前台立即移除，前台期间不展示。**新条件**：语音关闭且无任务运行时退后台不显示任何活跃内容；任务运行中始终显示（无论语音是否关闭），到达终态短暂停留约 1.2 s 后结束活动；语音开启时终态停留后切回聆听。详见 [2.6 节](#26-灵动岛--锁屏实时状态live-activity)。
 - **iCTRL 自动拉起与语音联动（已完成）**：语音球开启语音前先调用 `ICTRLServiceLauncher.ensureRunning`——已就绪直接继续；未运行则在前台打开 `ictrl://start?callback=miniskydive://ictrl`（`Info.plist` 声明 `LSApplicationQueriesSchemes: ["ictrl"]`），立即探测一次并轮询 `/whoami`（间隔 0.5 s、超时 12 s），期间语音球显示「正在启动 iCTRL…」；未安装 / 打开失败 / 超时（未挂载 DDI 等）给出中文引导并保持语音关闭，不开始监听。关闭语音时立即取消监听/录音，若任务仍在运行先按既有停止任务逻辑停止任务，等任务终态后再调用 RPC `config{stop_server:true}` 优雅停止 iCTRL；未配对时忽略、失败时仅非阻塞警告，不切换语音球失败态。任务正常结束回到聆听时 iCTRL 保持运行。App 启动 / 回前台只探测 `/whoami`，不自动拉起、不自动监听。侧边栏保留「随语音球自动启停 iCTRL」开关（默认开，持久化）与手动「启动 iCTRL / 重新连接」「检查连接」「停止 iCTRL」。详见 [2.8 节](#28-ictrl-自动拉起与语音联动)。
 
 ### 界面说明
 
-截图随仓库附带于 `ios/docs/screenshots/`（浅色 / 深色待命与聆听、正在启动 iCTRL、iCTRL 拉起失败引导、侧边栏设置 / 记录 / 关于、任务详情）。界面结构：
+截图随仓库附带于 `ios/docs/screenshots/`（浅色 / 深色待命与聆听、正在启动 iCTRL、iCTRL 拉起失败引导、侧边栏历史 / 设置 / 关于、任务详情）。界面结构：
 
 - **主页（`HomeScreen`）**：只支持语音交互的极简页面，**没有文字输入框、对话框、发送按钮或手动开始任务按钮**。
   - 顶部：左上角液态玻璃菜单按钮（打开侧边栏）+ 中间品牌名。
-  - 中央：大号语音球（`VoiceOrbView`，SwiftUI + `Canvas` 绘制的柔和蓝紫液态渐变球；待命缓慢呼吸，聆听自然唤醒并随实时音量产生细腻形变/脉动/波形起伏，思考/执行/完成/失败/停止各有对应色彩与图标；支持减弱动态效果与 VoiceOver 无障碍标签）。
+  - 中央：大号语音球（`VoiceOrbView`：运行时编译的 Metal 着色器绘制天蓝色液态玻璃球体 + 白色高光 / 液态丝带 / 边缘反光；待命缓慢呼吸，聆听自然唤醒并随真实麦克风音量明显形变、脉动、中心 5 根白色波形条增高变亮、外圈白色声波扩散；思考/执行/完成/失败/停止各有对应图标与色系；无 Metal 时回退 SwiftUI 绘制；支持减弱动态效果与 VoiceOver 无障碍标签）。
   - 语音球下方：阶段标题 + 说明/字幕（实时识别文本、错误引导、任务结果等；失败为玫红、完成为翠绿）。
   - 底部：仅在有 iCTRL 启动中等活动状态时显示液态玻璃状态胶囊（如「正在启动 iCTRL…」）与可关闭的错误/提示横幅。
-- **侧边栏（`SidebarView`，左侧滑出抽屉 + 遮罩，点左上角菜单或右滑打开）**：顶部品牌 + 关闭按钮 + 三段分段控件：**设置 / 记录 / 关于**。
+- **侧边栏（`SidebarView`，左侧滑出抽屉 + 遮罩，点左上角菜单或右滑打开）**：顶部品牌 + 关闭按钮 + 三段分段控件：**历史 / 设置 / 关于**（「历史」固定第一个 tab 且默认选中）；向左拖动关闭只在水平向左为主时跟手（垂直位移需小于水平位移的 1/1.8，且松手/预测终点仍以水平为主），在设置或历史列表里上下滑动不会误触收起侧边栏。
   - **设置（`SettingsPanel`）**：iCTRL 引擎（服务地址、「随语音球自动启停 iCTRL」开关、手动「启动 iCTRL / 重新连接」「检查连接」「停止 iCTRL」、连接状态卡、配对/解除配对）、模型（OpenAI 兼容 Base URL / Model / API Key / 最大步数 2–48）、语音识别（启用开关、识别方式、Language、识别到后立即开始任务、说到一半提前执行、OpenAI 兼容 ASR 凭据）、后台保活（开关、状态、测试开启/停止）。修改自动保存。
-  - **记录（`RecordsPanel`）**：当前会话（实时画面、阶段/字幕、步骤列表、清空当前会话）+ 历史任务列表（运行中 / 已完成 / 失败 / 已停止 / 已中断，含状态、指令、耗时、步骤数、截图缩略图；可单条删除或清空全部；点按进入详情）。正在运行的任务也在列表中实时更新。
+  - **历史（`RecordsPanel`）**：当前会话（实时画面、阶段/字幕、步骤列表、清空当前会话）+ 历史任务列表（运行中 / 已完成 / 失败 / 已停止 / 已中断，含状态、指令、耗时、步骤数、截图缩略图；可单条删除或清空全部；点按进入详情）。正在运行的任务也在列表中实时更新。
   - **关于（`AboutPanel`）**：应用图标、版本、应用信息与语音交互使用说明。
 - **任务详情（`TaskHistoryDetailScreen`，`fullScreenCover` 全屏）**：任务状态徽标、指令、开始时间、耗时、步骤数、完成结果/失败原因/停止说明、步骤时间线（每步序号、类型、时间、内容）、截图证据（点击放大查看）、运行中任务的实时步骤与截图；右上角删除（运行中不可删）。
 
@@ -162,7 +162,7 @@ App 与 runner 之间走 iCTRL 协议 v1：首次在本机回环上 `plain:true`
 
 像 macOS 端底部悬浮窗一样，App 退到后台后在灵动岛（及锁屏横幅）展示当前状态；回到 App 即收起。
 
-- **共享类型**：`Shared/LiveActivity/TaskActivityAttributes.swift` 与 `StopTaskLiveActivityIntent.swift` 同时编译进主 App 与 Widget 扩展。前者定义 `TaskActivityAttributes` 与 `ContentState`（`phase` / `headline` / `detail` / `goal` / `step` / `canStop` / `updatedAt`），只依赖 Foundation + ActivityKit；后者提供展开态「停止任务」按钮的 `LiveActivityIntent`（`StopTaskLiveActivityIntent`）与 App 共用的停止信号桥 `LiveActivityStopSignal`。
+- **共享类型**：`Shared/LiveActivity/TaskActivityAttributes.swift` 与 `StopTaskLiveActivityIntent.swift` 同时编译进主 App 与 Widget 扩展。前者定义 `TaskActivityAttributes` 与 `ContentState`（`phase` / `headline` / `detail` / `goal` / `step` / `canStop` / `updatedAt` / `audioLevel`），只依赖 Foundation + ActivityKit；后者提供展开态「停止任务」按钮的 `LiveActivityIntent`（`StopTaskLiveActivityIntent`）与 App 共用的停止信号桥 `LiveActivityStopSignal`。
 - **分层**：`Domain/Protocols/LiveActivityControlling.swift` 定义 `LiveActivityStatus`（`idle/listening/thinking/acting/completed/failed/stopped` 快照）与协议；`Infrastructure/LiveActivity/TaskLiveActivityController.swift` 用 ActivityKit 实现：`Activity.request` 创建、`Activity.update` 原地刷新（更新按调用顺序串行排队）、`Activity.end(.immediate)` 结束；启动时清理上次残留的活动；系统关闭「实时活动」或请求失败时静默忽略（只写 `lastError` 与系统日志 `subsystem=ai.miniskydive.ios, category=LiveActivity`），不影响主流程。
 - **生命周期**：`AppModel.onScenePhaseChange`——`.inactive`（正切到主屏 / 锁屏 / 任务切到别的 App，仍属前台过渡态，是 ActivityKit 允许发起 Live Activity 的时机）按条件调用 `start`；`.background` 若应展示且尚未创建再兜底尝试一次；`.active` 立即 `end`。前台状态变化只更新已存在的活动，不会在前台开启。
 - **展示条件（本轮更新，`AppModel.shouldPresentLiveActivity`）**：
@@ -181,27 +181,25 @@ App 与 runner 之间走 iCTRL 协议 v1：首次在本机回环上 `plain:true`
 | `idle` | 后台待命（ASR 未启用、手动暂停监听且无任务） | 待命中 | 暂停图标 + 待命（灰） |
 
 - **展开态「停止任务」按钮**：`ContentState.canStop` 只在任务运行中（`thinking` / `acting` 等运行分支）为 `true`，`ExpandedFooter` 据此显示「停止任务」按钮，其余阶段显示「点按打开」。按钮触发 `StopTaskLiveActivityIntent`（AppIntents `LiveActivityIntent`）：系统在 **App 进程内**后台执行 `perform()`，不把 App 切到前台；它调用 `LiveActivityStopSignal.requestStop()`（`NSLock` 保护的 `pendingStop` 标记 + `NotificationCenter` 通知 `ai.miniskydive.ios.liveActivity.stopTask`）。`AppModel` 初始化时以主队列 block 观察者监听通知 → `handleLiveActivityStopRequest()`：仅当本实例正在跑任务（`isRunning`）时消费一次待处理标记并调用 `stopTask()`（与 App 内停止按钮相同，写入「已请求停止任务」并产出 `.stopped`）；若请求到达时 App 尚未创建 `AppModel`，待处理标记由初始化时的新实例消费一次；无任务运行时收到信号直接忽略。App 与 `.appex` 的 `Metadata.appintents/extract.actionsdata` 由 Xcode 自动抽取（含 `StopTaskLiveActivityIntent`，`openAppWhenRun=false`）。
-- **界面**：`MiniSkydiveWidgets/TaskLiveActivityWidget.swift` 提供锁屏横幅（深色背景 + 图标 + 主文案 + 徽标 + 说明 + 目标行/步骤号，无按钮）与灵动岛（展开态：图标、主文案、说明、底部目标行 + `第 N 步` + 右侧按钮——任务运行中为「停止任务」，否则为「点按打开」；紧凑态：图标 + 2 字标签；最小态：图标）。点按按钮以外区域通过 `miniskydive://status`（`Config/Info.plist` 注册 `CFBundleURLTypes`，`RootView.onOpenURL` 刷新连接状态）回到 App，回到前台后活动自动结束。
+- **聆听动态语音波形**：`TaskActivityAttributes.ContentState` 新增 `audioLevel`（0…1，`LiveActivityStatus.audioLevel` 传入）。App 在后台聆听且灵动岛活动存在时，`AppModel.startVoiceLevelMonitor` 把 `voiceInputLevel` 量化为 4 档（0、1/3、2/3、1），以约 2.5 次/秒（有声音）/ 约 1 次/秒（安静时轻微起伏）的低频推送更新活动状态；**不会按 20 Hz 高频刷新**（Live Activity 由系统 Widget 机制渲染、系统会限制刷新频率与动画类型，无法像主页语音球那样 30 fps 跟随音量）。Widget 的 `ListeningWaveform`（4/5/3 根圆角竖条）用音量档位 + `updatedAt` 时间计算各条高度：有声音时波形明显增高、随更新起伏，安静时保持低幅轻晃，类似系统录音的视觉反馈；仅在 `listening` 阶段替换图标显示（灵动岛紧凑态/最小态、展开态左侧与锁屏横幅），其它阶段仍显示阶段图标。
+- **界面**：`MiniSkydiveWidgets/TaskLiveActivityWidget.swift` 提供锁屏横幅（深色背景 + 图标/聆听波形 + 主文案 + 徽标 + 说明 + 目标行/步骤号，无按钮）与灵动岛（展开态：图标/聆听波形、主文案、说明、底部目标行 + `第 N 步` + 右侧按钮——任务运行中为「停止任务」，否则为「点按打开」；紧凑态：图标/聆听波形 + 2 字标签；最小态：图标/聆听波形）。点按按钮以外区域通过 `miniskydive://status`（`Config/Info.plist` 注册 `CFBundleURLTypes`，`RootView.onOpenURL` 刷新连接状态）回到 App，回到前台后活动自动结束。
 - **配置**：`Config/Info.plist` 增加 `NSSupportsLiveActivities = true`；Widget 扩展 `Config/WidgetsInfo.plist` 声明 `NSExtensionPointIdentifier = com.apple.widgetkit-extension`，Bundle ID `ai.miniskydive.ios.widgets`。
 
 ### 2.7 语音球视觉与音量驱动
 
 - **展示模型**：`Domain/Models/VoiceOrbState.swift` 定义 `VoiceOrbPhase`（`standby / starting / listening / thinking / acting / completed / failed / stopped`）与 `VoiceOrbPresentation`（`phase / title / detail`，`isAnimating` 仅进行中阶段为 `true`）；`AppModel.voiceOrbPresentation` 由「正在启动 iCTRL / 任务运行中思考与执行 / 语音开关与聆听 / 云端录音或转写 / 终态与保持期 / 前台待命」派生，主页只渲染这一份展示模型，不再展示连接状态卡、实时画面卡片、步骤列表或输入栏。
-- **绘制（`VoiceOrbView`，SwiftUI `TimelineView` + `Canvas`，30 fps，无第三方依赖、未使用 Metal Shader）**：
-  1. 外晕：径向渐变 + 高斯模糊（随呼吸与音量微调强度/半径）；
-  2. 柔化扩散波纹：仅活跃阶段 2 圈缓慢扩散的模糊圆环，避免机械圆环感；
-  3. 液态边界：以圆为基底对 80 个采样点叠加 3/5/2 次低频谐波的径向扰动（形变幅度随阶段与实时音量变化），构成有机、缓慢流动的轮廓；
-  4. 主渐变：左上柔和亮色 → 中间蓝紫 → 右下深蓝紫的线性渐变；
-  5. 球内光影：两团同色系液态光斑（柔和紫 / 天蓝）沿不同相位缓慢漂移，叠加左上椭圆玻璃反光、右下内阴影与贴边细环，全部裁剪在液态边界内；
-  6. 玻璃边缘高光描边，以及中心图形：待命波形图标、聆听/启动中的 5 根圆角波形条（多频叠加 + 音量抬升）、思考的 3 颗缓慢旋转呼吸点、执行的 `hand.tap`、完成勾、失败感叹号、停止方块。
-- **阶段色板与深浅色**：待命为克制的蓝紫渐变；启动/聆听为更明亮的蓝紫 + 天蓝光斑；思考偏靛紫；执行偏紫粉；完成为翡翠绿青；失败为玫红 + 紫光斑；停止为灰紫。所有色值通过 `Color(lightHex:darkHex:)` 跟随系统深浅色自动切换。
+- **Metal 渲染（`VoiceOrbView` + `VoiceOrbMetalView`，无第三方依赖）**：
+  - **运行时编译 MSL + `MTKView`**：`MetalOrbRenderer` 用 `MTLCreateSystemDefaultDevice()` 创建透明背景的 `MTKView`（30 fps、透明清屏、预乘 alpha 混合），通过 `device.makeLibrary(source:)` **运行时编译**内嵌的 MSL 着色器源码并缓存 `MTLRenderPipelineState`（因此不依赖构建期 Metal Toolchain）；全屏三角带 + 片元着色器按运行参数（时间、实时音量、阶段色板、流动/形变速度、是否活跃/是否有动态）程序化绘制整颗球。若设备无 Metal 或着色器编译失败，`VoiceOrbView` 自动回退到 `FallbackVoiceOrbView`（SwiftUI 渐变 + 高光），不会出现空白。
+  - **片元着色器绘制内容**：天蓝色主体（左上亮白蓝 `highlight` → 中间天蓝 `mid` → 右下深蓝 `deep` 的对角渐变）+ 漂移的两团浅色液态光斑（fbm 域扭曲噪声 `orbFBM`）；白色液态丝带 / 焦散高光（沿流动纹理的柔和白色）；左上椭圆镜面高光 + 次级小亮点；底部深色内阴影、左侧柔光与体积感球面光照；左上亮 / 右下柔的玻璃边缘描边与贴边内环；球外光晕与 2 圈缓慢扩散的白色 / 天蓝声波环；聆听 / 启动时随音量增强的内部声波环、中心光晕与球面细密表面波。
+  - **阶段色板与深浅色**：待命 / 启动 / 聆听 / 思考 / 执行为不同明度与偏向的天蓝色变体（配合白色高光，主体改为天蓝 + 白色）；完成（翡翠绿）、失败（玫红）、停止（灰紫）保留语义色系。颜色通过 `Color(lightHex:darkHex:)` 跟随系统深浅色，`MetalVoiceOrbView` 用当前 `colorScheme` 解析 `UITraitCollection` 后传给着色器。
+  - **中心图形（SwiftUI `Canvas` 叠加 + 图标）**：待命波形图标；聆听 / 启动的中心 5 根白色圆角波形条（高度随实时音量明显抬升、叠加多频波动，外层白色柔光随音量增强）；思考的 3 颗缓慢旋转呼吸点；执行的 `hand.tap`、完成勾、失败感叹号、停止方块（白色带阴影）。
 - **动效**：
-  - 待命：多频叠加的缓慢呼吸（约 7 秒周期）+ 极慢光斑流动；
-  - 聆听 / 启动：自然唤醒——呼吸稍快、光斑流动与边界形变更活跃，真实输入音量（`speechLevel`）进一步放大呼吸幅度、液态边界形变、外晕与波形起伏，并叠加柔和扩散波纹；
+  - 待命：多频叠加的缓慢呼吸（约 7 秒周期）+ 极慢光斑 / 液态流动；
+  - 聆听 / 启动：自然唤醒——呼吸稍快、光斑与边界形变更活跃；真实输入音量（`speechLevel`）放大呼吸幅度、整体追加最多约 2.6% 的体积脉动、液态边界形变（活跃时基础形变随音量 ×(0.78+0.48×音量)）、球面表面波、内部声波高光、外圈白色声波环亮度/扩散，并直接拉高中心波形条与柔光；
   - 状态切换：色板与图形通过 `.animation(SkydiveTheme.Motion.standard, value: phase)` 平滑过渡，按压有轻微 scale 反馈；
-  - 终态：静止的单色系液态球与状态图标；
-  - 无障碍：开启「减弱动态效果」时 `TimelineView` 暂停、所有动态与波纹关闭，仅保留静态球体与图标；VoiceOver 标签为「语音球」，value 为阶段与标题，hint 提示轻点开启/停止。
-- **实时音量链路**：`LiveSpeechRecognizing.audioLevel`（协议扩展默认 0；`LiveSpeechRecognizer` 在音频 tap 的 RMS 上做归一化与指数平滑）→ `AppModel` 监听期间以 20 Hz 任务采样并二次平滑（上升系数 0.45 / 回落 0.22）写入 `voiceInputLevel` → `HomeScreen` 传给 `VoiceOrbView(speechLevel:)`；监听停止、失败、取消或重置时停止采样并归零。
+  - 终态：静止的单色系液态球与状态图标（MTKView 暂停并只绘制一帧静态图）；
+  - 无障碍：开启「减弱动态效果」时 `TimelineView` 暂停、MTKView 切换为按需单帧静态渲染（`motion = 0`、`time = 0`，所有动态与声波关闭）；VoiceOver 标签为「语音球」，value 为阶段与标题，hint 提示轻点开启/停止。
+- **实时音量链路**：`LiveSpeechRecognizing.audioLevel`（协议扩展默认 0；`LiveSpeechRecognizer.normalizedAudioLevel(rms:)` 将 RMS 做对数（dB）映射：约 -52 dB→0、-14 dB→1，正常说话 RMS≈0.02 即可落在中段；`BufferRequestBox.append` 在音频线程每帧计算，**换句 / 两句空档也持续更新**，带起音快 / 释放慢平滑，只在整段会话 `teardown` 时归零）→ `AppModel` 监听期间以 20 Hz 采样并二次平滑（上升系数 0.60 / 回落 0.28）写入 `voiceInputLevel` → `HomeScreen` 传给 `VoiceOrbView(speechLevel:)`；后台聆听时 `AppModel.pushVoiceLevelToLiveActivityIfNeeded()` 把音量量化 4 档后约 2.5 次/秒（有声音）/ 约 1 次/秒（安静）低频推送到灵动岛波形；监听停止、失败、取消或重置时停止采样并归零。之前音量不明显的原因与修复：旧实现在换句（`swap` / `endCurrentRequest`）时会清零电平、线性 `rms*9` 映射偏小且缩放/波动幅度过小；现已改为连续对数映射、换句不清零，并放大球体形变、脉动、声波环与波形条的响应。
 
 ### 2.8 iCTRL 自动拉起与语音联动
 
@@ -228,7 +226,7 @@ App 与 runner 之间走 iCTRL 协议 v1：首次在本机回环上 `plain:true`
   - `TaskHistoryStoring` 协议注入（`AppContainer` 默认 `FileTaskHistoryStore()`；测试用 `InMemoryTaskHistoryStore`）。
 - **写入时机**：任务开始时创建 `running` 记录；每条步骤/结果/错误实时追加并持久化；新截图保存为证据；到达 `completed/failed/stopped` 时写入结束时间、结果与最终说明；barge-in、清空会话、停止任务等路径都走统一收尾，保证所有终态都落盘。App 启动时把上次残留的 `running` 记录恢复为 `interrupted`（「已中断」）。
 - **删除 / 清空**：侧边栏记录页支持单条删除与清空全部历史；详情页右上角可删除非运行中记录。
-- **界面**：侧边栏「记录」页展示当前会话（实时画面、阶段、步骤、清空当前会话）与历史任务列表（运行中置顶并随任务实时更新）；点按进入全屏详情页（`TaskHistoryDetailScreen`），展示状态、指令、开始时间、耗时、步骤数、完成结果 / 失败原因 / 停止说明、步骤时间线、截图证据（点击放大）与运行中任务的实时步骤/截图；返回回到侧边栏。
+- **界面**：侧边栏「历史」页展示当前会话（实时画面、阶段、步骤、清空当前会话）与历史任务列表（运行中置顶并随任务实时更新）；点按进入全屏详情页（`TaskHistoryDetailScreen`），展示状态、指令、开始时间、耗时、步骤数、完成结果 / 失败原因 / 停止说明、步骤时间线、截图证据（点击放大）与运行中任务的实时步骤/截图；返回回到侧边栏。
 
 ## 3. 目录结构
 
@@ -357,12 +355,13 @@ xcodebuild -project ios/MiniSkydiveIOS.xcodeproj -scheme MiniSkydiveIOS \
 
 ### 实测验证结果（2026-12-27，Xcode 27.2 / iOS 27.2 模拟器 iPhone 17）
 
-> 说明：并行工作期间共享模拟器 `MiniSkydive-iPhone17` 曾被其他任务删除；语音球 UI 的构建、截图与首轮全量单测在临时新建的隔离 iPhone 17 模拟器 `MiniSkydive-VoiceUI-Shots`（`com.apple.CoreSimulator.SimDeviceType.iPhone-17` + iOS 27.2 运行时）上完成，随后重新创建 `MiniSkydive-iPhone17` 并继续用脚本默认 `DESTINATION` 验证。**rebase 到 main（PR #4）之后**：在重建后的共享模拟器 `MiniSkydive-iPhone17`（UDID `37D9572F-5975-4133-997B-5CE884E22459`）上构建成功并执行全量单测：`Executed 442 tests, with 0 failures (0 unexpected)`、`** TEST SUCCEEDED **`，共 33 个测试类（DomainTests 106、ICTRLTests 103、LLMTests 66、AppTests 167），无跳过测试。
+> 说明：并行工作期间共享模拟器 `MiniSkydive-iPhone17` 曾被其他任务删除；语音球 UI 的构建、截图与首轮全量单测在临时新建的隔离 iPhone 17 模拟器 `MiniSkydive-VoiceUI-Shots`（`com.apple.CoreSimulator.SimDeviceType.iPhone-17` + iOS 27.2 运行时）上完成，随后重新创建 `MiniSkydive-iPhone17` 并继续用脚本默认 `DESTINATION` 验证。**rebase 到 main（PR #4）之后**：在重建后的共享模拟器 `MiniSkydive-iPhone17`（UDID `37D9572F-5975-4133-997B-5CE884E22459`）上构建成功并执行全量单测：`Executed 442 tests, with 0 failures (0 unexpected)`、`** TEST SUCCEEDED **`，共 33 个测试类（DomainTests 106、ICTRLTests 103、LLMTests 66、AppTests 167），无跳过测试。**本轮（Metal 语音球 / 侧边栏手势与历史 tab / 灵动岛聆听波形 / 音量联动）之后**：同一模拟器全量单测 `Executed 447 tests, with 0 failures (0 unexpected)`、`** TEST SUCCEEDED **`（33 个测试类：DomainTests 106、ICTRLTests 103、LLMTests 76、AppTests 162），无跳过测试。
 
 | 检查项 | 命令 / 方法 | 结果 |
 |---|---|---|
 | 构建 | `DESTINATION='platform=iOS Simulator,id=…' DERIVED_DATA=/tmp/dd-voice-ui ios/Scripts/build.sh` | `** BUILD SUCCEEDED **` |
-| 全量单元测试（rebase 后最新） | `DESTINATION='platform=iOS Simulator,id=37D9572F-5975-4133-997B-5CE884E22459' DERIVED_DATA=/tmp/dd-voice-ui ios/Scripts/test.sh` | `Executed 442 tests, with 0 failures (0 unexpected)`，`** TEST SUCCEEDED **`，无跳过测试 |
+| 全量单元测试（本轮最新） | `DESTINATION='platform=iOS Simulator,id=37D9572F-5975-4133-997B-5CE884E22459' DERIVED_DATA=/tmp/dd-voice-ui ios/Scripts/test.sh` | `Executed 447 tests, with 0 failures (0 unexpected)`，`** TEST SUCCEEDED **`，无跳过测试 |
+| 全量单元测试（rebase 后） | 同上（上一提交） | `Executed 442 tests, with 0 failures (0 unexpected)`，`** TEST SUCCEEDED **` |
 | 全量单元测试（rebase 前语音球基线） | 同上（旧提交） | `Executed 387 tests, with 0 failures (0 unexpected)`，`** TEST SUCCEEDED **` |
 | 构建产物 Info.plist | `plutil -p …/MiniSkydiveIOS.app/Info.plist` | `CFBundleIdentifier = ai.miniskydive.ios`、`MinimumOSVersion = 17.4`、`CFBundleDisplayName = MiniSkydive`、`UIBackgroundModes = [audio]`、`NSSupportsLiveActivities = true`、`CFBundleURLTypes` 含 `miniskydive`、`LSApplicationQueriesSchemes = [ictrl]`、`NSMicrophoneUsageDescription` 与 `NSSpeechRecognitionUsageDescription` 存在、`NSAppTransportSecurity` 含 `NSAllowsLocalNetworking = true` 及 `127.0.0.1`/`localhost` 的 `NSExceptionAllowsInsecureHTTPLoads = true` |
 | Domain 依赖边界 | `grep -rhn "^import " ios/MiniSkydiveIOS/Domain \| sort -u` | 仅 `CoreGraphics`、`Foundation`、`ImageIO`（`ICTRLServiceLauncher`、`TaskHistory` 等新类型也保持纯 Swift） |
@@ -370,25 +369,28 @@ xcodebuild -project ios/MiniSkydiveIOS.xcodeproj -scheme MiniSkydiveIOS \
 | 无文字输入主页 | `ICTRLAutoLaunchTests` 中的静态源码断言 + 主页渲染检查（无输入框） | `HomeScreen` / `SidebarView` / `RecordsPanel` / `SettingsPanel` 均不含 `TextField`、`SecureField`、`startTask`、`taskInput`、`发送` 等文字任务入口；主页只渲染语音球 + 状态文案 + 必要状态胶囊/横幅 |
 | 历史持久化与详情页 | `TaskHistoryTests` (10)、`TaskHistoryStoreTests` (9) | 覆盖所有终态写入、步骤/截图上限淘汰、重启恢复为已中断、清空/删除清理截图、详情页展示与运行中实时更新、侧边栏记录页 |
 | 语音球 ↔ iCTRL 联动 | `ICTRLAutoLaunchTests` (27) | 覆盖已运行/拉起成功、未安装、打开失败、超时、取消、未配对关闭忽略、RPC 关闭成功/失败、运行中先停任务再关闭、任务完成保持 iCTRL、自动开关关闭跳过联动、手动启动/重新连接/停止/检查、设置持久化与旧 JSON 兼容 |
-| 语音球视觉 | `VoiceOrbTests` (13) + 模拟器截图 `ios/docs/screenshots/` | 覆盖阶段映射、动画标记、语音开关、灵动岛条件、停止任务联动；截图确认纯色背景、深浅色、蓝紫液态渐变球、波形/失败态/启动中/侧边栏/详情页 |
+| 语音球视觉 / 音量联动 | `VoiceOrbTests` (14) + 模拟器截图 | 覆盖阶段映射、动画标记、语音开关、灵动岛条件、停止任务联动、`voiceInputLevel` 跟随 `audioLevel` 并限流分档推送到灵动岛、`OrbUniforms` 144 字节布局；`LiveSpeechRecognizerTests` (6) 覆盖 dB 归一化映射；模拟器截图确认纯色背景、深浅色、新天蓝 Metal 球体与 0 / 0.5 / 0.95 音量下波形与声波差异 |
+| 侧边栏手势与历史 tab | `SidebarAndSettingsTests` (11) | 覆盖 tab 顺序 `[.records, .settings, .about]`、默认选中历史、标题「历史」；`SidebarDrawerDragTracker` 验证垂直下滑 / 斜向 / 向右拖动不触发关闭、水平左拖跟手与阈值/预测终点关闭 |
+| 灵动岛聆听波形 | `AppModelLiveActivityTests` + `VoiceOrbTests` + `TaskLiveActivityWidget.swift` 编译 | `LiveActivityStatus.audioLevel` 4 档量化随 `voiceInputLevel` 推送且限制更新次数（不按 20 Hz 刷屏）；Widget 扩展随主 target 编译进 App 与 `.appex` |
+| Metal 着色器 | `grep -rn "makeLibrary" ios/MiniSkydiveIOS/Presentation/DesignSystem/VoiceOrbMetalView.swift` | 运行时编译 MSL，无 `.metal` 构建文件；无 Metal 设备/编译失败回退 SwiftUI 球体 |
 | 无 poki / fish-pocket 代码 | `grep -rni "poki\|fish-pocket" ios/` | 无匹配 |
 | 无第三方依赖 | 查找 `Package.swift` / `Package.resolved` / SPM 配置 | 无 |
 | 临时截图注入已移除 | `grep -rn "ScreenshotSupport\|MINISKYDIVE_SHOT" ios/MiniSkydiveIOS ios/MiniSkydiveIOSTests` | 无匹配；`MiniSkydiveIOSApp.swift` 与 `RootView.swift` 已恢复产品初始状态 |
 | Widget 扩展嵌入 | `ls …/MiniSkydiveIOS.app/PlugIns` + `plutil -p …/MiniSkydiveWidgets.appex/Info.plist` | `MiniSkydiveWidgets.appex` 存在；`CFBundleIdentifier = ai.miniskydive.ios.widgets`、`CFBundlePackageType = XPC!`、`NSExtensionPointIdentifier = com.apple.widgetkit-extension`、`MinimumOSVersion = 17.4` |
 | 灵动岛停止按钮元数据 | 检查 App 与 `.appex` 内 `Metadata.appintents/extract.actionsdata` | 两端均含 `StopTaskLiveActivityIntent`，`title = 停止任务`，`openAppWhenRun = false` |
 
-测试类明细（共 33 个测试类 / 442 个用例，全部通过）：
+测试类明细（共 33 个测试类 / 447 个用例，全部通过）：
 
 | 目录 | 测试类（用例数） | 小计 |
 |---|---|---|
 | `DomainTests` | `ASRSettingsTests` (5)、`ActionParserTests` (32)、`ActionParserModelOutputTests` (6)、`ConversationMemoryTests` (9)、`CrosshairRendererTests` (3)、`InstantCommandMatcherTests` (8)、`ReflectionDecisionTests` (8)、`SkydiveBrainFastPathTests` (15)、`SkydiveBrainTests` (20) | 106 |
 | `ICTRLTests` | `ICTRLClientTests` (43)、`ICTRLExecutorBridgeOpenAppTests` (9)、`ICTRLExecutorBridgeTests` (37)、`SecureEnvelopeVectorTests` (14) | 103 |
-| `LLMTests` | `ASRClientTests` (9)、`LiveSpeechRecognizerTests` (5)、`LlmClientReflectTests` (12)、`LlmClientStreamTests` (17)、`SettingsStoreTests` (6)、`SystemSpeechASRClientTests` (6)、`TaskHistoryStoreTests` (9)、`URLResolutionTests` (11) | 75 |
-| `AppTests` | `AppModelInstantTaskTests` (2)、`AppModelLiveActivityTests` (16)、`AppModelLiveVoiceTests` (22)、`AppModelPartialPreemptTests` (7)、`AppModelStatusTests` (18)、`AppModelTaskTests` (12)、`AppModelVoiceTests` (13)、`ICTRLAutoLaunchTests` (27)、`SidebarAndSettingsTests` (8)、`SilentAudioKeeperTests` (10)、`TaskHistoryTests` (10)、`VoiceOrbTests` (13) | 158 |
+| `LLMTests` | `ASRClientTests` (9)、`LiveSpeechRecognizerTests` (6)、`LlmClientReflectTests` (12)、`LlmClientStreamTests` (17)、`SettingsStoreTests` (6)、`SystemSpeechASRClientTests` (6)、`TaskHistoryStoreTests` (9)、`URLResolutionTests` (11) | 76 |
+| `AppTests` | `AppModelInstantTaskTests` (2)、`AppModelLiveActivityTests` (16)、`AppModelLiveVoiceTests` (22)、`AppModelPartialPreemptTests` (7)、`AppModelStatusTests` (18)、`AppModelTaskTests` (12)、`AppModelVoiceTests` (13)、`ICTRLAutoLaunchTests` (27)、`SidebarAndSettingsTests` (11)、`SilentAudioKeeperTests` (10)、`TaskHistoryTests` (10)、`VoiceOrbTests` (14) | 162 |
 
 > 单元测试全部在模拟器上以 mock / fake / `URLProtocol` / 内存存储运行，不访问真实网络与真实设备。测试日志里 `CVPixelBufferCreate returned err -6680` 是模拟器上 CoreGraphics/ImageIO 处理测试用小图（如 `CrosshairRendererTests`、`SkydiveBrainTests`）时的系统日志，不影响测试结果。
 >
-> 截图：`ios/docs/screenshots/` 下共 11 张（`home-standby-light/dark.png`、`home-listening-light/dark.png`、`home-launching-light.png`、`home-ictrl-failed-light.png`、`sidebar-settings-light/dark.png`、`sidebar-records-light.png`、`sidebar-about-dark.png`、`task-detail-light.png`），均为模拟器 `xcrun simctl io screenshot` 实拍；截图用的临时状态注入代码（`ScreenshotSupport` 与启动/RootView 钩子）已在提交前删除。
+> 截图：`ios/docs/screenshots/` 下共 11 张（`home-standby-light/dark.png`、`home-listening-light/dark.png`、`home-launching-light.png`、`home-ictrl-failed-light.png`、`sidebar-settings-light/dark.png`、`sidebar-records-light.png`、`sidebar-about-dark.png`、`task-detail-light.png`），均为模拟器 `xcrun simctl io screenshot` 实拍；其中 6 张主页截图（待命/聆听浅深色、启动中、iCTRL 拉起失败）已于 2026-12-27 按新版 Metal 天蓝语音球重拍（聆听为固定音量 0.55 的场景渲染），侧边栏/详情页 5 张沿用上一版界面；截图用的临时状态注入代码（`ScreenshotSupport` / 环境变量预览钩子）已在提交前删除（`grep -rn "MINISKYDIVE_ORB_PREVIEW" ios/` 无匹配）。
 
 ## 6. 真机安装 iCTRL runner 与配对步骤要点
 
@@ -475,10 +477,11 @@ xcodebuild -project ios/MiniSkydiveIOS.xcodeproj -scheme MiniSkydiveIOS \
 - **冷启动自动监听修复**：从微信前台用 `devicectl` 冷启动 App，修复前两次复现 `无法开始语音输入：系统语音识别不可用：无法启动麦克风：未能完成操作。(com.apple.coreaudio.avfaudio 错误 2003329396。)` 并暂停监听；加入自动重试一次后，重新安装并从微信前台冷启动，约 2–4 s 后稳定显示「正在聆听，随时说话」，无错误横幅，随后语音“打开设置”成功即时打开。
 - **rebase 后真机冒烟（2026-12-27，提交 `2b1da52`，iPhone 17 Pro / iOS 27.3）**：新构建安装启动后主页语音球正常显示（待命）；点语音球进入「正在聆听」（顶部麦克风指示亮起，iCTRL 已配对且在线）；朗读“打开备忘录”时中间句先显示“打开”，随后打开系统备忘录，记录页显示「已打开备忘录」、步骤为「即时快路径：open_app "备忘录"（无需调用模型）」→ `open_app` → `launch_app 备忘录 (com.apple.mobilenotes)`（共 4 条、21:24:49–21:24:51，无模型调用）；后台灵动岛紧凑态先显示绿色勾「完成」，约 1.2 s 后回到蓝色波形「聆听」；点灵动岛回到 App 后活动移除并保持聆听；再点语音球停止语音后回到「待命」，iCTRL runner 进程退出、`/whoami` 不可达；语音关闭且无任务时切到系统设置 App，灵动岛无任何活动（新展示条件已验证）。**未能自动化的一步**：停止语音后 runner 已退出、无外部点击注入通道，因此“停止后再点语音球由 App 自动打开 `ictrl://start` 拉起 runner”未在本次新构建上自动复测（上轮真机已由用户手动验证通过；本轮验证了同一 URL `ictrl://start?callback=miniskydive://ictrl` 经 `devicectl --payload-url` 拉起 runner 约 2 s 内 `/whoami` 可达，且 `ICTRLAutoLaunchTests` 单测覆盖拉起/超时/未安装等分支）。
 - **未在真机单独确认**：非即时指令的快模型 partial 安全试探是否在语音中间句实际触发、rescue 请求在真机 6144 token 思考耗尽场景的触发、`earlyActionOnPartial` 开关在设置页的交互（组件与持久化有单测）、长时后台与弱网/超时场景。
+- **Metal 天蓝语音球真机渲染（2026-12-27，iPhone 17 Pro / iOS 27.3）**：新构建安装启动后，待命态天蓝 + 白色高光 Metal 语音球在真机正常渲染（深色主题截图确认，无黑底/透明异常）；因当次 Mac 与设备间 usbmux/USB 通道不可用（`iproxy` 无法转发，仅 CoreDevice / 设备本机 `127.0.0.1:8200` 可用），未能在真机上自动化点击语音球/朗读复测聆听态音量形变、灵动岛聆听波形与侧边栏手势；这些由模拟器固定音量渲染截图与新增单测覆盖。
 
 **未验证（截至 2026-12-27，如实列出）**：
 
-0. **本轮 UI 优化与交互变更的真机覆盖范围**：已真机验证新主页/侧边栏/历史详情页渲染、持续语音监听、点语音球停止语音并停止 iCTRL、语音开启后台灵动岛「聆听 → 完成 → 聆听」、语音关闭无任务后台不显示灵动岛；连续开关语音自动停止/拉起 iCTRL 在上一轮由用户手动验证通过，本轮新构建因停止后无法自动点击未复测自动拉起一步（详见本节开头 rebase 后真机冒烟记录）；**尚未真机复验**：蓝紫液态语音球随真实麦克风音量的形变/脉动强度、任务运行中语音关闭时灵动岛仍显示、未安装/超时/DDI 引导文案在真机上的实际表现、iOS 17.4–18 回退玻璃与语音球表现、云端 ASR 路径。
+0. **本轮 UI 优化与交互变更的真机覆盖范围**：已真机验证新主页/侧边栏/历史详情页渲染、持续语音监听、点语音球停止语音并停止 iCTRL、语音开启后台灵动岛「聆听 → 完成 → 聆听」、语音关闭无任务后台不显示灵动岛；连续开关语音自动停止/拉起 iCTRL 在上一轮由用户手动验证通过，本轮新构建因停止后无法自动点击未复测自动拉起一步（详见本节开头 rebase 后真机冒烟记录）；**尚未真机复验**：新版 Metal 天蓝语音球随真实麦克风音量的形变/脉动强度与中心波形响应、灵动岛聆听动态语音波形（受系统刷新限流，只做 4 档低频反馈）、侧边栏新「历史」首位 tab 与水平方向锁定手势（仅单测/静态验证）、任务运行中语音关闭时灵动岛仍显示、未安装/超时/DDI 引导文案在真机上的实际表现、iOS 17.4–18 回退玻璃与语音球表现、云端 ASR 路径。
 1. **SideStore 侧载与免 Mac 重挂 DDI 未验证**：真机 runner 走的是 Xcode `build-for-testing` / `test-without-building` + USB 路线（已跑通）；SideStore 免费签名（含 `.xctest` 相关开放 issue #16/#19）、StikDebug + Clash Mi `loopback.yaml` 在手机内重挂 DDI、LocalDevVPN 路线均未安装/验证。
 2. **后台保活长时间稳定性未验证**：`SilentAudioKeeper` 的状态机与恢复逻辑有单元测试、模拟器上真引擎可启动不崩溃，但锁屏/低电量模式/内存压力/长时间后台（数十分钟至数小时）下能否持续保活未在真机验证；被系统挂起或终止属于预期风险。
 3. **灵动岛 / 锁屏实时状态未覆盖项**：此前真机已验证（旧版界面/旧条件）灵动岛紧凑态（主屏 / 系统设置 App 前台）、展开态、聆听/思考/执行/完成/停止阶段切换、展开态「停止任务」按钮、任务执行中语音新指令（barge-in）切换任务与回到 App 后移除；**本轮新增的展示条件（语音关闭且无任务不显示、任务运行中无论语音开关均显示、终态后结束活动）未在真机复验**；**锁屏横幅样式与最小态（多活动并存时）未在真机截图确认**（锁屏截图在 iCTRL 下为黑屏），iOS 17.4–18 的表现、用户首次「允许实时活动」弹窗、后台待命超过 8 小时被系统自动清理后的表现未逐一实测。
@@ -495,7 +498,7 @@ xcodebuild -project ios/MiniSkydiveIOS.xcodeproj -scheme MiniSkydiveIOS \
   - **免 Mac 重挂 DDI 的额外条件**：需在手机装 iCTRL 伴侣 App（已安装并授权本地网络）+ 导入配对文件 + 下载 DDI 镜像 + 本地回环 VPN。**LocalDevVPN 已从 App Store 下架**；**StikDebug 不在 App Store**，需侧载 IPA（如 GitHub `StikDebug/StikDebug` release 3.4.0），且依赖 **Clash Mi**（App Store 可下）配合 `loopback.yaml` 的 `tun.loopback-address: 10.7.0.1`；**Shadowrocket 不具备 `loopback-address` 本地回环映射能力，不适用**。本次真机未安装/验证该免 Mac 方案；重启后仍需 Mac 重挂 DDI。
   - **免费 Apple Development 证书 7 天有效期**：当前签名有效期至 2027-01-03（Team `88D7XD6CNF`），过期后 App、iCTRL runner、iCTRL 伴侣 App 均需重新签名安装；重建 runner 后必须重新确认/补上 `ictrl://` URL scheme 并重签。
   - **`stop_server` 为异步停止**：iCTRL 的 `config{stop_server:true}` 返回 `stopping:true` 后约 1 秒才真正停止监听；关闭语音后若立刻（约 1 秒内）再次点语音球，可能出现 `ictrl://start` 与正在退出的 runner 竞态，建议稍等片刻再开启。App 侧当前直接信任 RPC 成功并更新本地状态，未等待服务真正下线。
-- **Live Activity / 灵动岛限制**：只在 App 退到后台/锁屏时出现，回到前台即移除（前台状态以 App 内界面为准）；语音关闭且无运行中任务时不展示任何活跃内容（本轮新增条件）；任务运行中无论语音开关均展示，终态短暂停留约 1.2 s 后结束（语音仍开启则切回聆听）；展开态可在任务运行中点「停止任务」（仅停止当前任务，不提供确认/取消等其他操作；紧凑/最小态与锁屏横幅无按钮，点按回到 App）；系统关闭「实时活动」时静默不显示；活动在后台最多保留约 8 小时（系统限制）；App 被强杀时残留的活动会在下次启动 App 时清理；后台若因系统调度被挂起，灵动岛停留在最后一次状态（App 未加 `staleDate`）。
+- **Live Activity / 灵动岛限制**：只在 App 退到后台/锁屏时出现，回到前台即移除（前台状态以 App 内界面为准）；语音关闭且无运行中任务时不展示任何活跃内容（本轮新增条件）；任务运行中无论语音开关均展示，终态短暂停留约 1.2 s 后结束（语音仍开启则切回聆听）；**聆听动态语音波形受系统限流**：Live Activity 由 Widget 机制渲染，无法像主页语音球那样 30 fps 跟随音量；App 只把音量量化 4 档并约 2.5 次/秒（有声音）/ 约 1 次/秒（安静）低频推送，Widget 用档位 + 更新时间计算竖条高度做类似系统录音的视觉反馈，系统可能进一步合并/延迟更新，不保证逐帧流畅；展开态可在任务运行中点「停止任务」（仅停止当前任务，不提供确认/取消等其他操作；紧凑/最小态与锁屏横幅无按钮，点按回到 App）；系统关闭「实时活动」时静默不显示；活动在后台最多保留约 8 小时（系统限制）；App 被强杀时残留的活动会在下次启动 App 时清理；后台若因系统调度被挂起，灵动岛停留在最后一次状态（App 未加 `staleDate`）。
 - **锁屏后 iCTRL 不可操作**：锁屏截图为黑、点击无效；长任务需保持解锁并设自动锁定为「永不」，操作期间用户不能同时使用手机。
 - **无多指手势/捏合/直接返回键**：iCTRL 当前无对应 RPC，这些指令会被降级忽略；批注/覆盖层指令（pen/circle/ellipse/caption/label 等）同样只记警告不执行。系统提示词已按 iOS 能力重写、不再列出这些指令；若模型仍只输出这类指令，该轮按无效输出重试，连续 3 轮则明确失败，不会误判为“已完成”。
 - **中文输入**：经 iCTRL 输入可能走屏幕键盘（拼音逐字，约 1 s/字），速度较慢。
@@ -513,7 +516,7 @@ xcodebuild -project ios/MiniSkydiveIOS.xcodeproj -scheme MiniSkydiveIOS \
 - `MiniSkydiveIOS/Infrastructure/ICTRL/SecureEnvelope.swift` 改编自 [iCTRL](https://github.com/OpenMinis/iCTRL)（**Apache-2.0**，Copyright OpenMinis）的协议 v1 信封实现，保留文件头来源署名；信封构造与测试向量与 iCTRL 的 Python 参考客户端交叉验证。
 - `Domain/` 中的脑循环、动作 DSL 解析、对话记忆、提示词与 OpenAI 兼容客户端逻辑移植自本仓库 Android 端 `SkydiveMobileBrain.kt`、`ActionParser.kt`、`ConversationMemory.kt`（含 `MobilePrompts`）、`OpenAICompatibleClient.kt`（Apache-2.0），并按 iOS/iCTRL 能力做了适配：系统提示词按 iOS 能力重写（去除 iOS 不支持的画笔/覆盖层与 back/recent 指令，补充返回手势、`App-Prefs:root` 打开设置、输入框聚焦、键盘与 `press home` 等 iOS 规则）；覆盖层指令忽略、坐标换算、慢校验提示、无效指令轮次重试/失败。
 - 未复制 **poki**（AGPL-3.0）或 **fish-pocket**（MIT + 商业限制）的任何代码。
-- 未引入任何第三方 SPM / CocoaPods / 二进制包依赖，全部使用系统框架（SwiftUI、Observation、Foundation、CryptoKit、Security、AVFoundation、CoreGraphics、ImageIO）。
+- 未引入任何第三方 SPM / CocoaPods / 二进制包依赖，全部使用系统框架（SwiftUI、Observation、Foundation、CryptoKit、Security、AVFoundation、Observable / ActivityKit / WidgetKit / AppIntents、Metal / MetalKit、CoreGraphics、ImageIO）。语音球 Metal 着色器源码内嵌在 `VoiceOrbMetalView.swift` 中运行时编译，无需安装 Xcode Metal Toolchain，也不依赖 `.metal` 构建文件。
 
 ## 9. 开发 / 调试提示
 

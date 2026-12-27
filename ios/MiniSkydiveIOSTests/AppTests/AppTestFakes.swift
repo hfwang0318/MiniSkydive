@@ -563,6 +563,8 @@ final class FakeLiveSpeechRecognizer: LiveSpeechRecognizing {
     private(set) var finishCallCount = 0
     private(set) var cancelCallCount = 0
     private(set) var lastLanguage: String?
+    /// 测试驱动的实时输入音量（0…1）。
+    var audioLevel: Double = 0
     private var onEvent: (@MainActor (LiveSpeechEvent) -> Void)?
 
     func start(language: String, onEvent: @escaping @MainActor (LiveSpeechEvent) -> Void) async throws {

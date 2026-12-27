@@ -51,8 +51,17 @@ final class LiveSpeechRecognizer: LiveSpeechRecognizing {
 
     var isListening: Bool { isActive && !isStopping && !isSessionEnded }
 
-    /// 当前麦克风输入音量（0…1，来自每帧 RMS），用于语音球随音量形变与脉动。
+    /// 当前麦克风输入音量（0…1，来自每帧 RMS 的对数映射），用于语音球随音量形变与脉动。
     var audioLevel: Double { Double(requestBox.currentLevel()) }
+
+    /// 把音频帧 RMS 映射为 0…1 的可见音量：以 dB 计，约 -52 dB 为 0、-14 dB 为 1。
+    /// 相比线性 `rms * k`，正常说话（RMS 约 0.01–0.15）也能覆盖足够宽的可见幅度。
+    nonisolated static func normalizedAudioLevel(rms: Float) -> Float {
+        guard rms > 0 else { return 0 }
+        let db = Float(20.0 * log10(Double(max(rms, 1e-5))))
+        let normalized = (db + 52.0) / 38.0
+        return min(max(normalized, 0), 1)
+    }
 
     init(maxUtteranceDuration: TimeInterval = 50,
          finalizeGrace: TimeInterval = 0.9,
@@ -342,6 +351,7 @@ final class LiveSpeechRecognizer: LiveSpeechRecognizing {
         utteranceGeneration += 1
         utteranceText = ""
         requestBox.endCurrentRequest()
+        requestBox.resetLevel()
         currentTask?.cancel()
         currentTask = nil
         if let engine = audioEngine {
@@ -544,34 +554,32 @@ private final class BufferRequestBox: @unchecked Sendable {
     /// 人声能量阈值（Float32 采样 RMS，约 -40 dBFS）：低于它视为静音。
     private let loudThreshold: Float = 0.01
 
-    /// 替换当前识别请求并重置每句的语音检测状态。
+    /// 替换当前识别请求并重置每句的语音检测状态（音量电平保持连续，不在换句瞬间归零）。
     func swap(_ newRequest: SFSpeechAudioBufferRecognitionRequest?) -> SFSpeechAudioBufferRecognitionRequest? {
         lock.lock()
         let old = request
         request = newRequest
         lastLoudTime = Self.now()
         detectedSpeech = false
-        level = 0
         lock.unlock()
         return old
     }
 
     func append(_ buffer: AVAudioPCMBuffer) {
-        lock.lock()
-        // 两句之间的空档（没有活动识别请求）直接丢弃音频，不做能量计算。
-        guard let request else {
-            level = 0
-            lock.unlock()
-            return
-        }
         let rms = Self.rms(of: buffer)
-        request.append(buffer)
-        // 说话 RMS 约 0.02–0.12：线性映射并钳制到 0…1，再做轻微平滑，避免音量指针抖动。
-        let target = min(max(rms * 9.0, 0), 1)
-        level = level * 0.55 + target * 0.45
-        if rms >= loudThreshold {
-            lastLoudTime = Self.now()
-            detectedSpeech = true
+        let target = LiveSpeechRecognizer.normalizedAudioLevel(rms: rms)
+        let now = Self.now()
+        lock.lock()
+        // 音量电平与识别请求无关：两句空档期间麦克风仍在采集，语音球也能持续跟随声音大小。
+        // 起音快、释放稍慢，模拟人声包络，避免抖动。
+        let smoothing: Float = target > level ? 0.62 : 0.30
+        level = level + (target - level) * smoothing
+        if let request {
+            request.append(buffer)
+            if rms >= loudThreshold {
+                lastLoudTime = now
+                detectedSpeech = true
+            }
         }
         lock.unlock()
     }
@@ -581,8 +589,14 @@ private final class BufferRequestBox: @unchecked Sendable {
         lock.lock()
         let old = request
         request = nil
-        level = 0
         old?.endAudio()
+        lock.unlock()
+    }
+
+    /// 整段会话结束时归零音量（避免停止监听后仍残留旧电平）。
+    func resetLevel() {
+        lock.lock()
+        level = 0
         lock.unlock()
     }
 

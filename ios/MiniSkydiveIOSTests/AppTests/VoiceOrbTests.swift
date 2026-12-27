@@ -46,6 +46,8 @@ final class VoiceOrbTests: XCTestCase {
     }
 
     func testVoiceOrbPhaseAnimationAndVoiceProperties() {
+        // Metal 参数布局必须与着色器 struct OrbUniforms 一致（float2 + 6×float + 7×float4 = 144 字节）。
+        XCTAssertEqual(MemoryLayout<OrbUniforms>.stride, 144)
         XCTAssertTrue(VoiceOrbPhase.starting.isActive)
         XCTAssertTrue(VoiceOrbPhase.listening.isActive)
         XCTAssertTrue(VoiceOrbPhase.thinking.isActive)
@@ -292,6 +294,46 @@ final class VoiceOrbTests: XCTestCase {
         XCTAssertEqual(orb.title, "出错了")
         XCTAssertTrue(orb.detail.contains("请先在设置中配置模型"), "实际：\(orb.detail)")
         XCTAssertFalse(orb.isAnimating)
+    }
+
+    // MARK: - 实时音量联动：voiceInputLevel 跟随 audioLevel，并分档推送到灵动岛
+
+    func testVoiceInputLevelFollowsAudioLevelAndDrivesOrbAndLiveActivity() async {
+        let harness = AppTestHarness(settings: orbSettings(enabled: true, autoStartTask: false))
+        let live = harness.liveSpeech
+        let activity = harness.liveActivity
+        let model = harness.model
+
+        let started = await startOrbListening(model)
+        XCTAssertTrue(started)
+        XCTAssertEqual(model.voiceInputLevel, 0, accuracy: 0.0001, "静默时音量为 0")
+
+        // 后台聆听：音量拉高后 voiceInputLevel 上升，并低频分档推送到灵动岛
+        model.onScenePhaseChange(.inactive)
+        XCTAssertTrue(activity.isActive)
+        live.audioLevel = 0.95
+        let rose = await waitUntil(timeout: 2) {
+            model.voiceInputLevel > 0.5 && (activity.lastStatus?.audioLevel ?? 0) >= 0.66
+        }
+        XCTAssertTrue(rose, "实际音量：\(model.voiceInputLevel)，灵动岛：\(String(describing: activity.lastStatus?.audioLevel))")
+        XCTAssertEqual(activity.lastStatus?.phase, .listening)
+        XCTAssertLessThanOrEqual(
+            activity.updateStatuses.count, 25,
+            "灵动岛音量推送必须限流，不能按 20 Hz 高频刷新（实际 \(activity.updateStatuses.count) 次）"
+        )
+
+        // 安静下来：音量回落，灵动岛档位回到 0
+        live.audioLevel = 0
+        let fell = await waitUntil(timeout: 3) {
+            model.voiceInputLevel < 0.15 && (activity.lastStatus?.audioLevel ?? 1) == 0
+        }
+        XCTAssertTrue(fell, "实际音量：\(model.voiceInputLevel)，灵动岛：\(String(describing: activity.lastStatus?.audioLevel))")
+
+        // 停止语音：音量复位
+        model.onScenePhaseChange(.active)
+        model.toggleVoiceOrb()
+        XCTAssertEqual(model.voiceInputLevel, 0, accuracy: 0.0001)
+        harness.keeper.stop()
     }
 
     // MARK: - 灵动岛展示条件：语音开→后台显示；语音关→后台不显示

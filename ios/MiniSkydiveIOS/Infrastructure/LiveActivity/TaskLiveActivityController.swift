@@ -113,7 +113,8 @@ final class TaskLiveActivityController: LiveActivityControlling {
             goal: status.goal,
             step: status.step,
             canStop: status.canStop,
-            updatedAt: Date()
+            updatedAt: Date(),
+            audioLevel: status.audioLevel
         )
         return ActivityContent(state: state, staleDate: nil)
     }
