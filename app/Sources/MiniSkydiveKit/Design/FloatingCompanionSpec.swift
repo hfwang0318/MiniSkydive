@@ -112,6 +112,10 @@ public enum FloatingCompanionLayout {
     /// itself only needs to catch up once the morph has settled).
     public static let collapseWindowShrinkDelay: TimeInterval = 0.78
 
+    /// Gap between the panel's bottom edge and the visible screen bottom used when the panel
+    /// is first shown and when it is re-anchored after a display configuration change.
+    public static let defaultBottomMargin: CGFloat = 18
+
     public static func panelSize(forContentSize size: CGSize) -> CGSize {
         let width = min(max(ceil(size.width), minPanelWidth), expandedWidth)
         let height = min(max(ceil(size.height), minPanelHeight), maxPanelHeight)
@@ -127,5 +131,25 @@ public enum FloatingCompanionLayout {
         frame.size = size
         frame.origin.x = current.midX - size.width / 2
         return frame
+    }
+
+    /// Computes the panel frame anchored near the bottom center of `visibleFrame`, shifted by
+    /// `offset` (the user's drag offset from the default anchor) and clamped so the whole panel
+    /// stays inside the visible area after display rearrangements (lid close/open, external
+    /// display changes).
+    public static func anchoredPanelFrame(
+        visibleFrame: CGRect,
+        contentSize: CGSize,
+        offset: CGPoint = .zero,
+        bottomMargin: CGFloat = defaultBottomMargin
+    ) -> CGRect {
+        let size = panelSize(forContentSize: contentSize)
+        let minX = visibleFrame.minX
+        let maxX = max(minX, visibleFrame.maxX - size.width)
+        let minY = visibleFrame.minY
+        let maxY = max(minY, visibleFrame.maxY - size.height)
+        let x = min(max(visibleFrame.midX + offset.x - size.width / 2, minX), maxX)
+        let y = min(max(visibleFrame.minY + bottomMargin + offset.y, minY), maxY)
+        return CGRect(x: x, y: y, width: size.width, height: size.height)
     }
 }

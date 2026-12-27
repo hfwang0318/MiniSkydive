@@ -233,6 +233,11 @@ struct FloatingCompanionView: View {
             width: isExpanded ? barWidth : collapsedPanelWidth,
             height: isExpanded ? FloatingCompanionLayout.expandedBarHeight : FloatingCompanionLayout.capsuleHeight
         )
+        // Drag anywhere on the non-interactive glass background to move the panel. Attaching the
+        // gesture at the container level keeps buttons, text fields and pickers on top fully
+        // interactive (SwiftUI routes their clicks/drags to the control, not to this gesture).
+        .contentShape(Capsule())
+        .modifier(CompanionWindowDragModifier())
 
         #if canImport(SwiftUI, _version: 7)
         if #available(macOS 26.0, *) {
@@ -927,6 +932,49 @@ struct FloatingCompanionView: View {
         let f = DateFormatter()
         f.dateFormat = "EEE"
         return f.string(from: date)
+    }
+}
+
+/// Lets the user drag the floating capsule/bar background to move its panel window.
+/// macOS 15+ uses the system `WindowDragGesture`; on macOS 13–14 the window origin is moved
+/// from a global drag gesture because `WindowDragGesture` is unavailable there.
+private struct CompanionWindowDragModifier: ViewModifier {
+    @State private var dragStartOrigin: CGPoint?
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        // `WindowDragGesture` ships with the macOS 15 SDK (SwiftUI module version 6+); guard it
+        // at compile time too so older SDKs still build the manual fallback.
+        #if canImport(SwiftUI, _version: 6)
+        if #available(macOS 15.0, *) {
+            content.gesture(WindowDragGesture())
+        } else {
+            manualDrag(content)
+        }
+        #else
+        manualDrag(content)
+        #endif
+    }
+
+    private func manualDrag(_ content: Content) -> some View {
+        content.gesture(
+            DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                .onChanged { value in
+                    guard let panel = FloatingBarPanel.current else { return }
+                    if dragStartOrigin == nil {
+                        dragStartOrigin = CGPoint(
+                            x: panel.frame.minX - value.translation.width,
+                            y: panel.frame.minY + value.translation.height
+                        )
+                    }
+                    guard let origin = dragStartOrigin else { return }
+                    panel.setFrameOrigin(CGPoint(
+                        x: origin.x + value.translation.width,
+                        y: origin.y - value.translation.height
+                    ))
+                }
+                .onEnded { _ in dragStartOrigin = nil }
+        )
     }
 }
 

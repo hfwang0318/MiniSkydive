@@ -400,6 +400,59 @@ struct MiniSkydiveKitTests {
         #expect(tiny.height == FloatingCompanionLayout.minPanelHeight)
     }
 
+    @Test("Display re-anchor keeps the panel bottom-centered, preserves drag offset and clamps on screen")
+    func companionPanelAnchorAfterDisplayChange() {
+        let builtIn = CGRect(x: 0, y: 0, width: 1710, height: 1073)
+        let collapsed = FloatingCompanionLayout.anchoredPanelFrame(
+            visibleFrame: builtIn,
+            contentSize: CGSize(width: FloatingCompanionLayout.collapsedWidth,
+                                height: FloatingCompanionLayout.collapsedHeight)
+        )
+        #expect(collapsed.width == FloatingCompanionLayout.collapsedWidth)
+        #expect(collapsed.height == FloatingCompanionLayout.collapsedHeight)
+        #expect(collapsed.midX == builtIn.midX)
+        #expect(collapsed.minY == builtIn.minY + FloatingCompanionLayout.defaultBottomMargin)
+
+        // A different display arrangement after lid close/open re-centers the panel on it.
+        let external = CGRect(x: 1710, y: -333, width: 2560, height: 1410)
+        let reanchored = FloatingCompanionLayout.anchoredPanelFrame(
+            visibleFrame: external,
+            contentSize: CGSize(width: FloatingCompanionLayout.expandedWidth,
+                                height: FloatingCompanionLayout.expandedBarHeight
+                                    + FloatingCompanionLayout.expandedBottomInset
+                                    + FloatingCompanionLayout.collapsedBottomInset)
+        )
+        #expect(reanchored.width == FloatingCompanionLayout.expandedWidth)
+        #expect(reanchored.midX == external.midX)
+        #expect(reanchored.minY == external.minY + FloatingCompanionLayout.defaultBottomMargin)
+
+        // A user drag offset survives the re-anchor.
+        let shifted = FloatingCompanionLayout.anchoredPanelFrame(
+            visibleFrame: builtIn,
+            contentSize: CGSize(width: FloatingCompanionLayout.collapsedWidth,
+                                height: FloatingCompanionLayout.collapsedHeight),
+            offset: CGPoint(x: 120, y: 40)
+        )
+        #expect(shifted.midX == builtIn.midX + 120)
+        #expect(shifted.minY == builtIn.minY + FloatingCompanionLayout.defaultBottomMargin + 40)
+
+        // Offsets that would push the panel off screen are clamped to the visible frame.
+        let clamped = FloatingCompanionLayout.anchoredPanelFrame(
+            visibleFrame: builtIn,
+            contentSize: CGSize(width: FloatingCompanionLayout.expandedWidth, height: 82),
+            offset: CGPoint(x: 5000, y: 5000)
+        )
+        #expect(clamped.maxX <= builtIn.maxX)
+        #expect(clamped.maxY <= builtIn.maxY)
+        let clampedLeft = FloatingCompanionLayout.anchoredPanelFrame(
+            visibleFrame: builtIn,
+            contentSize: CGSize(width: FloatingCompanionLayout.expandedWidth, height: 82),
+            offset: CGPoint(x: -5000, y: -5000)
+        )
+        #expect(clampedLeft.minX >= builtIn.minX)
+        #expect(clampedLeft.minY >= builtIn.minY)
+    }
+
     private var restrictedFrame: CGRect {
         CGRect(x: 0, y: 0, width: 200, height: 100)
     }

@@ -5,6 +5,9 @@ import SwiftUI
 
 /// Borderless, draggable, non-activating floating NSPanel hosting the MiniSkydive Companion Bar.
 final class FloatingBarPanel: NSPanel {
+    /// The single floating companion panel; lets SwiftUI drag gestures move the window on
+    /// macOS 13–14 where `WindowDragGesture` is unavailable.
+    static private(set) weak var current: FloatingBarPanel?
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
@@ -24,6 +27,7 @@ final class FloatingBarPanel: NSPanel {
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
+        FloatingBarPanel.current = self
     }
 }
 
@@ -80,7 +84,7 @@ final class HoverTrackingHostingView<Content: View>: NSHostingView<Content> {
 }
 
 @MainActor
-final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
+final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let vm = MiniSkydiveViewModel()
     private let barPresentation = FloatingBarPresentation()
     private var statusItem: NSStatusItem?
@@ -90,6 +94,10 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
     private var lastExpandedPanelSize: CGSize?
     private var lastMeasuredContentSize: CGSize?
     private var collapseShrinkWork: DispatchWorkItem?
+    /// User drag offset of the panel from the main screen's bottom-center anchor.
+    private var panelUserOffset: CGPoint = .zero
+    /// Guards programmatic frame updates from being mistaken for user drags.
+    private var isApplyingPanelFrame = false
     private var settingsWindow: NSWindow?
     private var historyWindow: NSWindow?
     private var editKeyMonitor: Any?
@@ -101,6 +109,7 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
         installEditShortcutMonitor()
         setupMenuBar()
         setupFloatingPanel()
+        observeDisplayChanges()
         barPresentation.onWillExpand = { [weak self] in
             self?.prepareFloatingPanelForExpansion()
         }
@@ -150,6 +159,8 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
             NSEvent.removeMonitor(monitor)
             editKeyMonitor = nil
         }
+        NotificationCenter.default.removeObserver(self)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
         vm.shutdown()
     }
 
@@ -289,10 +300,11 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
         let height = FloatingCompanionLayout.collapsedHeight
         let origin = NSPoint(
             x: visible.midX - width / 2,
-            y: visible.minY + 18
+            y: visible.minY + FloatingCompanionLayout.defaultBottomMargin
         )
         let rect = NSRect(origin: origin, size: NSSize(width: width, height: height))
         let panel = FloatingBarPanel(contentRect: rect)
+        panel.delegate = self
 
         let contentView = FloatingCompanionView(
             vm: vm,
@@ -350,6 +362,88 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
             && abs(a.origin.y - b.origin.y) < 0.5
     }
 
+    /// Applies a frame to the floating panel while marking it as programmatic so the window
+    /// delegate does not record it as a user drag offset.
+    private func applyFloatingPanelFrame(_ frame: CGRect) {
+        guard let panel = floatingPanel else { return }
+        isApplyingPanelFrame = true
+        panel.setFrame(frame, display: true)
+        isApplyingPanelFrame = false
+    }
+
+    private func observeDisplayChanges() {
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(displayConfigurationChanged),
+            name: NSApplication.didChangeScreenParametersNotification,
+            object: nil
+        )
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        workspaceCenter.addObserver(
+            self,
+            selector: #selector(displayConfigurationChanged),
+            name: NSWorkspace.didWakeNotification,
+            object: nil
+        )
+        workspaceCenter.addObserver(
+            self,
+            selector: #selector(displayConfigurationChanged),
+            name: NSWorkspace.screensDidWakeNotification,
+            object: nil
+        )
+    }
+
+    @objc private func displayConfigurationChanged() {
+        // Let AppKit finish migrating windows and settling screen frames before re-anchoring.
+        DispatchQueue.main.async { [weak self] in
+            self?.reanchorFloatingPanelAfterDisplayChange()
+        }
+    }
+
+    /// Size the panel should occupy in its current collapsed/expanded state from the last
+    /// SwiftUI measurement, used when re-anchoring after a display configuration change.
+    private var currentPanelContentSize: CGSize {
+        if barPresentation.isExpanded {
+            return lastExpandedPanelSize
+                ?? lastMeasuredContentSize
+                ?? CGSize(width: FloatingCompanionLayout.expandedWidth, height: 82)
+        }
+        return lastMeasuredContentSize ?? collapsedContentSize
+    }
+
+    /// Re-anchors the panel to the main screen near the bottom center (preserving the user's drag
+    /// offset). Closing and reopening the lid can make AppKit move or resize the panel while the
+    /// displays reconfigure; without this, subsequent center-anchored resizes keep the wrong
+    /// center and the capsule stays shifted to one side.
+    private func reanchorFloatingPanelAfterDisplayChange() {
+        guard let panel = floatingPanel,
+              let screen = NSScreen.main ?? NSScreen.screens.first else { return }
+        let target = FloatingCompanionLayout.anchoredPanelFrame(
+            visibleFrame: screen.visibleFrame,
+            contentSize: currentPanelContentSize,
+            offset: panelUserOffset
+        )
+        if !framesApproximatelyEqual(panel.frame, target) {
+            applyFloatingPanelFrame(target)
+        }
+        hoverHost?.syncHoverState()
+    }
+
+    /// Records the user's drag offset whenever the panel is moved by dragging (mouse held);
+    /// system display-reconfiguration moves and programmatic resizes are ignored.
+    func windowDidMove(_ notification: Notification) {
+        guard let panel = floatingPanel,
+              let moved = notification.object as? NSWindow, moved === panel,
+              !isApplyingPanelFrame else { return }
+        guard NSEvent.pressedMouseButtons != 0 else { return }
+        guard let screen = panel.screen ?? NSScreen.main ?? NSScreen.screens.first else { return }
+        let visible = screen.visibleFrame
+        panelUserOffset = CGPoint(
+            x: panel.frame.midX - visible.midX,
+            y: panel.frame.minY - (visible.minY + FloatingCompanionLayout.defaultBottomMargin)
+        )
+    }
+
     /// The window bounds follow the SwiftUI glass morph. On expand the transparent window grows
     /// immediately so the native morph is never clipped; on collapse it stays large until the
     /// native SwiftUI animation settles, then shrinks around the capsule (same center/bottom,
@@ -364,7 +458,7 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
             ?? CGSize(width: FloatingCompanionLayout.expandedWidth, height: 82)
         let targetFrame = FloatingCompanionLayout.panelFrame(current: panel.frame, contentSize: size)
         if !framesApproximatelyEqual(panel.frame, targetFrame) {
-            panel.setFrame(targetFrame, display: true)
+            applyFloatingPanelFrame(targetFrame)
         }
     }
 
@@ -399,7 +493,7 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
         let size = lastMeasuredContentSize ?? collapsedContentSize
         let targetFrame = FloatingCompanionLayout.panelFrame(current: panel.frame, contentSize: size)
         if !framesApproximatelyEqual(panel.frame, targetFrame) {
-            panel.setFrame(targetFrame, display: true)
+            applyFloatingPanelFrame(targetFrame)
         }
     }
 
@@ -418,12 +512,12 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
             lastExpandedPanelSize = contentSize
             let targetFrame = FloatingCompanionLayout.panelFrame(current: panel.frame, contentSize: contentSize)
             if !framesApproximatelyEqual(panel.frame, targetFrame) {
-                panel.setFrame(targetFrame, display: true)
+                applyFloatingPanelFrame(targetFrame)
             }
         } else if collapseShrinkWork == nil || NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
             let targetFrame = FloatingCompanionLayout.panelFrame(current: panel.frame, contentSize: contentSize)
             if !framesApproximatelyEqual(panel.frame, targetFrame) {
-                panel.setFrame(targetFrame, display: true)
+                applyFloatingPanelFrame(targetFrame)
             }
         }
     }
@@ -436,7 +530,7 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
             let size = lastMeasuredContentSize ?? collapsedContentSize
             let targetFrame = FloatingCompanionLayout.panelFrame(current: panel.frame, contentSize: size)
             if !framesApproximatelyEqual(panel.frame, targetFrame) {
-                panel.setFrame(targetFrame, display: true)
+                applyFloatingPanelFrame(targetFrame)
             }
         }
         panel.orderFrontRegardless()
@@ -462,7 +556,7 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
             lastMeasuredContentSize = collapsedContentSize
             let collapsedFrame = FloatingCompanionLayout.panelFrame(current: panel.frame, contentSize: collapsedContentSize)
             if !framesApproximatelyEqual(panel.frame, collapsedFrame) {
-                panel.setFrame(collapsedFrame, display: true)
+                applyFloatingPanelFrame(collapsedFrame)
             }
         } else {
             showFloatingPanel(focus: focus)

@@ -120,3 +120,4 @@ surface
 | 白底文字看不清 / 对比度低 | 系统玻璃采样白底变亮，`Glass.tint` 无法压暗 | 轻度 `glassScrim` + 提高文字/图标不透明度 + 文字阴影 + 提亮强调色 + 细 specular 亮边 |
 | 玻璃过于厚重、背景不通透 | scrim 过重 + 亮边过粗 | scrim 降到 22%，亮边 0.7pt 且降低不透明度，靠文字阴影保证可读性 |
 | 获焦/失焦文字颜色不一致 | 系统 TextField placeholder 获焦后会变暗 | 自绘空态占位 Text overlay，固定颜色与阴影 |
+| 合盖再打开后胶囊偏左、无法拖动 | 显示器重配时系统移动/改尺寸了窗口且没有重新锚定；内容视图为 `NSHostingView` 时 `isMovableByWindowBackground` 失效 | 监听屏幕参数变化与唤醒通知后按用户拖动偏移重新锚定到主屏底部居中（并夹到可见区内）；在胶囊表面挂 `WindowDragGesture`（macOS 15+，带编译守卫）或手动 `DragGesture` 兜底 |
