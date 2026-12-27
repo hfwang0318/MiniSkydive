@@ -3,36 +3,6 @@ import CoreText
 import NaturalLanguage
 import QuartzCore
 
-/// Older SDKs (AppKit 25xx and earlier) don't declare NSGlassEffectView.
-private func glassBackdrop(frame: NSRect, radius: CGFloat) -> NSView {
-    #if canImport(AppKit, _version: 2600)
-    if #available(macOS 26.0, *) {
-        let glass = NSGlassEffectView(frame: frame)
-        glass.style = .regular
-        glass.cornerRadius = radius
-        glass.tintColor = NSColor(srgbRed: 0.10, green: 0.14, blue: 0.21, alpha: 0.30)
-        return glass
-    }
-    #endif
-    let blur = NSVisualEffectView(frame: frame)
-    blur.material = .hudWindow
-    blur.blendingMode = .behindWindow
-    blur.state = .active
-    return blur
-}
-
-/// Both platters use the system backdrop. Put controls above it in the host view.
-func makeGlass(frame: NSRect, radius: CGFloat) -> NSView {
-    let surface = glassBackdrop(frame: frame, radius: radius)
-    surface.appearance = NSAppearance(named: .darkAqua)
-    surface.wantsLayer = true
-    surface.layer?.cornerRadius = radius
-    surface.layer?.masksToBounds = true
-    surface.layer?.borderWidth = 1
-    surface.layer?.borderColor = NSColor.white.withAlphaComponent(0.26).cgColor
-    return surface
-}
-
 private func fade(_ layer: CALayer, from: Float, to: Float, duration: Double) {
     let animation = CABasicAnimation(keyPath: "opacity")
     animation.fromValue = from
@@ -104,7 +74,9 @@ private final class StatusOrb: CALayer {
         sphere.startPoint = CGPoint(x: 0.34, y: 0.24)
         sphere.endPoint = CGPoint(x: 1.10, y: 1.01)
         sphere.locations = [0, 0.39, 0.74, 1]
-        sphere.borderColor = NSColor.white.withAlphaComponent(0.24).cgColor
+        sphere.borderColor = LiquidGlassDesign.resolvedCGColor(
+            LiquidGlassDesign.stroke, appearance: LiquidGlassDesign.darkAppearance
+        )
         sphere.borderWidth = 1
         addSublayer(sphere)
         let path = CGMutablePath()
@@ -173,7 +145,6 @@ final class SkydiveSubtitlePlatter: NSPanel {
 
     private let host: NSView
     private let surface: NSView
-    private let shadow = CALayer()
     private let clip = CALayer()
     private let orb: StatusOrb
     private let font: NSFont
@@ -200,7 +171,19 @@ final class SkydiveSubtitlePlatter: NSPanel {
         let panelFrame = NSRect(x: area.minX, y: screen.visibleFrame.minY + 104 - round(49 * scale), width: area.width,
                                 height: ceil(300 * scale))
         host = NSView(frame: NSRect(origin: .zero, size: panelFrame.size))
-        surface = makeGlass(frame: .zero, radius: round(40 * scale))
+        let floating = LiquidGlassDesign.Shadow.floating
+        surface = LiquidGlassDesign.makeBackdrop(
+            frame: .zero,
+            cornerRadius: round(LiquidGlassDesign.Radius.captionBase * scale),
+            shadow: LiquidGlassShadow(
+                color: floating.color,
+                opacity: floating.opacity,
+                radius: floating.radius * scale,
+                offset: CGSize(width: floating.offset.width * scale,
+                               height: floating.offset.height * scale)
+            ),
+            appearance: LiquidGlassDesign.darkAppearance
+        )
         super.init(contentRect: panelFrame, styleMask: [.borderless, .nonactivatingPanel],
                    backing: .buffered, defer: false)
         level = .screenSaver
@@ -215,11 +198,6 @@ final class SkydiveSubtitlePlatter: NSPanel {
         animationBehavior = .none
         host.wantsLayer = true
         contentView = host
-        shadow.shadowColor = NSColor.black.cgColor
-        shadow.shadowOffset = CGSize(width: 0, height: -7 * unit)
-        shadow.shadowRadius = 16 * unit
-        shadow.shadowOpacity = 0.35
-        host.layer?.addSublayer(shadow)
         host.addSubview(surface)
         clip.zPosition = 1
         orb.zPosition = 1
@@ -385,17 +363,9 @@ final class SkydiveSubtitlePlatter: NSPanel {
         CATransaction.setDisableActions(true)
         let rect = CGRect(x: round(host.bounds.midX - surfaceSize.width / 2), y: round(49 * unit),
                           width: round(surfaceSize.width), height: round(surfaceSize.height))
-        let radius = min(round(41 * unit), rect.height / 2)
+        let radius = min(round(LiquidGlassDesign.Radius.captionBase * unit), rect.height / 2)
         surface.frame = rect
-        surface.layer?.cornerRadius = radius
-        #if canImport(AppKit, _version: 2600)
-        if #available(macOS 26.0, *) {
-            (surface as? NSGlassEffectView)?.cornerRadius = radius
-        }
-        #endif
-        shadow.frame = rect
-        shadow.shadowPath = CGPath(roundedRect: shadow.bounds, cornerWidth: radius,
-                                   cornerHeight: radius, transform: nil)
+        LiquidGlassDesign.updateCornerRadius(of: surface, to: radius)
         orb.position = CGPoint(x: rect.minX + round(42 * unit), y: round(rect.midY))
         let textHeight = currentText?.bounds.height ?? 0
         clip.frame = CGRect(x: rect.minX + round(75 * unit), y: round(rect.midY - textHeight / 2),

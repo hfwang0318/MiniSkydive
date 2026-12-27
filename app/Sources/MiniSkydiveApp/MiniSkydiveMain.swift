@@ -279,6 +279,37 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Hosts a SwiftUI root view over the unified Liquid Glass window backdrop
+    /// (`NSGlassEffectView` on macOS 26+, `NSVisualEffectView` fallback) so the Settings and
+    /// History windows match the floating bar's glass language. The backdrop inherits the
+    /// system light/dark appearance, so title bar, form controls and text stay adaptive.
+    private func makeGlassWindowContent<Content: View>(_ rootView: Content) -> NSView {
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 1, height: 1))
+        container.wantsLayer = true
+        let backdrop = LiquidGlassDesign.makeBackdrop(
+            frame: container.bounds,
+            cornerRadius: 0,
+            style: .regular,
+            stroke: nil,
+            showsHighlight: false,
+            shadow: nil
+        )
+        backdrop.autoresizingMask = [.width, .height]
+        container.addSubview(backdrop)
+        let hostView = NSHostingView(rootView: rootView)
+        hostView.frame = container.bounds
+        hostView.autoresizingMask = [.width, .height]
+        hostView.wantsLayer = true
+        hostView.layer?.backgroundColor = NSColor.clear.cgColor
+        container.addSubview(hostView)
+        return container
+    }
+
+    private func applyGlassWindowChrome(_ win: NSWindow) {
+        win.isOpaque = false
+        win.backgroundColor = .clear
+    }
+
     func openSettingsWindow() {
         if let win = settingsWindow {
             win.makeKeyAndOrderFront(nil)
@@ -293,8 +324,9 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
         )
         win.title = "MiniSkydive Settings"
         win.isReleasedWhenClosed = false
+        applyGlassWindowChrome(win)
         win.center()
-        win.contentView = NSHostingView(rootView: SettingsWindowView(vm: vm))
+        win.contentView = makeGlassWindowContent(SettingsWindowView(vm: vm))
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         self.settingsWindow = win
@@ -314,8 +346,9 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
         )
         win.title = "MiniSkydive Task History"
         win.isReleasedWhenClosed = false
+        applyGlassWindowChrome(win)
         win.center()
-        win.contentView = NSHostingView(rootView: HistoryWindowView(vm: vm))
+        win.contentView = makeGlassWindowContent(HistoryWindowView(vm: vm))
         win.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         self.historyWindow = win

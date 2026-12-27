@@ -17,8 +17,8 @@ struct HistoryWindowView: View {
                     .buttonStyle(MSSecondaryButtonStyle())
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 10)
+            .padding(.horizontal, LiquidGlassDesign.Spacing.lg)
+            .padding(.vertical, LiquidGlassDesign.Spacing.sm)
 
             Divider()
 
@@ -57,10 +57,18 @@ struct HistoryWindowView: View {
                             }
                             Text(task.state.uppercased())
                                 .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 2)
-                                .background(Capsule().fill(badgeColor(task.state).opacity(0.16)))
                                 .foregroundStyle(badgeColor(task.state))
+                                .padding(.horizontal, LiquidGlassDesign.Spacing.sm)
+                                .padding(.vertical, 2)
+                                .background(
+                                    Capsule().fill(badgeColor(task.state).opacity(0.16))
+                                )
+                                .overlay(
+                                    Capsule().strokeBorder(
+                                        badgeColor(task.state).opacity(0.55),
+                                        lineWidth: 0.8
+                                    )
+                                )
                         }
 
                         if !task.notes.isEmpty {
@@ -76,9 +84,11 @@ struct HistoryWindowView: View {
                     }
                     .padding(.vertical, 4)
                 }
+                .scrollContentBackground(.hidden)
             }
         }
         .frame(minWidth: 500, minHeight: 420)
+        .background(Color.clear)
     }
 
     private var historyEmptyStateFallback: some View {

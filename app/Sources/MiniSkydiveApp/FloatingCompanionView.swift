@@ -2,30 +2,23 @@ import AppKit
 import MiniSkydiveKit
 import SwiftUI
 
-// MARK: - MiniSkydive Adaptive Design Tokens (Light/Dark macOS Material + Indigo/Cyan/Emerald Spectrum)
+// MARK: - MiniSkydive Adaptive Design Tokens (alias the shared LiquidGlassDesign.Accent palette)
 
 enum MSDesign {
-    static func adaptive(_ lightHex: UInt32, _ darkHex: UInt32, lightAlpha: CGFloat = 1, darkAlpha: CGFloat = 1) -> Color {
-        Color(nsColor: NSColor(name: nil) { app in
-            let isDark = app.bestMatch(from: [.darkAqua, .vibrantDark, .accessibilityHighContrastDarkAqua]) != nil
-            return isDark ? NSColor(hex: darkHex, alpha: darkAlpha) : NSColor(hex: lightHex, alpha: lightAlpha)
-        })
-    }
-
-    static let indigo = adaptive(0x4F46E5, 0x6366F1)
-    static let indigoHi = adaptive(0x6366F1, 0x818CF8)
-    static let sky = adaptive(0x06B6D4, 0x22D3EE)
-    static let emerald = adaptive(0x059669, 0x10B981)
-    static let amber = adaptive(0xD97706, 0xF59E0B)
-    static let rose = adaptive(0xE11D48, 0xFB7185)
-    static let purple = adaptive(0x7C3AED, 0xA855F7)
+    static let indigo = LiquidGlassDesign.Accent.indigoColor
+    static let indigoHi = LiquidGlassDesign.Accent.indigoHiColor
+    static let sky = LiquidGlassDesign.Accent.skyColor
+    static let emerald = LiquidGlassDesign.Accent.emeraldColor
+    static let amber = LiquidGlassDesign.Accent.amberColor
+    static let rose = LiquidGlassDesign.Accent.roseColor
+    static let purple = LiquidGlassDesign.Accent.purpleColor
 }
 
 struct IndigoSwitchStyle: ToggleStyle {
     func makeBody(configuration: Configuration) -> some View {
         HStack {
             configuration.label
-            Spacer(minLength: 8)
+            Spacer(minLength: LiquidGlassDesign.Spacing.sm)
             ZStack(alignment: configuration.isOn ? .trailing : .leading) {
                 Capsule()
                     .fill(configuration.isOn ? MSDesign.indigo : Color.primary.opacity(0.16))
@@ -47,10 +40,10 @@ struct MSPrimaryButtonStyle: ButtonStyle {
         configuration.label
             .font(.system(size: 12, weight: .semibold))
             .foregroundStyle(.white)
-            .padding(.horizontal, 12)
+            .padding(.horizontal, LiquidGlassDesign.Spacing.md)
             .padding(.vertical, 6)
             .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                RoundedRectangle(cornerRadius: LiquidGlassDesign.Radius.small, style: .continuous)
                     .fill(LinearGradient(colors: [MSDesign.indigo, MSDesign.sky], startPoint: .topLeading, endPoint: .bottomTrailing))
                     .opacity(configuration.isPressed ? 0.82 : 1.0)
             )
@@ -62,14 +55,14 @@ struct MSSecondaryButtonStyle: ButtonStyle {
         configuration.label
             .font(.system(size: 12, weight: .medium))
             .foregroundStyle(.primary)
-            .padding(.horizontal, 11)
+            .padding(.horizontal, LiquidGlassDesign.Spacing.md)
             .padding(.vertical, 5.5)
             .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                RoundedRectangle(cornerRadius: LiquidGlassDesign.Radius.small, style: .continuous)
                     .fill(Color.primary.opacity(configuration.isPressed ? 0.14 : 0.08))
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                RoundedRectangle(cornerRadius: LiquidGlassDesign.Radius.small, style: .continuous)
                     .stroke(Color.primary.opacity(0.14), lineWidth: 0.8)
             )
     }
@@ -286,24 +279,22 @@ struct FloatingCompanionView: View {
         }
         .padding(.horizontal, 9)
         .frame(width: barWidth, height: 52)
-        .background(
-            Capsule()
-                .fill(.regularMaterial)
-                .shadow(color: Color.black.opacity(0.22), radius: 10, y: 4)
-        )
-        .overlay(
-            Capsule()
-                .stroke(
-                    LinearGradient(
-                        colors: [
-                            (vm.isSpeaking || inputFocused ? MSDesign.sky : MSDesign.indigo).opacity(vm.isSpeaking || inputFocused ? 0.95 : 0.72),
-                            (vm.isSpeaking || inputFocused ? MSDesign.indigo : MSDesign.sky).opacity(vm.isSpeaking || inputFocused ? 0.90 : 0.60),
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    lineWidth: vm.isSpeaking || inputFocused ? 1.8 : 1.5
-                )
+        .liquidGlassCapsule(
+            style: .regular,
+            tint: LiquidGlassDesign.tintColor,
+            stroke: LiquidGlassStroke(
+                LinearGradient(
+                    colors: [
+                        (vm.isSpeaking || inputFocused ? MSDesign.sky : MSDesign.indigo).opacity(vm.isSpeaking || inputFocused ? 0.95 : 0.72),
+                        (vm.isSpeaking || inputFocused ? MSDesign.indigo : MSDesign.sky).opacity(vm.isSpeaking || inputFocused ? 0.90 : 0.60),
+                    ],
+                    startPoint: .topLeading,
+                    endPoint: .bottomTrailing
+                ),
+                width: vm.isSpeaking || inputFocused ? 1.8 : 1.5
+            ),
+            showsHighlight: true,
+            shadow: LiquidGlassDesign.Shadow.floating
         )
     }
 
@@ -335,10 +326,13 @@ struct FloatingCompanionView: View {
             }
             .buttonStyle(MSSecondaryButtonStyle())
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.horizontal, LiquidGlassDesign.Spacing.md)
+        .padding(.vertical, LiquidGlassDesign.Spacing.sm)
         .frame(width: barWidth)
-        .background(drawerSurface(stroke: MSDesign.amber.opacity(0.65)))
+        .liquidGlassSurface(
+            cornerRadius: LiquidGlassDesign.Radius.card,
+            stroke: LiquidGlassStroke(MSDesign.amber.opacity(0.65), width: 1.4)
+        )
     }
 
     private var permissionWarningStrip: some View {
@@ -415,10 +409,13 @@ struct FloatingCompanionView: View {
             .buttonStyle(.plain)
             .help("Dismiss")
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
+        .padding(.horizontal, LiquidGlassDesign.Spacing.md)
+        .padding(.vertical, LiquidGlassDesign.Spacing.sm)
         .frame(width: barWidth)
-        .background(drawerSurface(stroke: MSDesign.amber.opacity(0.75)))
+        .liquidGlassSurface(
+            cornerRadius: LiquidGlassDesign.Radius.card,
+            stroke: LiquidGlassStroke(MSDesign.amber.opacity(0.75), width: 1.4)
+        )
     }
 
     // MARK: - Live Transcript / Assistant Reply Card
@@ -458,18 +455,13 @@ struct FloatingCompanionView: View {
                 content
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
+        .padding(.horizontal, LiquidGlassDesign.Spacing.md)
+        .padding(.vertical, LiquidGlassDesign.Spacing.md)
         .frame(width: barWidth)
         .fixedSize(horizontal: false, vertical: true)
-        .background(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(.regularMaterial)
-                .shadow(color: Color.black.opacity(0.20), radius: 10, y: 4)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(accent.opacity(0.72), lineWidth: 1.4)
+        .liquidGlassSurface(
+            cornerRadius: LiquidGlassDesign.Radius.card,
+            stroke: LiquidGlassStroke(accent.opacity(0.72), width: 1.4)
         )
     }
 
@@ -515,9 +507,12 @@ struct FloatingCompanionView: View {
         }
         .font(.system(size: 12, weight: .medium))
         .toggleStyle(IndigoSwitchStyle())
-        .padding(14)
+        .padding(LiquidGlassDesign.Spacing.md)
         .frame(width: barWidth)
-        .background(drawerSurface(stroke: MSDesign.indigo.opacity(0.58)))
+        .liquidGlassSurface(
+            cornerRadius: LiquidGlassDesign.Radius.card,
+            stroke: LiquidGlassStroke(MSDesign.indigo.opacity(0.58), width: 1.4)
+        )
     }
 
     private func inkSwatch(_ name: String) -> some View {
@@ -663,9 +658,12 @@ struct FloatingCompanionView: View {
                 .disabled(vm.isSavingConfig)
             }
         }
-        .padding(14)
+        .padding(LiquidGlassDesign.Spacing.md)
         .frame(width: barWidth)
-        .background(drawerSurface(stroke: MSDesign.indigo.opacity(0.58)))
+        .liquidGlassSurface(
+            cornerRadius: LiquidGlassDesign.Radius.card,
+            stroke: LiquidGlassStroke(MSDesign.indigo.opacity(0.58), width: 1.4)
+        )
     }
 
     // MARK: - Activity & Recent Runs Drawer
@@ -749,19 +747,12 @@ struct FloatingCompanionView: View {
             }
             .padding(.top, 2)
         }
-        .padding(14)
+        .padding(LiquidGlassDesign.Spacing.md)
         .frame(width: barWidth)
-        .background(drawerSurface(stroke: MSDesign.indigo.opacity(0.58)))
-    }
-
-    private func drawerSurface(stroke: Color) -> some View {
-        RoundedRectangle(cornerRadius: 16, style: .continuous)
-            .fill(.regularMaterial)
-            .shadow(color: Color.black.opacity(0.20), radius: 10, y: 4)
-            .overlay(
-                RoundedRectangle(cornerRadius: 16, style: .continuous)
-                    .stroke(stroke, lineWidth: 1.4)
-            )
+        .liquidGlassSurface(
+            cornerRadius: LiquidGlassDesign.Radius.card,
+            stroke: LiquidGlassStroke(MSDesign.indigo.opacity(0.58), width: 1.4)
+        )
     }
 
     private func relativeAge(_ date: Date) -> String {

@@ -10,6 +10,17 @@ private final class UnconstrainedOverlayPanel: NSPanel {
     override var canBecomeMain: Bool { false }
 }
 
+/// Resolves a design-system token color (including dynamic brand accents) with alpha under the
+/// overlay's forced dark appearance, so it can be passed to
+/// `LiquidGlassDesign.applyLayerSurface(tint:)`.
+private func resolvedTokenColor(_ color: NSColor, alpha: CGFloat) -> NSColor {
+    var resolved = color
+    LiquidGlassDesign.darkAppearance?.performAsCurrentDrawingAppearance {
+        resolved = color.withAlphaComponent(alpha)
+    }
+    return resolved
+}
+
 /// Observable state for on-screen Metal ink, draw toolbar, and bottom captions.
 public final class OverlayModel: ObservableObject {
     @Published public var drawModeActive: Bool = false
@@ -158,13 +169,42 @@ public final class OverlayController {
         guard localX >= -20, localY >= -20, localX <= scr.frame.width + 20, localY <= scr.frame.height + 20 else { return }
 
         let radius: CGFloat = 16
+        let scaleFactor = scr.backingScaleFactor
+        let ringBounds = CGRect(x: 0, y: 0, width: radius * 2, height: radius * 2)
+        // Liquid Glass accent ring: sky core, soft outer glow halo and an inner specular hairline.
+        let sky = LiquidGlassDesign.resolvedCGColor(
+            LiquidGlassDesign.Accent.sky, appearance: LiquidGlassDesign.darkAppearance
+        )
         let ring = CAShapeLayer()
-        ring.bounds = CGRect(x: 0, y: 0, width: radius * 2, height: radius * 2)
+        ring.bounds = ringBounds
         ring.position = CGPoint(x: localX, y: localY)
-        ring.path = CGPath(ellipseIn: ring.bounds, transform: nil)
+        ring.path = CGPath(ellipseIn: ringBounds, transform: nil)
         ring.fillColor = nil
-        ring.strokeColor = NSColor(hex: 0x22D3EE).cgColor
+        ring.strokeColor = sky
         ring.lineWidth = 2.2
+        ring.contentsScale = scaleFactor
+
+        // Sublayers use `frame` so their geometry lines up with the ring's 0..32 bounds.
+        let halo = CAShapeLayer()
+        halo.frame = ringBounds
+        halo.path = CGPath(ellipseIn: ringBounds, transform: nil)
+        halo.fillColor = nil
+        halo.strokeColor = sky.copy(alpha: 0.30) ?? sky
+        halo.lineWidth = 6.0
+        halo.contentsScale = scaleFactor
+        ring.addSublayer(halo)
+
+        let highlight = CAShapeLayer()
+        highlight.frame = ringBounds
+        highlight.path = CGPath(ellipseIn: ringBounds.insetBy(dx: 2, dy: 2), transform: nil)
+        highlight.fillColor = nil
+        highlight.strokeColor = LiquidGlassDesign.resolvedCGColor(
+            LiquidGlassDesign.highlightTop, appearance: LiquidGlassDesign.darkAppearance
+        )
+        highlight.lineWidth = 1.0
+        highlight.contentsScale = scaleFactor
+        ring.addSublayer(highlight)
+
         rootLayer.addSublayer(ring)
 
         let scale = CABasicAnimation(keyPath: "transform.scale")
@@ -210,6 +250,10 @@ public final class OverlayController {
             container.anchorPoint = CGPoint(x: 0, y: 1) // tip of cursor arrow at (0, height) in AppKit bottom-left coords
             container.position = targetPt
 
+            let scaleFactor = scr.backingScaleFactor
+            let sky = LiquidGlassDesign.resolvedCGColor(
+                LiquidGlassDesign.Accent.sky, appearance: LiquidGlassDesign.darkAppearance
+            )
             let arrow = CAShapeLayer()
             let p = CGMutablePath()
             p.move(to: CGPoint(x: 0, y: 34))
@@ -221,21 +265,36 @@ public final class OverlayController {
             p.addLine(to: CGPoint(x: 14, y: 22))
             p.closeSubpath()
             arrow.path = p
-            arrow.fillColor = NSColor(hex: 0x0EA5E9).cgColor
-            arrow.strokeColor = NSColor.white.cgColor
+            arrow.fillColor = sky
+            arrow.strokeColor = NSColor.white.withAlphaComponent(0.92).cgColor
             arrow.lineWidth = 1.4
-            arrow.shadowColor = NSColor(hex: 0x22D3EE).cgColor
+            arrow.shadowColor = sky
             arrow.shadowOpacity = 0.55
             arrow.shadowRadius = 4
             arrow.shadowOffset = .zero
+            arrow.contentsScale = scaleFactor
             container.addSublayer(arrow)
 
+            // "AI" badge is a glass capsule: indigo brand tint, hairline stroke, top highlight
+            // and a soft shadow applied through the shared CALayer surface helper.
             let pill = CALayer()
             pill.frame = CGRect(x: 16, y: 4, width: 24, height: 15)
-            pill.backgroundColor = NSColor(hex: 0x4F46E5, alpha: 0.92).cgColor
-            pill.cornerRadius = 7.5
-            pill.borderColor = NSColor(hex: 0x38BDF8, alpha: 0.85).cgColor
-            pill.borderWidth = 1.0
+            pill.contentsScale = scaleFactor
+            let pillTint = resolvedTokenColor(LiquidGlassDesign.Accent.indigo, alpha: 0.90)
+            let pillShadow = LiquidGlassShadow(
+                color: LiquidGlassDesign.shadowColor, opacity: 0.24, radius: 4,
+                offset: CGSize(width: 0, height: -1.5)
+            )
+            LiquidGlassDesign.applyLayerSurface(
+                to: pill,
+                cornerRadius: LiquidGlassDesign.Radius.capsule,
+                tint: pillTint,
+                stroke: NSColor.white.withAlphaComponent(0.62),
+                strokeWidth: 1,
+                showsHighlight: true,
+                shadow: pillShadow,
+                appearance: LiquidGlassDesign.darkAppearance
+            )
 
             let txt = CATextLayer()
             txt.string = "AI"
@@ -243,7 +302,7 @@ public final class OverlayController {
             txt.font = NSFont.systemFont(ofSize: 9.5, weight: .bold)
             txt.alignmentMode = .center
             txt.foregroundColor = NSColor.white.cgColor
-            txt.contentsScale = scr.backingScaleFactor
+            txt.contentsScale = scaleFactor
             txt.frame = CGRect(x: 0, y: 1, width: 24, height: 13)
             pill.addSublayer(txt)
             container.addSublayer(pill)

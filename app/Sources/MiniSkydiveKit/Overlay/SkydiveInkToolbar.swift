@@ -32,11 +32,18 @@ final class SkydiveInkToolbar: NSPanel {
         appearance = NSAppearance(named: .darkAqua)
         let root = NSView(frame: NSRect(origin: .zero, size: frame.size))
         contentView = root
-        root.addSubview(makeGlass(frame: root.bounds, radius: 20))
+        root.addSubview(LiquidGlassDesign.makeBackdrop(
+            frame: root.bounds,
+            cornerRadius: LiquidGlassDesign.Radius.panel,
+            shadow: nil,
+            appearance: LiquidGlassDesign.darkAppearance
+        ))
         for x in [104, 190, 284] {
             let divider = NSView(frame: NSRect(x: x, y: 11, width: 1, height: 18))
             divider.wantsLayer = true
-            divider.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.24).cgColor
+            divider.layer?.backgroundColor = LiquidGlassDesign.resolvedCGColor(
+                LiquidGlassDesign.stroke, appearance: LiquidGlassDesign.darkAppearance
+            )
             root.addSubview(divider)
         }
         let clear = InkButton()

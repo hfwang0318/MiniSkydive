@@ -34,10 +34,14 @@ struct SettingsWindowView: View {
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.white)
                         .frame(width: 20, height: 20)
-                        .background(RoundedRectangle(cornerRadius: 5).fill(tab.icon.1.opacity(0.85)))
+                        .background(
+                            RoundedRectangle(cornerRadius: LiquidGlassDesign.Radius.small, style: .continuous)
+                                .fill(tab.icon.1.opacity(0.85))
+                        )
                 }
                 .tag(tab)
             }
+            .scrollContentBackground(.hidden)
             .navigationSplitViewColumnWidth(170)
         } detail: {
             Group {
@@ -57,6 +61,7 @@ struct SettingsWindowView: View {
             vm.refreshPermissions()
             Task { await vm.syncConfigFromBackend() }
         }
+        .background(Color.clear)
     }
 
     private var apiTab: some View {
@@ -128,6 +133,7 @@ struct SettingsWindowView: View {
                 }
             }
         }
+        .scrollContentBackground(.hidden)
     }
 
     private var generalTab: some View {
@@ -185,6 +191,7 @@ struct SettingsWindowView: View {
                 Toggle("Let model see MiniSkydive's own windows", isOn: $vm.letModelSeeOwnWindow)
             }
         }
+        .scrollContentBackground(.hidden)
     }
 
     private var permissionsTab: some View {
@@ -211,7 +218,7 @@ struct SettingsWindowView: View {
             }
 
             Section {
-                HStack(spacing: 12) {
+                HStack(spacing: LiquidGlassDesign.Spacing.md) {
                     Button("Refresh Status") {
                         vm.refreshPermissions()
                     }
@@ -224,11 +231,12 @@ struct SettingsWindowView: View {
                     .foregroundStyle(.secondary)
             }
         }
+        .scrollContentBackground(.hidden)
     }
 
     private func permissionRow(title: String, detail: String, granted: Bool, action: @escaping () -> Void) -> some View {
         HStack {
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: LiquidGlassDesign.Spacing.xs) {
                 Text(title).font(.headline)
                 Text(detail).font(.caption).foregroundStyle(.secondary)
             }
@@ -253,6 +261,7 @@ struct SettingsWindowView: View {
                 shortcutRow("Esc × 2", "Pause 7×24 voice & screen watch immediately")
             }
         }
+        .scrollContentBackground(.hidden)
     }
 
     private func shortcutRow(_ keys: String, _ desc: String) -> some View {
