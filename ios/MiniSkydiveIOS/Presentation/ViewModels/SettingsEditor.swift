@@ -53,6 +53,12 @@ final class SettingsEditor {
         commit()
     }
 
+    /// 说到一半是否允许 partial 抢先执行即时快路径/准备动作（即时生效）。
+    func setEarlyActionOnPartial(_ enabled: Bool) {
+        draft.asr.earlyActionOnPartial = enabled
+        commit()
+    }
+
     /// 静音音频后台保活开关（即时生效，AppModel 会启停保活）。
     func setKeepAliveEnabled(_ enabled: Bool) {
         draft.keepAliveEnabled = enabled

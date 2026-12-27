@@ -281,7 +281,7 @@ struct SettingsPanel: View {
                         .tint(SkydiveTheme.Accent.coral)
                 }
                 .frame(minHeight: 44)
-                .opacity(draft.asr.enabled ? 1 : 0.55)
+                .opacity(editor.draft.asr.enabled ? 1 : 0.55)
 
                 statusHint(
                     ok: true,
@@ -489,11 +489,8 @@ struct SettingsPanel: View {
 
     private var asrEarlyActionBinding: Binding<Bool> {
         Binding(
-            get: { draft.asr.earlyActionOnPartial },
-            set: { newValue in
-                draft.asr.earlyActionOnPartial = newValue
-                commit()
-            }
+            get: { editor.draft.asr.earlyActionOnPartial },
+            set: { editor.setEarlyActionOnPartial($0) }
         )
     }
 
