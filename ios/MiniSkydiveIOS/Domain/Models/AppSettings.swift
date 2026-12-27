@@ -59,6 +59,8 @@ struct ASRSettings: Codable, Equatable, Sendable {
     var apiKey: String = ""
     var model: String = "whisper-1"
     var language: String = "zh"
+    /// 实时监听识别到一句话后立即把它作为任务目标开始执行（仅 iOS 自带实时监听有效；手动暂停监听时不触发）。
+    var autoStartTask: Bool = true
 
     var isConfigured: Bool {
         switch provider {
@@ -75,16 +77,18 @@ struct ASRSettings: Codable, Equatable, Sendable {
          baseURL: String = "https://api.openai.com/v1",
          apiKey: String = "",
          model: String = "whisper-1",
-         language: String = "zh") {
+         language: String = "zh",
+         autoStartTask: Bool = true) {
         self.provider = provider
         self.enabled = enabled
         self.baseURL = baseURL
         self.apiKey = apiKey
         self.model = model
         self.language = language
+        self.autoStartTask = autoStartTask
     }
 
-    enum CodingKeys: String, CodingKey { case provider, enabled, baseURL, apiKey, model, language }
+    enum CodingKeys: String, CodingKey { case provider, enabled, baseURL, apiKey, model, language, autoStartTask }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -96,6 +100,7 @@ struct ASRSettings: Codable, Equatable, Sendable {
         apiKey = try c.decodeIfPresent(String.self, forKey: .apiKey) ?? defaults.apiKey
         model = try c.decodeIfPresent(String.self, forKey: .model) ?? defaults.model
         language = try c.decodeIfPresent(String.self, forKey: .language) ?? defaults.language
+        autoStartTask = try c.decodeIfPresent(Bool.self, forKey: .autoStartTask) ?? defaults.autoStartTask
     }
 }
 

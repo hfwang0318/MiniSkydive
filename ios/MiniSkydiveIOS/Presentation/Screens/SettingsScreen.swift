@@ -263,6 +263,18 @@ struct SettingsScreen: View {
                 }
                 .opacity(draft.asr.enabled ? 1 : 0.55)
 
+                HStack(spacing: 8) {
+                    Text("识别到后立即开始任务")
+                        .font(SkydiveTheme.Typography.subheadline)
+                        .foregroundStyle(SkydiveTheme.Text.primary)
+                    Spacer(minLength: 0)
+                    Toggle("识别到后立即开始任务", isOn: asrAutoStartBinding)
+                        .labelsHidden()
+                        .tint(SkydiveTheme.Accent.coral)
+                }
+                .frame(minHeight: 44)
+                .opacity(draft.asr.enabled ? 1 : 0.55)
+
                 statusHint(
                     ok: true,
                     okText: "使用 iOS 自带语音识别，开启后自动实时监听（无需按麦克风、无需 Base URL / API Key）；首次使用时系统会申请语音识别与麦克风权限。",
@@ -294,7 +306,9 @@ struct SettingsScreen: View {
 
             if draft.asr.enabled {
                 Text(draft.asr.provider == .system
-                    ? "启用后，主界面会自动进入持续实时监听（像桌面端一样随时说话）：说话的中间结果实时填入任务输入框，说完一句自动保留并继续听下一句；App 退到后台后仍会继续监听（状态栏会显示麦克风使用指示，耗电会增加），点主界面麦克风可暂停/继续；任务运行时会自动暂停监听，结束后恢复。说完只填入输入框，不会自动开始任务。"
+                    ? (draft.asr.autoStartTask
+                        ? "启用后，主界面会自动进入持续实时监听（像桌面端一样随时说话）：说话的中间结果实时填入任务输入框，说完一句（停顿约 1.5 秒）会把识别文本作为任务目标立即开始执行，任务结束后自动继续听下一句。App 退到后台后仍会继续监听（状态栏会显示麦克风使用指示，耗电会增加），点主界面麦克风可暂停/继续（暂停时不会自动开始任务）；任务运行时会自动暂停监听，结束后恢复。"
+                        : "启用后，主界面会自动进入持续实时监听（像桌面端一样随时说话）：说话的中间结果实时填入任务输入框，说完一句自动保留并继续听下一句；App 退到后台后仍会继续监听（状态栏会显示麦克风使用指示，耗电会增加），点主界面麦克风可暂停/继续；任务运行时会自动暂停监听，结束后恢复。当前只填入输入框，不会自动开始任务（可打开上方“识别到后立即开始任务”）。")
                     : "启用后，可在主界面任务输入框旁点击麦克风按钮说话；录音结束后会发送到以上 ASR 服务转写，并把识别文本填入输入框（云端服务不支持实时流式，需手动开始/结束）。")
                     .font(SkydiveTheme.Typography.caption)
                     .foregroundStyle(SkydiveTheme.Text.secondary)
@@ -389,6 +403,16 @@ struct SettingsScreen: View {
             get: { draft.asr.enabled },
             set: { newValue in
                 draft.asr.enabled = newValue
+                commit()
+            }
+        )
+    }
+
+    private var asrAutoStartBinding: Binding<Bool> {
+        Binding(
+            get: { draft.asr.autoStartTask },
+            set: { newValue in
+                draft.asr.autoStartTask = newValue
                 commit()
             }
         )

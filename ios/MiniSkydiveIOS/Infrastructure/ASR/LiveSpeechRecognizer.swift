@@ -209,8 +209,10 @@ final class LiveSpeechRecognizer: LiveSpeechRecognizing {
             utteranceText = ""
             onEvent?(.final(trimmed))
         }
+        // 回调里可能已经取消/停止了监听（例如“识别到后立即开始任务”触发了 cancel）
+        guard isActive, !isSessionEnded else { return }
 
-        if restartNext && !isStopping && !isSessionEnded {
+        if restartNext && !isStopping {
             // 留一点间隔再创建下一条识别任务，避免与刚取消的任务重叠
             restartTask?.cancel()
             restartTask = Task { [weak self] in

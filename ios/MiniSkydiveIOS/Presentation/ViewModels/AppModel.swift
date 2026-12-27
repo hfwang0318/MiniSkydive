@@ -46,6 +46,9 @@ final class AppModel {
     @ObservationIgnored private var liveCommittedText = ""
     /// 用户手动暂停或启动失败后暂停自动监听，避免反复弹窗/报错；点麦克风或重新保存设置后恢复。
     @ObservationIgnored private var liveAutoPaused = false
+    /// App 是否处于后台：iOS 不允许在后台新开麦克风会话（已在监听的可以继续），
+    /// 后台期间不自动重启监听，回到前台由 ensureAutoLiveListening 恢复。
+    @ObservationIgnored private var isAppBackgrounded = false
 
     // MARK: - 界面状态
 
@@ -390,8 +393,9 @@ final class AppModel {
 
     /// 应用启动 / 回到前台 / 设置变更 / 任务结束 / 清空会话后调用：
     /// 若已启用「语音识别」且识别方式为 iOS 自带，并且当前空闲，则自动开启持续监听（像 macOS 端一样随时听）。
+    /// App 在后台时不新开麦克风会话（iOS 限制），回到前台后自动恢复。
     func ensureAutoLiveListening() {
-        guard settings.asr.enabled, isLiveVoiceMode, !liveAutoPaused else { return }
+        guard settings.asr.enabled, isLiveVoiceMode, !liveAutoPaused, !isAppBackgrounded else { return }
         guard !isRunning, !isVoiceBusy else { return }
         Task { [weak self] in
             await self?.startLiveListening(auto: true)
@@ -409,7 +413,7 @@ final class AppModel {
             if !auto { setStatusMessage("请先在设置中配置语音识别（ASR）的 Base URL 与 Model", style: .error) }
             return
         }
-        if auto && liveAutoPaused { return }
+        if auto && (liveAutoPaused || isAppBackgrounded) { return }
         if !auto { statusMessage = nil }
         isStartingRecording = true
         // 聆听需要占用音频输入：先暂停静音保活，停止监听后按开关恢复。
@@ -481,6 +485,14 @@ final class AppModel {
             taskInput = Self.joinVoiceParts([liveBaseInput, liveCommittedText])
             caption = "已识别：\(trimmed)"
             statusMessage = nil
+            // 识别到一句就立即把它作为任务目标开始执行（像 macOS 端“说完就做”）；
+            // 可在设置里关闭；手动点麦克风暂停监听（isTranscribing）时不触发。
+            if settings.asr.autoStartTask && !isTranscribing {
+                let goal = taskInput.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !goal.isEmpty {
+                    startTask()
+                }
+            }
         case .failed(let message):
             guard isLiveListening || isStartingRecording else { return }
             liveAutoPaused = true
@@ -676,13 +688,15 @@ final class AppModel {
     func onScenePhaseChange(_ newPhase: ScenePhase) {
         switch newPhase {
         case .active:
+            isAppBackgrounded = false
             Task { [weak self] in
                 await self?.refreshStatus()
             }
             ensureAutoLiveListening()
         case .background:
+            isAppBackgrounded = true
             // 实时监听依赖 UIBackgroundModes: audio + 活跃的录音音频会话在后台继续识别，
-            // 这里不取消监听；若未在监听（例如用户手动暂停或云端模式），则按开关启动静音保活。
+            // 这里不取消已有监听；若未在监听（例如用户手动暂停或云端模式），则按开关启动静音保活。
             if isLiveListening || (isStartingRecording && isLiveVoiceMode) {
                 return
             }

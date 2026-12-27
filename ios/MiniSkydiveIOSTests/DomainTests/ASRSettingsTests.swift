@@ -7,6 +7,7 @@ final class ASRSettingsTests: XCTestCase {
         let settings = ASRSettings()
         XCTAssertEqual(settings.provider, .system, "默认使用 iOS 自带语音识别")
         XCTAssertTrue(settings.isConfigured, "iOS 自带识别无需 Base URL / API Key 即视为已配置")
+        XCTAssertTrue(settings.autoStartTask, "默认识别到后立即开始任务")
 
         let emptyCloud = ASRSettings(provider: .system, enabled: true, baseURL: "", apiKey: "", model: "")
         XCTAssertTrue(emptyCloud.isConfigured, "provider 为 system 时云端字段留空也视为已配置")
@@ -36,16 +37,18 @@ final class ASRSettingsTests: XCTestCase {
         XCTAssertEqual(decoded.baseURL, "https://asr.test/v1")
         XCTAssertEqual(decoded.model, "whisper-1")
         XCTAssertEqual(decoded.language, "zh")
+        XCTAssertTrue(decoded.autoStartTask, "旧版本存储没有 autoStartTask 字段时默认开启识别到后立即开始任务")
     }
 
     func testProviderRoundTripThroughCodable() throws {
         let original = ASRSettings(provider: .openAICompatible, enabled: true,
                                    baseURL: "https://asr.test/v1", apiKey: "k",
-                                   model: "whisper-large-v3", language: "en")
+                                   model: "whisper-large-v3", language: "en", autoStartTask: false)
         let data = try JSONEncoder().encode(original)
         let decoded = try JSONDecoder().decode(ASRSettings.self, from: data)
         XCTAssertEqual(decoded, original)
         XCTAssertEqual(decoded.provider, .openAICompatible)
+        XCTAssertFalse(decoded.autoStartTask)
     }
 
     func testProviderDisplayNames() {
