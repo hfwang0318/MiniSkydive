@@ -159,15 +159,9 @@ private struct GlassButtonBody: View {
     private var background: some View {
         switch variant {
         case .prominent:
-            accentBackground(
-                top: SkydiveTheme.Accent.coral,
-                bottom: SkydiveTheme.Accent.coral.opacity(0.82)
-            )
+            accentBackground(color: SkydiveTheme.Accent.coral)
         case .destructive:
-            accentBackground(
-                top: SkydiveTheme.Accent.rose,
-                bottom: SkydiveTheme.Accent.rose.opacity(0.82)
-            )
+            accentBackground(color: SkydiveTheme.Accent.rose)
         case .secondary:
             RoundedRectangle(cornerRadius: SkydiveTheme.Radius.card, style: .continuous)
                 .fill(Color.clear)
@@ -180,27 +174,14 @@ private struct GlassButtonBody: View {
         }
     }
 
-    private func accentBackground(top: Color, bottom: Color) -> some View {
+    private func accentBackground(color: Color) -> some View {
         let shape = RoundedRectangle(cornerRadius: SkydiveTheme.Radius.card, style: .continuous)
         return shape
-            .fill(
-                LinearGradient(
-                    colors: [top, bottom],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-            )
+            .fill(color)
             .overlay {
-                shape.strokeBorder(
-                    LinearGradient(
-                        colors: [Color.white.opacity(0.55), Color.white.opacity(0.06)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    ),
-                    lineWidth: 1
-                )
+                shape.strokeBorder(Color.white.opacity(0.24), lineWidth: 1)
             }
-            .shadow(color: top.opacity(0.32), radius: 10, x: 0, y: 5)
+            .shadow(color: color.opacity(0.26), radius: 10, x: 0, y: 5)
     }
 }
 

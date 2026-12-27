@@ -133,20 +133,25 @@ struct AppSettings: Codable, Equatable, Sendable {
     var asr: ASRSettings = ASRSettings()
     var ictrl: ICTRLSettings = ICTRLSettings()
     var keepAliveEnabled: Bool = true
+    /// 语音球开启语音前自动检测并拉起 iCTRL（`ictrl://start` + 等待就绪），关闭语音时尝试优雅停止 iCTRL（需已配对）。
+    /// 关闭后仅手动在侧边栏启动/停止，不会随语音开关联动。
+    var autoLaunchICTRLEnabled: Bool = true
 
     static let `default` = AppSettings()
 
     init(llm: LlmSettings = LlmSettings(),
          asr: ASRSettings = ASRSettings(),
          ictrl: ICTRLSettings = ICTRLSettings(),
-         keepAliveEnabled: Bool = true) {
+         keepAliveEnabled: Bool = true,
+         autoLaunchICTRLEnabled: Bool = true) {
         self.llm = llm
         self.asr = asr
         self.ictrl = ictrl
         self.keepAliveEnabled = keepAliveEnabled
+        self.autoLaunchICTRLEnabled = autoLaunchICTRLEnabled
     }
 
-    enum CodingKeys: String, CodingKey { case llm, asr, ictrl, keepAliveEnabled }
+    enum CodingKeys: String, CodingKey { case llm, asr, ictrl, keepAliveEnabled, autoLaunchICTRLEnabled }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -155,5 +160,6 @@ struct AppSettings: Codable, Equatable, Sendable {
         asr = try c.decodeIfPresent(ASRSettings.self, forKey: .asr) ?? defaults.asr
         ictrl = try c.decodeIfPresent(ICTRLSettings.self, forKey: .ictrl) ?? defaults.ictrl
         keepAliveEnabled = try c.decodeIfPresent(Bool.self, forKey: .keepAliveEnabled) ?? defaults.keepAliveEnabled
+        autoLaunchICTRLEnabled = try c.decodeIfPresent(Bool.self, forKey: .autoLaunchICTRLEnabled) ?? defaults.autoLaunchICTRLEnabled
     }
 }

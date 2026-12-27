@@ -1,90 +1,48 @@
 import SwiftUI
 
-/// 设置页：iCTRL 引擎与配对、模型（OpenAI 兼容）、语音识别（ASR）、后台保活。
+/// 侧边栏「设置」分组：iCTRL 引擎与配对、模型（OpenAI 兼容）、语音识别（ASR）、后台保活。
 ///
-/// 文本输入失焦 / 提交 / 关闭页面时写回 `AppModel.saveSettings`；开关与步进器即时生效。
-/// 所有字段按玻璃卡片分组，浅色 / 深色模式均由设计系统 token 自适应。
-struct SettingsScreen: View {
+/// 文本输入失焦 / 提交 / 切换分组 / 关闭侧边栏时写回 `SettingsEditor.commit()`；
+/// 开关、步进器与识别方式切换即时生效并持久化。
+struct SettingsPanel: View {
     let model: AppModel
+    @Bindable var editor: SettingsEditor
 
-    @Environment(\.dismiss) private var dismiss
-    @State private var draft: AppSettings
     @State private var showLLMKey = false
     @State private var showASRKey = false
     @FocusState private var focusedField: Field?
 
-    private enum Field: Hashable {
+    enum Field: Hashable {
         case ictrlURL
         case llmBaseURL, llmModel, llmAPIKey
         case asrBaseURL, asrModel, asrAPIKey, asrLanguage
     }
 
-    init(model: AppModel, initialSettings: AppSettings) {
-        self.model = model
-        _draft = State(initialValue: initialSettings)
-    }
-
     var body: some View {
-        ZStack {
-            SkydiveBackdrop()
-            VStack(spacing: 0) {
-                topBar
-                ScrollView {
-                    VStack(spacing: SkydiveTheme.Spacing.lg) {
-                        ictrlSection
-                        llmSection
-                        asrSection
-                        keepAliveSection
-                        footerNote
-                    }
-                    .padding(.horizontal, SkydiveTheme.Spacing.lg)
-                    .padding(.top, SkydiveTheme.Spacing.xs)
-                    .padding(.bottom, SkydiveTheme.Spacing.xxl)
-                }
-                .scrollDismissesKeyboard(.interactively)
+        ScrollView {
+            VStack(spacing: SkydiveTheme.Spacing.lg) {
+                ictrlSection
+                llmSection
+                asrSection
+                keepAliveSection
+                footerNote
             }
+            .padding(.horizontal, SkydiveTheme.Spacing.lg)
+            .padding(.top, SkydiveTheme.Spacing.xs)
+            .padding(.bottom, SkydiveTheme.Spacing.xxl)
         }
+        .scrollDismissesKeyboard(.interactively)
         .onChange(of: focusedField) { oldValue, newValue in
             if oldValue != nil, oldValue != newValue {
-                commit()
+                editor.commit()
             }
-        }
-        .onDisappear {
-            commit()
         }
     }
 
-    // MARK: - 顶栏
-
-    private var topBar: some View {
-        HStack(alignment: .center) {
-            VStack(alignment: .leading, spacing: 1) {
-                Text("设置")
-                    .font(SkydiveTheme.Typography.title)
-                    .foregroundStyle(SkydiveTheme.Text.primary)
-                Text("修改会自动保存")
-                    .font(SkydiveTheme.Typography.caption)
-                    .foregroundStyle(SkydiveTheme.Text.tertiary)
-            }
-            Spacer()
-            Button {
-                focusedField = nil
-                commit()
-                dismiss()
-            } label: {
-                Text("完成")
-                    .font(SkydiveTheme.Typography.headline)
-                    .foregroundStyle(SkydiveTheme.Accent.coral)
-                    .padding(.horizontal, 14)
-                    .frame(minHeight: 44)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("完成并关闭设置")
-        }
-        .padding(.horizontal, SkydiveTheme.Spacing.xl)
-        .padding(.top, SkydiveTheme.Spacing.lg + 6)
-        .padding(.bottom, SkydiveTheme.Spacing.sm)
+    /// 提交草稿并收起键盘（关闭侧边栏 / 切换分组前调用）。
+    func commitAndDismissKeyboard() {
+        focusedField = nil
+        editor.commit()
     }
 
     // MARK: - iCTRL 引擎
@@ -92,27 +50,84 @@ struct SettingsScreen: View {
     private var ictrlSection: some View {
         sectionCard(title: "iCTRL 引擎", icon: "bolt.horizontal.circle.fill") {
             labeledField("服务地址", hint: "默认 http://127.0.0.1:8200（本机回环）。") {
-                plainTextField("http://127.0.0.1:8200", text: $draft.ictrl.baseURL, field: .ictrlURL, keyboard: .URL)
+                plainTextField("http://127.0.0.1:8200", text: $editor.draft.ictrl.baseURL, field: .ictrlURL, keyboard: .URL)
             }
+
+            HStack(spacing: 8) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("随语音球自动启停 iCTRL")
+                        .font(SkydiveTheme.Typography.subheadline)
+                        .foregroundStyle(SkydiveTheme.Text.primary)
+                    Text("开启语音前自动检测并拉起；关闭语音时尝试优雅停止服务（需已配对）。")
+                        .font(SkydiveTheme.Typography.caption)
+                        .foregroundStyle(SkydiveTheme.Text.tertiary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 8)
+                Toggle("随语音球自动启停 iCTRL", isOn: autoLaunchBinding)
+                    .labelsHidden()
+                    .tint(SkydiveTheme.Accent.coral)
+            }
+            .frame(minHeight: 44)
 
             Button {
                 focusedField = nil
-                commit()
+                editor.commit()
+                Task { await model.startOrReconnectICTRL() }
+            } label: {
+                HStack(spacing: 6) {
+                    if model.isStartingICTRL {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(SkydiveTheme.Text.primary)
+                    } else {
+                        Image(systemName: "power")
+                    }
+                    Text(startICTRLButtonTitle)
+                }
+            }
+            .buttonStyle(GlassButtonStyle(variant: .secondary, expands: true))
+            .disabled(model.isStartingICTRL || model.isCheckingConnection || model.isStoppingICTRL)
+            .accessibilityHint("iCTRL 未运行时打开 ictrl://start 拉起并等待就绪；已运行时重新探测连接状态")
+
+            Button {
+                focusedField = nil
+                editor.commit()
                 Task { await model.refreshStatus() }
             } label: {
                 HStack(spacing: 6) {
-                    if model.isCheckingConnection {
+                    if model.isCheckingConnection && !model.isStartingICTRL {
                         ProgressView()
                             .controlSize(.small)
                             .tint(SkydiveTheme.Text.primary)
                     } else {
                         Image(systemName: "arrow.clockwise")
                     }
-                    Text(model.isCheckingConnection ? "正在检查连接…" : "检查连接")
+                    Text(model.isCheckingConnection && !model.isStartingICTRL ? "正在检查连接…" : "检查连接")
                 }
             }
             .buttonStyle(GlassButtonStyle(variant: .secondary, expands: true))
-            .disabled(model.isCheckingConnection)
+            .disabled(model.isCheckingConnection || model.isStartingICTRL || model.isStoppingICTRL)
+
+            Button {
+                focusedField = nil
+                editor.commit()
+                Task { await model.stopICTRLManually() }
+            } label: {
+                HStack(spacing: 6) {
+                    if model.isStoppingICTRL {
+                        ProgressView()
+                            .controlSize(.small)
+                            .tint(SkydiveTheme.Text.primary)
+                    } else {
+                        Image(systemName: "stop.fill")
+                    }
+                    Text(model.isStoppingICTRL ? "正在停止 iCTRL…" : "停止 iCTRL")
+                }
+            }
+            .buttonStyle(GlassButtonStyle(variant: .secondary, expands: true))
+            .disabled(model.isStoppingICTRL || model.isStartingICTRL || model.isCheckingConnection || isICTRLNotRunning)
+            .accessibilityHint("已配对时通过 RPC 优雅停止 iCTRL 服务")
 
             VStack(alignment: .leading, spacing: 6) {
                 HStack(alignment: .top, spacing: 6) {
@@ -127,7 +142,7 @@ struct SettingsScreen: View {
                 }
                 Text(model.connectionStatusDetail)
                     .font(SkydiveTheme.Typography.caption)
-                    .foregroundStyle(SkydiveTheme.Text.secondary)
+                    .foregroundStyle(model.ictrlLaunchGuidance == nil ? SkydiveTheme.Text.secondary : SkydiveTheme.Accent.rose)
                     .fixedSize(horizontal: false, vertical: true)
                 if let pairingMessage = model.pairingMessage, !pairingMessage.isEmpty {
                     Text(pairingMessage)
@@ -146,7 +161,7 @@ struct SettingsScreen: View {
 
             Button {
                 focusedField = nil
-                commit()
+                editor.commit()
                 Task { await model.pairDevice() }
             } label: {
                 HStack(spacing: 8) {
@@ -162,11 +177,12 @@ struct SettingsScreen: View {
                 }
             }
             .buttonStyle(GlassButtonStyle(variant: .prominent, expands: true))
-            .disabled(model.isPairing)
+            .disabled(model.isPairing || model.isStartingICTRL || model.isStoppingICTRL)
 
             if case .paired = model.ictrlStatus {
                 Button(role: .destructive) {
                     focusedField = nil
+                    editor.commit()
                     Task { await model.unpairDevice() }
                 } label: {
                     Label("解除配对", systemImage: "link.badge.minus")
@@ -181,20 +197,20 @@ struct SettingsScreen: View {
     private var llmSection: some View {
         sectionCard(title: "模型（OpenAI 兼容）", icon: "cpu") {
             labeledField("Base URL") {
-                plainTextField("https://api.openai.com/v1", text: $draft.llm.baseURL, field: .llmBaseURL, keyboard: .URL)
+                plainTextField("https://api.openai.com/v1", text: $editor.draft.llm.baseURL, field: .llmBaseURL, keyboard: .URL)
             }
             labeledField("Model") {
-                plainTextField("例如 gpt-4o-mini / qwen-vl-max", text: $draft.llm.model, field: .llmModel, keyboard: .asciiCapable)
+                plainTextField("例如 gpt-4o-mini / qwen-vl-max", text: $editor.draft.llm.model, field: .llmModel, keyboard: .asciiCapable)
             }
             labeledField("API Key", hint: "本地 Ollama 等无需鉴权的服务可留空。") {
-                secretField("sk-…", text: $draft.llm.apiKey, isRevealed: $showLLMKey, field: .llmAPIKey)
+                secretField("sk-…", text: $editor.draft.llm.apiKey, isRevealed: $showLLMKey, field: .llmAPIKey)
             }
             HStack(spacing: 8) {
                 Text("最大步数")
                     .font(SkydiveTheme.Typography.subheadline)
                     .foregroundStyle(SkydiveTheme.Text.primary)
                 Spacer(minLength: 0)
-                Text("\(draft.llm.maxSteps)")
+                Text("\(editor.draft.llm.maxSteps)")
                     .font(SkydiveTheme.Typography.subheadline.weight(.semibold))
                     .foregroundStyle(SkydiveTheme.Accent.coral)
                     .monospacedDigit()
@@ -205,7 +221,7 @@ struct SettingsScreen: View {
             .frame(minHeight: 44)
 
             statusHint(
-                ok: draft.llm.isConfigured,
+                ok: editor.draft.llm.isConfigured,
                 okText: "模型已配置，可以开始任务。",
                 badText: "尚未配置：请填写 Base URL 与 Model。"
             )
@@ -227,41 +243,21 @@ struct SettingsScreen: View {
             }
             .frame(minHeight: 44)
 
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 8) {
                 Text("识别方式")
                     .font(SkydiveTheme.Typography.captionBold)
                     .foregroundStyle(SkydiveTheme.Text.secondary)
-                HStack(spacing: 8) {
-                    ForEach(ASRProvider.allCases, id: \.self) { provider in
-                        Button {
-                            focusedField = nil
-                            draft.asr.provider = provider
-                            if provider == .system,
-                               draft.asr.language.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                draft.asr.language = "zh-CN"
-                            }
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: provider == .system ? "iphone" : "cloud")
-                                    .font(.system(size: 13, weight: .semibold))
-                                Text(provider == .system ? "iOS 自带（设备端）" : "OpenAI 兼容服务")
-                            }
-                        }
-                        .buttonStyle(GlassButtonStyle(
-                            variant: draft.asr.provider == provider ? .prominent : .secondary,
-                            expands: true
-                        ))
-                        .accessibilityAddTraits(draft.asr.provider == provider ? .isSelected : [])
-                    }
+                ForEach(ASRProvider.allCases, id: \.self) { provider in
+                    providerOption(provider)
                 }
             }
-            .opacity(draft.asr.enabled ? 1 : 0.55)
+            .opacity(editor.draft.asr.enabled ? 1 : 0.55)
 
-            if draft.asr.provider == .system {
+            if editor.draft.asr.provider == .system {
                 labeledField("Language", hint: "例如 zh-CN、en-US；留空默认 zh-CN。设备端可用时离线识别，否则由系统回退到 Apple 服务器识别。") {
-                    plainTextField("zh-CN", text: $draft.asr.language, field: .asrLanguage, keyboard: .asciiCapable)
+                    plainTextField("zh-CN", text: $editor.draft.asr.language, field: .asrLanguage, keyboard: .asciiCapable)
                 }
-                .opacity(draft.asr.enabled ? 1 : 0.55)
+                .opacity(editor.draft.asr.enabled ? 1 : 0.55)
 
                 HStack(spacing: 8) {
                     Text("识别到后立即开始任务")
@@ -273,7 +269,7 @@ struct SettingsScreen: View {
                         .tint(SkydiveTheme.Accent.coral)
                 }
                 .frame(minHeight: 44)
-                .opacity(draft.asr.enabled ? 1 : 0.55)
+                .opacity(editor.draft.asr.enabled ? 1 : 0.55)
 
                 HStack(spacing: 8) {
                     Text("说到一半提前执行")
@@ -289,44 +285,94 @@ struct SettingsScreen: View {
 
                 statusHint(
                     ok: true,
-                    okText: "使用 iOS 自带语音识别，开启后自动实时监听（无需按麦克风、无需 Base URL / API Key）；首次使用时系统会申请语音识别与麦克风权限。",
+                    okText: "iOS 自带语音识别无需 Base URL / API Key；首次开启时系统会申请语音识别与麦克风权限。在主页轻点语音球开始或停止聆听。",
                     badText: ""
                 )
             } else {
                 VStack(alignment: .leading, spacing: SkydiveTheme.Spacing.md) {
                     labeledField("Base URL") {
-                        plainTextField("https://api.openai.com/v1", text: $draft.asr.baseURL, field: .asrBaseURL, keyboard: .URL)
+                        plainTextField("https://api.openai.com/v1", text: $editor.draft.asr.baseURL, field: .asrBaseURL, keyboard: .URL)
                     }
                     labeledField("Model") {
-                        plainTextField("whisper-1", text: $draft.asr.model, field: .asrModel, keyboard: .asciiCapable)
+                        plainTextField("whisper-1", text: $editor.draft.asr.model, field: .asrModel, keyboard: .asciiCapable)
                     }
                     labeledField("API Key") {
-                        secretField("sk-…", text: $draft.asr.apiKey, isRevealed: $showASRKey, field: .asrAPIKey)
+                        secretField("sk-…", text: $editor.draft.asr.apiKey, isRevealed: $showASRKey, field: .asrAPIKey)
                     }
                     labeledField("Language", hint: "例如 zh、en；留空由服务自动识别。") {
-                        plainTextField("zh", text: $draft.asr.language, field: .asrLanguage, keyboard: .asciiCapable)
+                        plainTextField("zh", text: $editor.draft.asr.language, field: .asrLanguage, keyboard: .asciiCapable)
                     }
                 }
-                .opacity(draft.asr.enabled ? 1 : 0.55)
+                .opacity(editor.draft.asr.enabled ? 1 : 0.55)
 
                 statusHint(
-                    ok: draft.asr.isConfigured,
+                    ok: editor.draft.asr.isConfigured,
                     okText: "语音识别已配置。",
                     badText: "尚未配置：请填写 Base URL 与 Model。"
                 )
             }
 
-            if draft.asr.enabled {
-                Text(draft.asr.provider == .system
-                    ? (draft.asr.autoStartTask
-                        ? "启用后，主界面会自动进入持续实时监听（像桌面端一样随时说话）：说话的中间结果实时填入任务输入框，说完一句（停顿约 1.5 秒）会把识别文本作为任务目标立即开始执行，任务结束后自动继续听下一句。App 退到后台后仍会继续监听（状态栏会显示麦克风使用指示，耗电会增加），点主界面麦克风可暂停/继续（暂停时不会自动开始任务）；任务运行时会自动暂停监听，结束后恢复。"
-                        : "启用后，主界面会自动进入持续实时监听（像桌面端一样随时说话）：说话的中间结果实时填入任务输入框，说完一句自动保留并继续听下一句；App 退到后台后仍会继续监听（状态栏会显示麦克风使用指示，耗电会增加），点主界面麦克风可暂停/继续；任务运行时会自动暂停监听，结束后恢复。当前只填入输入框，不会自动开始任务（可打开上方“识别到后立即开始任务”）。")
-                    : "启用后，可在主界面任务输入框旁点击麦克风按钮说话；录音结束后会发送到以上 ASR 服务转写，并把识别文本填入输入框（云端服务不支持实时流式，需手动开始/结束）。")
+            if editor.draft.asr.enabled {
+                Text(editor.draft.asr.provider == .system
+                    ? (editor.draft.asr.autoStartTask
+                        ? "在主页轻点语音球开始持续聆听（再点一次停止）：说话的中间结果实时显示在语音球下方，说完一句（停顿约 1.5 秒）自动以该句为目标开始任务；任务期间继续监听，新的一句会中止当前任务并开始新任务（可在上方关闭「识别到后立即开始任务」）。"
+                        : "在主页轻点语音球开始持续聆听（再点一次停止）：说话的中间结果实时显示在语音球下方，说完一句自动保留并继续听下一句；关闭自动开始任务时仅显示识别文本，不会执行任务（可打开上方「识别到后立即开始任务」）。")
+                    : "云端方式不支持实时流式：在主页轻点语音球开始录音，再点一次结束并上传转写，识别文本显示在语音球下方。")
                     .font(SkydiveTheme.Typography.caption)
                     .foregroundStyle(SkydiveTheme.Text.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
+    }
+
+    private func providerOption(_ provider: ASRProvider) -> some View {
+        let selected = editor.draft.asr.provider == provider
+        let icon = provider == .system ? "iphone" : "cloud"
+        let title = provider == .system ? "iOS 自带（设备端）" : "OpenAI 兼容服务"
+        let subtitle = provider == .system ? "无需配置，持续实时监听" : "录音后上传转写，不支持实时流式"
+        return Button {
+            focusedField = nil
+            editor.setASRProvider(provider)
+        } label: {
+            HStack(spacing: 10) {
+                Image(systemName: icon)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(selected ? SkydiveTheme.Accent.coral : SkydiveTheme.Text.secondary)
+                    .frame(width: 30, height: 30)
+                    .background(Circle().fill((selected ? SkydiveTheme.Accent.coral : SkydiveTheme.Accent.neutral).opacity(0.14)))
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title)
+                        .font(SkydiveTheme.Typography.footnote.weight(.semibold))
+                        .foregroundStyle(SkydiveTheme.Text.primary)
+                    Text(subtitle)
+                        .font(SkydiveTheme.Typography.caption)
+                        .foregroundStyle(SkydiveTheme.Text.tertiary)
+                }
+                Spacer(minLength: 0)
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(selected ? SkydiveTheme.Accent.coral : SkydiveTheme.Text.tertiary.opacity(0.6))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background {
+                RoundedRectangle(cornerRadius: SkydiveTheme.Radius.small + 4, style: .continuous)
+                    .fill(selected ? SkydiveTheme.Accent.coral.opacity(0.10) : SkydiveTheme.glassFill.opacity(0.45))
+            }
+            .overlay {
+                RoundedRectangle(cornerRadius: SkydiveTheme.Radius.small + 4, style: .continuous)
+                    .strokeBorder(
+                        selected ? SkydiveTheme.Accent.coral.opacity(0.65) : SkydiveTheme.strokeSubtle,
+                        lineWidth: selected ? 1.1 : 0.8
+                    )
+            }
+            .contentShape(RoundedRectangle(cornerRadius: SkydiveTheme.Radius.small + 4, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : [.isButton])
+        .accessibilityLabel("识别方式：\(title)，\(subtitle)")
     }
 
     // MARK: - 后台保活
@@ -390,7 +436,7 @@ struct SettingsScreen: View {
     }
 
     private var footerNote: some View {
-        Text("提示：iCTRL 未启动或未配对时任务仍会开始，但截图与执行会失败，并在主界面以红色错误提示显示。")
+        Text("提示：默认在开启语音前自动检测并拉起 iCTRL，关闭语音时尝试优雅停止 iCTRL（需已配对）；iCTRL 未安装、超时或未挂载开发者镜像时会在主页与上方给出引导，也可在此手动启动 / 停止。")
             .font(SkydiveTheme.Typography.caption)
             .foregroundStyle(SkydiveTheme.Text.tertiary)
             .multilineTextAlignment(.center)
@@ -400,33 +446,44 @@ struct SettingsScreen: View {
 
     // MARK: - 绑定
 
+    private var autoLaunchBinding: Binding<Bool> {
+        Binding(
+            get: { editor.draft.autoLaunchICTRLEnabled },
+            set: { editor.setAutoLaunchICTRLEnabled($0) }
+        )
+    }
+
+    private var isICTRLNotRunning: Bool {
+        if case .runnerNotRunning = model.ictrlStatus { return true }
+        return false
+    }
+
+    private var startICTRLButtonTitle: String {
+        if model.isStartingICTRL { return "正在启动 iCTRL…" }
+        switch model.ictrlStatus {
+        case .runnerNotRunning: return "启动 iCTRL"
+        case .notPaired, .paired: return "重新连接 iCTRL"
+        }
+    }
+
     private var maxStepsBinding: Binding<Int> {
         Binding(
-            get: { draft.llm.maxSteps },
-            set: { newValue in
-                draft.llm.maxSteps = newValue
-                commit()
-            }
+            get: { editor.draft.llm.maxSteps },
+            set: { editor.setMaxSteps($0) }
         )
     }
 
     private var asrEnabledBinding: Binding<Bool> {
         Binding(
-            get: { draft.asr.enabled },
-            set: { newValue in
-                draft.asr.enabled = newValue
-                commit()
-            }
+            get: { editor.draft.asr.enabled },
+            set: { editor.setASREnabled($0) }
         )
     }
 
     private var asrAutoStartBinding: Binding<Bool> {
         Binding(
-            get: { draft.asr.autoStartTask },
-            set: { newValue in
-                draft.asr.autoStartTask = newValue
-                commit()
-            }
+            get: { editor.draft.asr.autoStartTask },
+            set: { editor.setAutoStartTask($0) }
         )
     }
 
@@ -442,18 +499,9 @@ struct SettingsScreen: View {
 
     private var keepAliveBinding: Binding<Bool> {
         Binding(
-            get: { draft.keepAliveEnabled },
-            set: { newValue in
-                draft.keepAliveEnabled = newValue
-                commit()
-            }
+            get: { editor.draft.keepAliveEnabled },
+            set: { editor.setKeepAliveEnabled($0) }
         )
-    }
-
-    // MARK: - 保存
-
-    private func commit() {
-        model.saveSettings(draft)
     }
 
     private func pairingMessageColor(_ message: String) -> Color {
@@ -516,6 +564,7 @@ struct SettingsScreen: View {
             .autocorrectionDisabled()
             .submitLabel(.done)
             .focused($focusedField, equals: field)
+            .onSubmit { editor.commit() }
             .settingsFieldStyle()
     }
 
@@ -538,6 +587,7 @@ struct SettingsScreen: View {
             .autocorrectionDisabled()
             .submitLabel(.done)
             .focused($focusedField, equals: field)
+            .onSubmit { editor.commit() }
             .font(SkydiveTheme.Typography.subheadline)
             .foregroundStyle(SkydiveTheme.Text.primary)
             .tint(SkydiveTheme.Accent.coral)

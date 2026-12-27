@@ -34,6 +34,8 @@ final class AppModel {
     @ObservationIgnored private let liveSpeech: LiveSpeechRecognizing
     @ObservationIgnored private let voiceRecorder: VoiceRecording
     @ObservationIgnored private let liveActivity: LiveActivityControlling
+    @ObservationIgnored private let historyStore: TaskHistoryStoring
+    @ObservationIgnored private let ictrlLauncher: ICTRLServiceLaunching
 
     @ObservationIgnored private var eventTask: Task<Void, Never>?
     @ObservationIgnored private var currentRunID = UUID()
@@ -41,6 +43,8 @@ final class AppModel {
     @ObservationIgnored private var resumeKeepAliveAfterRecording = false
     /// 实时监听会话标识：取消/重启后让旧回调失效。
     @ObservationIgnored private var liveSessionID = UUID()
+    /// 实时监听音量采样任务（驱动语音球随音量形变与脉动）。
+    @ObservationIgnored private var voiceLevelTask: Task<Void, Never>?
     /// 本轮实时监听开始前输入框里已有的文本。
     @ObservationIgnored private var liveBaseInput = ""
     /// 本轮实时监听中已经确认的文本（多句用空格拼接）。
@@ -76,6 +80,23 @@ final class AppModel {
     @ObservationIgnored private var liveActivityHoldTask: Task<Void, Never>?
     /// 终态展示保持时长（秒）；测试可缩短。
     static var liveActivityTerminalHold: TimeInterval = 1.2
+    /// 当前场景阶段（用于判断是否允许/需要展示灵动岛实时活动）。
+    @ObservationIgnored private var currentScenePhase: ScenePhase = .active
+    /// 正在记录到本地的任务历史（对应 `activeTaskRecordID`）。
+    @ObservationIgnored private var activeTaskRecordID: UUID?
+    /// 任务历史最多保留的条数（超出时由历史存储自动清理最旧记录）。
+    static let maxHistoryCount = 40
+    /// 开启语音前检测/拉起 iCTRL 的任务与令牌（关闭语音或重新点击时失效）。
+    @ObservationIgnored private var voiceStartTask: Task<Void, Never>?
+    @ObservationIgnored private var voiceStartToken = UUID()
+    /// 关闭语音时触发的 iCTRL 停止任务（测试可等待其完成）。
+    @ObservationIgnored var ictrlStopTask: Task<Void, Never>?
+    /// 语音关闭时若任务仍在运行：先停止任务，任务停止后再关闭 iCTRL 服务。
+    @ObservationIgnored private var pendingICTRLStopAfterTask = false
+    /// 云端单次录音是否由语音球发起（转写结束即关闭语音，需要同步关闭 iCTRL）。
+    @ObservationIgnored private var cloudVoiceStartedFromOrb = false
+    /// 上一次自动拉起失败写入的错误横幅文案（恢复正常时自动清除，不影响其它错误）。
+    @ObservationIgnored private var autoLaunchStatusMessage: String?
 
     /// 当前任务由哪条入口启动：用于区分「partial 即时抢先执行」与普通任务。
     private enum TaskOrigin {
@@ -106,6 +127,16 @@ final class AppModel {
     var isCheckingConnection: Bool = false
     /// 是否至少完成过一次连接检查（首次检查前界面显示「检查中」而不是误报未启动）。
     var hasCheckedConnection: Bool = false
+    /// 是否正在自动拉起 iCTRL 并等待就绪（UI 显示「正在启动 iCTRL…」）。
+    var isLaunchingICTRL: Bool = false
+    /// 点击语音球开启语音后、正在检测并拉起 iCTRL 的阶段（拉起完成前不启动监听）。
+    var isStartingVoice: Bool = false
+    /// 侧边栏手动「启动 iCTRL / 重新连接」进行中。
+    var isStartingICTRLManually: Bool = false
+    /// 侧边栏手动「停止 iCTRL」进行中。
+    var isStoppingICTRL: Bool = false
+    /// 最近一次自动拉起失败时给用户的引导文案（恢复正常后清除）。
+    var ictrlLaunchGuidance: String?
     /// 已配对详情（deviceID / clientName / 到期时间），仅在已配对时拉取。
     var pairingStatus: ICTRLPairingStatus?
 
@@ -116,7 +147,7 @@ final class AppModel {
     var statusMessage: String?
     var statusMessageStyle: ErrorBanner.Style = .error
 
-    /// 底部任务输入框内容。
+    /// 持续语音识别累积的指令文本（仅内部使用；App 只支持语音交互，主页不再提供文字输入框）。
     var taskInput: String = ""
 
     var phase: BrainPhase = .idle
@@ -133,6 +164,13 @@ final class AppModel {
     var isTranscribing: Bool = false
     /// 实时语音输入：正在持续监听（iOS 自带识别，随时说话、自动续听）。
     var isLiveListening: Bool = false
+    /// 实时语音输入音量（0…1，平滑后的数值）；聆听时驱动语音球形变、脉动与波形起伏。
+    var voiceInputLevel: Double = 0
+    /// 语音球开关：用户是否开启了持续语音监听。
+    /// 只有开启时，任务结束 / 回到前台 / 清空会话后才自动恢复聆听；停止语音（再点语音球）后关闭。
+    var isVoiceEnabled: Bool = false
+    /// 本地持久化的任务历史（最新在前）。包含正在运行的任务记录。
+    var taskHistory: [TaskHistoryRecord] = []
 
     // MARK: - 初始化
 
@@ -146,9 +184,17 @@ final class AppModel {
         self.liveSpeech = container.liveSpeech
         self.voiceRecorder = container.voiceRecorder
         self.liveActivity = container.liveActivity
+        self.historyStore = container.historyStore
+        self.ictrlLauncher = container.ictrlLauncher
         let loaded = container.settingsStore.load()
         self.settings = loaded
         container.settingsBox.value = loaded
+        self.taskHistory = Self.loadRecoveredHistory(from: container.historyStore)
+
+        // iCTRL 自动拉起阶段变化 → 同步界面上的「正在启动 iCTRL…」状态。
+        container.ictrlLauncher.onLaunchingChanged = { [weak self] launching in
+            self?.isLaunchingICTRL = launching
+        }
 
         // 灵动岛「停止任务」按钮：LiveActivityIntent 在 App 进程内执行，经共享信号桥通知到这里。
         NotificationCenter.default.addObserver(
@@ -181,8 +227,14 @@ final class AppModel {
     /// 最近一次保活失败原因（若有）。
     var keepAliveError: String? { audioKeeper.lastError }
 
-    /// iCTRL 状态胶囊文案：已就绪 / 未启动 / 未配对 / 检查中。
+    /// 是否正在检测/拉起 iCTRL（语音开启前自动拉起或侧边栏手动启动）。
+    var isStartingICTRL: Bool {
+        isLaunchingICTRL || isStartingVoice || isStartingICTRLManually
+    }
+
+    /// iCTRL 状态胶囊文案：已就绪 / 未启动 / 未配对 / 启动中 / 检查中。
     var connectionStatusText: String {
+        if isStartingICTRL { return "启动中" }
         if isCheckingConnection || !hasCheckedConnection { return "检查中" }
         switch ictrlStatus {
         case .runnerNotRunning: return "未启动"
@@ -193,6 +245,7 @@ final class AppModel {
 
     /// iCTRL 状态胶囊的语义状态。
     var connectionStatusPillState: StatusPillState {
+        if isStartingICTRL { return .checking }
         if isCheckingConnection || !hasCheckedConnection { return .checking }
         switch ictrlStatus {
         case .runnerNotRunning: return .notReady
@@ -203,9 +256,13 @@ final class AppModel {
 
     /// iCTRL 连接状态的一句话说明（用于卡片与设置页）。
     var connectionStatusDetail: String {
+        if isStartingICTRL { return "正在启动 iCTRL…（等待服务就绪）" }
         if isCheckingConnection || !hasCheckedConnection { return "正在检查 iCTRL 引擎连接…" }
         switch ictrlStatus {
         case .runnerNotRunning(let detail):
+            if let guidance = ictrlLaunchGuidance, !guidance.isEmpty {
+                return guidance
+            }
             return detail.isEmpty ? "未检测到 iCTRL 引擎，请先在 iPhone 上启动 iCTRL。" : "iCTRL 引擎未启动：\(detail)"
         case .notPaired:
             return "已连接 iCTRL，但尚未配对。请在设置中点击「配对」。"
@@ -213,6 +270,12 @@ final class AppModel {
             let shortID = String(device.deviceID.prefix(8))
             return shortID.isEmpty ? "iCTRL 已配对，可以开始任务。" : "iCTRL 已配对（设备 \(shortID)）。"
         }
+    }
+
+    /// 主页在 iCTRL 启动期间展示的进度文案（nil 表示空闲）。
+    var ictrlServiceActivityText: String? {
+        if isStartingICTRL { return "正在启动 iCTRL…" }
+        return nil
     }
 
     /// 模型配置状态胶囊文案。
@@ -223,6 +286,9 @@ final class AppModel {
 
     /// 设置页的配对状态说明。
     var pairingStatusText: String {
+        if isStartingICTRL {
+            return "正在启动 iCTRL…"
+        }
         if isPairing {
             return pairingMessage ?? "等待在 iPhone 的 iCTRL 通知中点击允许…"
         }
@@ -261,6 +327,275 @@ final class AppModel {
     /// 是否正在进行语音相关操作（录音启动 / 录音中 / 转写中）。
     var isVoiceBusy: Bool {
         isStartingRecording || isRecordingVoice || isTranscribing
+    }
+
+    // MARK: - 主页语音球状态
+
+    /// 语音会话是否实际处于活动状态（开启中 / 聆听中 / 录音中 / 转写收尾中）。
+    /// 用于判断灵动岛实时活动是否需要展示：语音关闭且不在执行任务时不展示任何内容。
+    var isVoiceSessionActive: Bool {
+        isLiveListening || isRecordingVoice || isStartingRecording || isTranscribing
+    }
+
+    /// 当前是否应展示灵动岛 / 锁屏实时活动：
+    /// - 任务运行中：始终展示（语音关闭时也会按任务状态展示，并在终态短暂停留后结束）；
+    /// - 语音监听开启（实际处于启动/聆听/录音/转写）：展示；
+    /// - 语音关闭且无运行中的任务：不展示（若已有活动立即结束，避免灵动岛残留）。
+    var shouldPresentLiveActivity: Bool {
+        if isRunning { return true }
+        if isVoiceSessionActive { return true }
+        if liveActivityHoldUntil != nil, terminalLiveActivityStatus(goal: currentGoal, stepNumber: activityStepNumber) != nil {
+            return true
+        }
+        return false
+    }
+
+    /// 主页语音球的展示状态（阶段 + 标题 + 说明），由语音开关、任务阶段与终态保持期派生。
+    var voiceOrbPresentation: VoiceOrbPresentation {
+        // 0. 点击语音球开启语音前的 iCTRL 检测 / 拉起阶段
+        if isStartingVoice {
+            return VoiceOrbPresentation(
+                phase: .starting,
+                title: "正在启动 iCTRL…",
+                detail: "正在拉起 iCTRL 服务，请稍候"
+            )
+        }
+
+        // 1. 任务运行中：区分思考 / 执行（与灵动岛阶段映射保持一致）
+        if isRunning {
+            if caption == "正在停止…" {
+                return VoiceOrbPresentation(phase: .thinking, title: "正在停止…", detail: currentGoal)
+            }
+            if case .reflecting = phase {
+                return VoiceOrbPresentation(
+                    phase: .thinking,
+                    title: "正在验证结果…",
+                    detail: caption.isEmpty ? currentGoal : caption
+                )
+            }
+            if let action = pendingActionText {
+                return VoiceOrbPresentation(phase: .acting, title: "正在执行", detail: action)
+            }
+            return VoiceOrbPresentation(
+                phase: .thinking,
+                title: "正在思考…",
+                detail: currentGoal.isEmpty ? caption : currentGoal
+            )
+        }
+
+        // 2. 终态短暂保持（有正在展示的灵动岛或会恢复的语音监听）：先显示结果再切回聆听/结束活动
+        if liveActivityHoldUntil != nil, let terminal = terminalOrbPresentation() {
+            return terminal
+        }
+
+        // 3. 语音开启时的识别 / 结束收尾
+        if isTranscribing && isVoiceEnabled {
+            return VoiceOrbPresentation(phase: .thinking, title: "正在识别语音…", detail: caption)
+        }
+
+        // 4. 正在启动监听 / 录音
+        if isStartingRecording {
+            return VoiceOrbPresentation(
+                phase: .starting,
+                title: isLiveVoiceMode ? "正在开启语音监听…" : "正在开启录音…",
+                detail: "请允许麦克风与语音识别权限"
+            )
+        }
+
+        // 5. 持续聆听 / 录音中
+        if isLiveListening {
+            return VoiceOrbPresentation(phase: .listening, title: "正在聆听", detail: listeningOrbDetail())
+        }
+        if isRecordingVoice {
+            return VoiceOrbPresentation(phase: .listening, title: "正在录音…", detail: "再次点按语音球结束并识别")
+        }
+
+        // 6. 任务终态（语音关闭时持久显示，直到下一个任务 / 清空会话 / 开启语音）
+        if let terminal = terminalOrbPresentation() {
+            if let message = statusMessage, statusMessageStyle == .error, !message.isEmpty, !phase.isFailed {
+                return VoiceOrbPresentation(phase: .failed, title: "出错了", detail: message)
+            }
+            return terminal
+        }
+
+        // 7. 可见错误（权限被拒、启动失败、开始任务校验失败等），不静默失败
+        if let message = statusMessage, statusMessageStyle == .error, !message.isEmpty {
+            return VoiceOrbPresentation(phase: .failed, title: "出错了", detail: message)
+        }
+
+        // 8. 语音开关已打开、等待自动恢复监听
+        if isVoiceEnabled && isLiveVoiceMode && settings.asr.enabled {
+            return VoiceOrbPresentation(phase: .starting, title: "正在开启语音监听…", detail: "回到前台后自动继续聆听")
+        }
+
+        // 9. 待命
+        let standbyDetail = settings.asr.enabled
+            ? "轻点语音球，开始语音对话"
+            : "轻点语音球开始聆听，将自动开启语音识别"
+        return VoiceOrbPresentation(phase: .standby, title: "待命", detail: standbyDetail)
+    }
+
+    /// 聆听中的说明文案：优先实时识别文本，其次输入框已有文本，最后按自动开始开关给提示。
+    private func listeningOrbDetail() -> String {
+        let preview = Self.listeningPreviewText(from: caption)
+        if !preview.isEmpty { return preview }
+        let input = taskInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !input.isEmpty { return input }
+        if settings.asr.autoStartTask {
+            return "说完自动开始任务 · 轻点语音球停止"
+        }
+        return "说完显示识别文本 · 轻点语音球停止"
+    }
+
+    /// 任务终态对应的语音球展示（已完成 / 失败 / 已停止）；非终态返回 nil。
+    private func terminalOrbPresentation() -> VoiceOrbPresentation? {
+        switch phase {
+        case .completed(let summary):
+            let detail = Self.completedDetail(summary: summary, caption: caption, goal: currentGoal)
+            return VoiceOrbPresentation(phase: .completed, title: "已完成", detail: detail)
+        case .failed(let message):
+            let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+            let detail: String
+            if !trimmed.isEmpty {
+                detail = trimmed
+            } else if !caption.isEmpty {
+                detail = caption
+            } else {
+                detail = "任务执行失败"
+            }
+            return VoiceOrbPresentation(phase: .failed, title: "任务失败", detail: detail)
+        case .stopped:
+            let detail: String
+            if !caption.isEmpty && caption != "已停止" && caption != "正在停止…" {
+                detail = caption
+            } else {
+                detail = currentGoal.isEmpty ? "任务已停止" : currentGoal
+            }
+            return VoiceOrbPresentation(phase: .stopped, title: "已停止", detail: detail)
+        case .idle, .working, .reflecting:
+            return nil
+        }
+    }
+
+    /// 完成摘要的展示优先级：模型总结 > 最新字幕 > 任务目标。
+    private static func completedDetail(summary: String, caption: String, goal: String) -> String {
+        let trimmedSummary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedCaption = caption.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedSummary.isEmpty && trimmedSummary != "已完成" {
+            return trimmedSummary
+        }
+        if !trimmedCaption.isEmpty && trimmedCaption != "已完成" {
+            return trimmedCaption
+        }
+        return goal
+    }
+
+    // MARK: - 任务历史（本地持久化）
+
+    /// 正在运行的任务在历史里的记录 id（无运行中任务时为 nil）。
+    var activeHistoryRecordID: UUID? { activeTaskRecordID }
+
+    /// 按 id 取历史记录（找不到返回 nil）。
+    func historyRecord(id: UUID) -> TaskHistoryRecord? {
+        taskHistory.first { $0.id == id }
+    }
+
+    /// 按截图引用读取历史截图数据（供详情页预览）。
+    func historyScreenshotData(for reference: String) -> Data? {
+        historyStore.screenshotData(for: reference)
+    }
+
+    /// 删除单条历史记录（运行中的记录不允许删除）。
+    func deleteHistoryRecord(id: UUID) {
+        guard id != activeTaskRecordID else { return }
+        taskHistory.removeAll { $0.id == id }
+        historyStore.delete(id: id)
+    }
+
+    /// 清空历史记录（若当前有任务运行，保留其正在写入的记录）。
+    func clearTaskHistory() {
+        let removable = taskHistory.filter { $0.id != activeTaskRecordID }
+        guard !removable.isEmpty else { return }
+        for record in removable {
+            historyStore.delete(id: record.id)
+        }
+        taskHistory.removeAll { $0.id != activeTaskRecordID }
+    }
+
+    /// 启动时读取历史：上次未正常结束（仍为 running）的记录恢复为「已中断」并写回。
+    private static func loadRecoveredHistory(from store: TaskHistoryStoring) -> [TaskHistoryRecord] {
+        var records = store.load().sorted { $0.startedAt > $1.startedAt }
+        for index in records.indices where records[index].isRunning {
+            let lastActivity = records[index].steps.last?.timestamp ?? records[index].startedAt
+            records[index].outcome = .interrupted
+            records[index].endedAt = lastActivity
+            records[index].finalMessage = "任务未正常结束（App 已退出或被系统终止）"
+            store.save(records[index])
+        }
+        return records
+    }
+
+    /// 开始记录一次新任务到历史（插到最前并落盘）。
+    private func beginHistoryRecord(goal: String) {
+        let record = TaskHistoryRecord(goal: goal, startedAt: Date())
+        activeTaskRecordID = record.id
+        taskHistory.insert(record, at: 0)
+        if taskHistory.count > Self.maxHistoryCount {
+            let overflow = taskHistory[Self.maxHistoryCount...]
+            taskHistory.removeSubrange(Self.maxHistoryCount...)
+            for item in overflow {
+                historyStore.delete(id: item.id)
+            }
+        }
+        historyStore.save(record)
+    }
+
+    /// 结束当前正在记录的任务（写入终态、起止耗时、最终文案并落盘）。
+    private func finishHistoryRecord(outcome: TaskOutcome, message: String, endedAt: Date = Date()) {
+        guard let id = activeTaskRecordID,
+              let index = taskHistory.firstIndex(where: { $0.id == id }) else {
+            activeTaskRecordID = nil
+            return
+        }
+        taskHistory[index].outcome = outcome
+        taskHistory[index].endedAt = max(taskHistory[index].startedAt, endedAt)
+        taskHistory[index].finalMessage = message
+        historyStore.save(taskHistory[index])
+        activeTaskRecordID = nil
+    }
+
+    /// 追加一条步骤到当前任务历史并落盘。
+    private func recordHistoryStep(_ entry: StepLogEntry) {
+        guard let id = activeTaskRecordID,
+              let index = taskHistory.firstIndex(where: { $0.id == id }) else { return }
+        taskHistory[index].steps.append(TaskHistoryStep(entry))
+        historyStore.save(taskHistory[index])
+    }
+
+    /// 把一张截图存入任务历史（只保留最近 `maxScreenshotsPerTask` 张，淘汰最早的文件）。
+    private func recordHistoryScreenshot(_ snapshot: ScreenSnapshot) {
+        guard let id = activeTaskRecordID,
+              let index = taskHistory.firstIndex(where: { $0.id == id }) else { return }
+        guard let reference = historyStore.storeScreenshot(snapshot.jpegData, taskID: id, sequence: snapshot.sequence) else {
+            return
+        }
+        let item = TaskHistoryScreenshot(
+            sequence: snapshot.sequence,
+            pixelWidth: snapshot.pixelWidth,
+            pixelHeight: snapshot.pixelHeight,
+            capturedAt: snapshot.capturedAt,
+            reference: reference
+        )
+        taskHistory[index].screenshots.append(item)
+        if taskHistory[index].screenshots.count > TaskHistoryRecord.maxScreenshotsPerTask {
+            let overflow = taskHistory[index].screenshots.count - TaskHistoryRecord.maxScreenshotsPerTask
+            let evicted = taskHistory[index].screenshots.prefix(overflow)
+            taskHistory[index].screenshots.removeFirst(overflow)
+            for item in evicted {
+                historyStore.deleteScreenshot(reference: item.reference)
+            }
+        }
+        historyStore.save(taskHistory[index])
     }
 
     // MARK: - 灵动岛 / 锁屏实时状态（Live Activity）
@@ -319,7 +654,7 @@ final class AppModel {
             } else if !taskInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 detail = taskInput
             } else {
-                detail = settings.asr.autoStartTask ? "说完自动开始任务" : "说完填入输入框"
+                detail = settings.asr.autoStartTask ? "说完自动开始任务" : "说完显示识别文本"
             }
             return LiveActivityStatus(phase: .listening, headline: "正在聆听…", detail: detail, goal: "", step: 0)
         }
@@ -336,16 +671,7 @@ final class AppModel {
     private func terminalLiveActivityStatus(goal: String, stepNumber: Int) -> LiveActivityStatus? {
         switch phase {
         case .completed(let summary):
-            let trimmedSummary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
-            let trimmedCaption = caption.trimmingCharacters(in: .whitespacesAndNewlines)
-            let detail: String
-            if !trimmedSummary.isEmpty && trimmedSummary != "已完成" {
-                detail = trimmedSummary
-            } else if !trimmedCaption.isEmpty && trimmedCaption != "已完成" {
-                detail = trimmedCaption
-            } else {
-                detail = goal
-            }
+            let detail = Self.completedDetail(summary: summary, caption: caption, goal: goal)
             return LiveActivityStatus(phase: .completed, headline: "已完成", detail: detail, goal: goal, step: stepNumber)
         case .failed(let message):
             let detail = message.isEmpty ? caption : message
@@ -394,18 +720,36 @@ final class AppModel {
         return ""
     }
 
-    /// 后台状态变化时刷新灵动岛/锁屏内容；当前没有活动时不做任何事（不在前台擅自开启）。
+    /// 同步灵动岛 / 锁屏实时状态：
+    /// - 应展示（任务运行中或语音会话活跃 / 终态保持期）：已存在则原地刷新；不在前台且尚未创建时创建；
+    /// - 不应展示（语音关闭且没有运行中的任务）：结束并清除已有活动，确保灵动岛不残留；
+    /// - 前台（`.active`）期间只刷新已有活动，不会新开。
     private func syncLiveActivity() {
-        guard liveActivity.isActive else { return }
-        liveActivity.update(status: liveActivityStatus)
+        if shouldPresentLiveActivity {
+            if liveActivity.isActive {
+                liveActivity.update(status: liveActivityStatus)
+            } else if currentScenePhase != .active {
+                liveActivity.start(status: liveActivityStatus)
+            }
+        } else if liveActivity.isActive {
+            liveActivity.end()
+        }
     }
 
-    /// 任务进入终态且灵动岛正在展示时：先显示「已完成/失败/已停止」一小段时间，再切回聆听状态。
+    /// 任务进入终态时：先显示「已完成/失败/已停止」一小段时间（灵动岛在展示，或语音监听会继续）。
+    /// - 语音继续监听：保持结束后切回聆听；
+    /// - 语音关闭但灵动岛正在展示：保持结束后由 `syncLiveActivity` 结束活动；
+    /// - 前台且语音关闭：不设保持期，语音球与界面持久显示终态结果。
     private func beginLiveActivityTerminalHold() {
-        guard liveActivity.isActive else { return }
+        let hasVoiceToResume = isLiveListening || isRecordingVoice || (isStartingRecording && isLiveVoiceMode)
+        guard liveActivity.isActive || hasVoiceToResume else {
+            clearLiveActivityTerminalHold()
+            return
+        }
         let duration = Self.liveActivityTerminalHold
         guard duration > 0 else {
             clearLiveActivityTerminalHold()
+            syncLiveActivity()
             return
         }
         liveActivityHoldUntil = Date().addingTimeInterval(duration)
@@ -428,7 +772,7 @@ final class AppModel {
 
     // MARK: - 连接与配对
 
-    /// 查询 iCTRL 连接状态（可多次调用，失败不崩溃）。
+    /// 查询 iCTRL 连接状态（仅探测 `/whoami`，不会自动拉起；App 启动 / 回前台 / 手动检查使用）。
     func refreshStatus() async {
         guard !isCheckingConnection else { return }
         isCheckingConnection = true
@@ -440,14 +784,146 @@ final class AppModel {
     private func loadStatus() async {
         let baseURL = settings.ictrl.baseURL
         let status = await ictrlClient.connectionStatus(baseURL: baseURL)
+        await applyConnectionStatus(status)
+    }
+
+    /// 应用一次连接探测结果：更新状态并在已配对时拉取配对详情。
+    private func applyConnectionStatus(_ status: ICTRLConnectionStatus) async {
         ictrlStatus = status
         hasCheckedConnection = true
         switch status {
         case .paired:
-            pairingStatus = await ictrlClient.pairingStatus(baseURL: baseURL)
+            pairingStatus = await ictrlClient.pairingStatus(baseURL: settings.ictrl.baseURL)
         case .notPaired, .runnerNotRunning:
             pairingStatus = nil
         }
+    }
+
+    /// 应用一次「确保 iCTRL 可用」的结果：
+    /// - `.ready`：清除之前的自动拉起失败引导；
+    /// - `.failed`：写入清晰的中文引导并同步到可见错误横幅（不静默失败）；
+    /// - `.notAttempted`：只更新探测状态。
+    private func applyLaunchOutcome(_ outcome: ICTRLLaunchOutcome) async {
+        switch outcome {
+        case .ready(let status, _):
+            ictrlLaunchGuidance = nil
+            if let previous = autoLaunchStatusMessage, statusMessage == previous {
+                statusMessage = nil
+            }
+            autoLaunchStatusMessage = nil
+            await applyConnectionStatus(status)
+        case .failed(let status, let failure):
+            let guidance = Self.guidance(for: failure)
+            ictrlLaunchGuidance = guidance
+            autoLaunchStatusMessage = guidance
+            setStatusMessage(guidance, style: .error)
+            await applyConnectionStatus(status)
+        case .notAttempted(let status):
+            await applyConnectionStatus(status)
+        }
+    }
+
+    /// 自动拉起失败时的中文引导文案（覆盖未安装、打开失败、超时/未挂载 DDI 等情形）。
+    private static func guidance(for failure: ICTRLLaunchFailure) -> String {
+        switch failure {
+        case .notInstalled:
+            return "未能拉起 iCTRL：未安装 iCTRL 或系统无法打开 ictrl:// 链接。请先安装并打开 iCTRL、挂载开发者镜像后重试，或在侧边栏手动启动。"
+        case .launchFailed(let detail):
+            return "拉起 iCTRL 失败：\(detail)。请手动打开 iCTRL 并启动服务后重试。"
+        case .timedOut:
+            return "已尝试启动 iCTRL，但等待服务就绪超时。请打开 iCTRL 挂载开发者镜像（DDI）并确认服务已启动、设备保持解锁，然后点击语音球或侧边栏「启动 iCTRL」重试。"
+        }
+    }
+
+    /// 侧边栏手动「启动 iCTRL / 重新连接」：
+    /// 已运行则刷新状态；未运行则在前台打开 `ictrl://start` 并轮询等待就绪，失败给出可见引导。
+    func startOrReconnectICTRL() async {
+        guard !isStartingICTRL, !isStoppingICTRL else { return }
+        isStartingICTRLManually = true
+        defer { isStartingICTRLManually = false }
+        let outcome = await ictrlLauncher.ensureRunning(baseURL: settings.ictrl.baseURL, autoLaunch: true)
+        await applyLaunchOutcome(outcome)
+        if outcome.isReady, outcome.launched {
+            pairingMessage = nil
+        }
+    }
+
+    /// 侧边栏手动「停止 iCTRL / 重新连接」中的停止：已配对时通过 RPC `config{stop_server:true}` 优雅停止。
+    func stopICTRLManually() async {
+        guard !isStoppingICTRL else { return }
+        let baseURL = settings.ictrl.baseURL
+        guard case .paired = ictrlStatus else {
+            let message: String
+            switch ictrlStatus {
+            case .runnerNotRunning:
+                message = "iCTRL 服务当前未运行。"
+            case .notPaired:
+                message = "iCTRL 未配对，无法远程停止服务；请先在 iCTRL App 中停止，或完成配对后再试。"
+            default:
+                message = "请先连接并配对 iCTRL 后再停止服务。"
+            }
+            pairingMessage = message
+            setStatusMessage(message, style: .warning)
+            return
+        }
+        isStoppingICTRL = true
+        defer { isStoppingICTRL = false }
+        do {
+            _ = try await ictrlClient.call(baseURL: baseURL, method: "config", params: ["stop_server": true])
+            markICTRLStopped(message: "已停止 iCTRL 服务")
+            pairingMessage = "已停止 iCTRL 服务"
+        } catch {
+            let message = "停止 iCTRL 服务失败：\(Self.describeVoiceError(error))"
+            pairingMessage = message
+            setStatusMessage(message, style: .error)
+        }
+    }
+
+    /// 标记 iCTRL 服务已停止（本地状态同步；下一次探测以服务端为准）。
+    private func markICTRLStopped(message: String) {
+        ictrlStatus = .runnerNotRunning(message)
+        hasCheckedConnection = true
+        pairingStatus = nil
+        ictrlLaunchGuidance = nil
+        if let previous = autoLaunchStatusMessage, statusMessage == previous {
+            statusMessage = nil
+        }
+        autoLaunchStatusMessage = nil
+        syncLiveActivity()
+    }
+
+    /// 关闭语音时同步关闭 iCTRL 服务（已配对时 RPC `config{stop_server:true}`；未配对/失败不阻塞 UI）。
+    private func scheduleStopICTRLAfterVoiceStop() {
+        ictrlStopTask?.cancel()
+        let baseURL = settings.ictrl.baseURL
+        guard case .paired = ictrlStatus else {
+            // 未配对无法通过 RPC 停止服务：忽略，不阻塞语音关闭。
+            return
+        }
+        ictrlStopTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                _ = try await self.ictrlClient.call(baseURL: baseURL, method: "config", params: ["stop_server": true])
+                guard !Task.isCancelled else { return }
+                self.markICTRLStopped(message: "已停止 iCTRL 服务")
+            } catch {
+                guard !Task.isCancelled else { return }
+                // 关闭语音已经完成：失败仅以非阻塞提示说明，不切换语音球失败态。
+                let detail = Self.describeVoiceError(error)
+                self.setStatusMessage(
+                    "已关闭语音，但停止 iCTRL 服务失败：\(detail)（可在侧边栏手动停止）",
+                    style: .warning
+                )
+            }
+        }
+    }
+
+    /// 若关闭语音时任务正在运行：等任务停止事件收尾后再关闭 iCTRL 服务。
+    private func flushPendingICTRLStopIfNeeded() {
+        guard pendingICTRLStopAfterTask else { return }
+        pendingICTRLStopAfterTask = false
+        guard settings.autoLaunchICTRLEnabled else { return }
+        scheduleStopICTRLAfterVoiceStop()
     }
 
     /// 发起 iCTRL 配对：等待用户在 iPhone 的 iCTRL 通知中点击允许。
@@ -518,6 +994,10 @@ final class AppModel {
             }
             return
         }
+        // 上一轮任务仍在运行（如语音 barge-in 新指令、或运行中再次开始）：旧记录按「已停止」收尾到历史。
+        if activeTaskRecordID != nil {
+            finishHistoryRecord(outcome: .stopped, message: "被新指令中断")
+        }
         // 实时监听中开始任务：保持识别继续运行（不关麦克风会话、也不新开）：
         // 任务期间只静默识别——中间结果不写入界面，新收尾的一句作为新指令中止当前任务（barge-in，
         // 见 handleLiveSpeechEvent）；任务结束后（即使 App 在后台）无需重新开麦即可继续听下一轮。
@@ -553,6 +1033,7 @@ final class AppModel {
             livePartialPreemptInstantFailed = false
         }
         taskInput = ""
+        beginHistoryRecord(goal: goal)
         appendStep(StepLogEntry(step: 0, kind: .user, text: goal))
 
         if isLiveListening || isRecordingVoice {
@@ -607,8 +1088,11 @@ final class AppModel {
         syncLiveActivity()
     }
 
-    /// 清空会话：停止任务并清空记忆与界面上的步骤 / 字幕 / 截图 / 提示。
+    /// 清空会话：停止任务并清空记忆与界面上的步骤 / 字幕 / 截图 / 提示（历史记录保留）。
     func clearSession() {
+        if activeTaskRecordID != nil {
+            finishHistoryRecord(outcome: .stopped, message: "会话已清空")
+        }
         cancelRecordingIfNeeded()
         cancelPartialSpeculation()
         resetLivePartialUtteranceState(clearPreempt: true)
@@ -626,7 +1110,7 @@ final class AppModel {
         currentGoal = ""
         clearLiveActivityTerminalHold()
         syncLiveActivity()
-        ensureAutoLiveListening()
+        resumeLiveListeningIfVoiceEnabled()
     }
 
     /// 处理灵动岛「停止任务」按钮请求：仅在任务运行中生效。
@@ -659,12 +1143,151 @@ final class AppModel {
 
     // MARK: - 语音输入（实时监听 / 录音 → ASR → 任务输入框）
 
-    /// 麦克风按钮动作：
+    /// 主页语音球点击：切换语音开关。
+    /// - 关闭 → 开启：先探测 iCTRL（开启自动启停时未运行则在前台打开 `ictrl://start` 并等待就绪，
+    ///   期间显示「正在启动 iCTRL…」）；就绪后开启持续语音监听（iOS 自带识别）或云端录音；
+    ///   若语音识别尚未启用会自动启用；任务运行中点击则开启监听以支持新指令打断（barge-in）。
+    /// - 开启 → 关闭：立即停止监听/录音，若任务仍在运行先停止任务，再同步关闭 iCTRL 服务
+    ///   （已配对时 RPC `config{stop_server:true}`，失败/未配对不阻塞 UI）；球体回到静止待命。
+    func toggleVoiceOrb() {
+        if isVoiceEnabled || isStartingVoice || isStartingRecording || isRecordingVoice || isLiveListening || isTranscribing {
+            stopVoiceFromOrb()
+        } else {
+            startVoiceFromOrb()
+        }
+    }
+
+    /// 语音球开启语音（语音关闭时触发）：先检测并拉起 iCTRL，再开始聆听/录音。
+    func startVoiceFromOrb() {
+        guard !isTranscribing, !isStartingRecording, !isRecordingVoice, !isLiveListening, !isStartingVoice else { return }
+        if isRunning && !isLiveVoiceMode {
+            setStatusMessage("任务运行中仅支持 iOS 自带实时语音监听，请先在侧边栏切换识别方式", style: .warning)
+            return
+        }
+        liveAutoPaused = false
+        // 用户重新开启语音：取消之前排队中的关闭 iCTRL 请求。
+        pendingICTRLStopAfterTask = false
+        ictrlStopTask?.cancel()
+        ictrlStopTask = nil
+        isVoiceEnabled = true
+        statusMessage = nil
+        let shouldAutoLaunch = settings.autoLaunchICTRLEnabled && currentScenePhase == .active && !isAppBackgrounded
+        if shouldAutoLaunch {
+            // 在自动启用 ASR / saveSettings 之前标记，避免触发自动恢复监听绕过 iCTRL 启动流程。
+            isStartingVoice = true
+        }
+        // 用户明确点了语音球：语音识别尚未启用时自动开启，避免还要先去侧边栏打开。
+        if !settings.asr.enabled {
+            var updated = settings
+            updated.asr.enabled = true
+            if !isLiveVoiceMode,
+               updated.asr.language.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                updated.asr.language = "zh-CN"
+            }
+            saveSettings(updated)
+        }
+        if shouldAutoLaunch {
+            beginVoiceICTRLPreparation()
+        } else {
+            beginVoiceListeningOrRecording()
+        }
+    }
+
+    /// 检测并拉起 iCTRL；就绪后开始聆听/录音，失败则显示引导并保持语音关闭。
+    private func beginVoiceICTRLPreparation() {
+        isStartingVoice = true
+        voiceStartTask?.cancel()
+        let token = UUID()
+        voiceStartToken = token
+        let baseURL = settings.ictrl.baseURL
+        voiceStartTask = Task { [weak self] in
+            guard let self else { return }
+            let outcome = await self.ictrlLauncher.ensureRunning(baseURL: baseURL, autoLaunch: true)
+            guard !Task.isCancelled, self.voiceStartToken == token else { return }
+            self.isStartingVoice = false
+            self.voiceStartTask = nil
+            await self.applyLaunchOutcome(outcome)
+            guard self.voiceStartToken == token, self.isVoiceEnabled else { return }
+            switch outcome {
+            case .ready:
+                self.beginVoiceListeningOrRecording()
+            case .failed, .notAttempted:
+                // 拉起失败 / 超时 / 未安装：引导已写入可见错误，不启动监听。
+                self.isVoiceEnabled = false
+                self.liveAutoPaused = true
+                self.syncLiveActivity()
+            }
+        }
+    }
+
+    /// 取消进行中的 iCTRL 启动（用户再次点击语音球关闭）。
+    private func cancelVoiceICTRLPreparation() {
+        voiceStartTask?.cancel()
+        voiceStartTask = nil
+        voiceStartToken = UUID()
+        isStartingVoice = false
+    }
+
+    /// iCTRL 已就绪后启动实际语音采集。
+    private func beginVoiceListeningOrRecording() {
+        guard isVoiceEnabled, !isStartingVoice else { return }
+        if isLiveVoiceMode {
+            Task { [weak self] in
+                await self?.startLiveListening(auto: false, allowDuringTask: true)
+            }
+        } else {
+            guard !isRunning else { return }
+            cloudVoiceStartedFromOrb = true
+            Task { [weak self] in
+                await self?.startRecording()
+            }
+        }
+    }
+
+    /// 语音球关闭语音：取消启动/监听/录音，语音开关关闭；
+    /// 若任务仍在运行，先停止任务（任务停止后再关闭 iCTRL 服务）；否则立即同步关闭 iCTRL。
+    /// 任务已正常完成/停止时，关闭语音后语音球回到静止待命；任务失败保留失败状态直至下一次操作（错误可见）。
+    func stopVoiceFromOrb() {
+        cancelVoiceICTRLPreparation()
+        isVoiceEnabled = false
+        liveAutoPaused = true
+        cloudVoiceStartedFromOrb = false
+        if isRunning {
+            // 按现有停止任务逻辑先停止任务；iCTRL 关闭等 `.stopped` 事件收尾后由 flushPendingICTRLStopIfNeeded 触发。
+            pendingICTRLStopAfterTask = settings.autoLaunchICTRLEnabled
+            stopTask()
+        }
+        if isLiveListening || (isStartingRecording && isLiveVoiceMode) || (isTranscribing && isLiveVoiceMode && !isRecordingVoice) {
+            cancelLiveListening(revertPartial: false)
+        }
+        if isRecordingVoice || (isStartingRecording && !isLiveVoiceMode) {
+            cancelRecordingIfNeeded()
+        }
+        if !isLiveVoiceMode && isTranscribing {
+            // 云端转写无法中途取消：等结果写回内部识别缓冲，语音开关保持关闭。
+        }
+        if !isRunning {
+            clearLiveActivityTerminalHold()
+            switch phase {
+            case .completed, .stopped:
+                phase = .idle
+            case .idle, .working, .reflecting, .failed:
+                break
+            }
+            if settings.autoLaunchICTRLEnabled && !pendingICTRLStopAfterTask {
+                scheduleStopICTRLAfterVoiceStop()
+            }
+        }
+        syncLiveActivity()
+    }
+
+    /// 麦克风按钮动作（兼容旧入口）：
     /// - iOS 自带识别：点一下开始实时监听（持续监听、说完自动续听），再点一下结束当前这句并暂停监听；
     /// - OpenAI 兼容服务：点一下开始录音，再点一下结束并转写。
     func toggleRecording() {
         guard !isTranscribing, !isStartingRecording, !isRunning else { return }
         if isRecordingVoice {
+            isVoiceEnabled = false
             if isLiveListening {
                 finishLiveListening()
             } else {
@@ -674,6 +1297,7 @@ final class AppModel {
             }
         } else {
             liveAutoPaused = false
+            isVoiceEnabled = true
             if isLiveVoiceMode {
                 Task { [weak self] in
                     await self?.startLiveListening(auto: false)
@@ -686,21 +1310,32 @@ final class AppModel {
         }
     }
 
-    /// 应用启动 / 回到前台 / 设置变更 / 任务结束 / 清空会话后调用：
-    /// 若已启用「语音识别」且识别方式为 iOS 自带，并且当前空闲，则自动开启持续监听（像 macOS 端一样随时听）。
+    /// 应用回到前台 / 设置变更 / 任务结束 / 清空会话后调用：
+    /// 仅当语音球开关处于开启状态时，才在空闲、前台、已启用 iOS 自带识别的情况下自动恢复持续监听。
+    private func resumeLiveListeningIfVoiceEnabled() {
+        guard isVoiceEnabled, !isStartingVoice else { return }
+        ensureAutoLiveListening()
+    }
+
+    /// 若已启用「语音识别」且识别方式为 iOS 自带，并且当前空闲、语音球开关允许，则自动开启持续监听。
+    /// 注意：App 启动时不会自动调用（初始语音球静止待命），由用户点语音球或显式调用（测试/旧入口）触发。
     /// App 在后台时不新开麦克风会话（iOS 限制），回到前台后自动恢复。
     func ensureAutoLiveListening() {
         guard settings.asr.enabled, isLiveVoiceMode, !liveAutoPaused else { return }
         guard !isRunning, !isVoiceBusy else { return }
         guard !isAppBackgrounded else { return }
+        isVoiceEnabled = true
         Task { [weak self] in
             await self?.startLiveListening(auto: true)
         }
     }
 
-    /// 开始实时监听（持续监听，每句结束自动续听）。`auto == true` 表示由自动监听触发。
-    func startLiveListening(auto: Bool, autoRetryCount: Int = 0) async {
-        guard !isRecordingVoice, !isStartingRecording, !isTranscribing, !isRunning else { return }
+    /// 开始实时监听（持续监听，每句结束自动续听）。
+    /// `auto == true` 表示由自动恢复触发；`autoRetryCount` 用于冷启动音频会话未就绪时的单次延迟重试；
+    /// `allowDuringTask == true` 允许任务运行中开启（语音球点击，支持 barge-in）。
+    func startLiveListening(auto: Bool, autoRetryCount: Int = 0, allowDuringTask: Bool = false) async {
+        guard !isRecordingVoice, !isStartingRecording, !isTranscribing else { return }
+        if isRunning && !allowDuringTask { return }
         guard settings.asr.enabled else {
             if !auto { setStatusMessage("请先在设置中启用语音识别（ASR）", style: .warning) }
             return
@@ -735,6 +1370,8 @@ final class AppModel {
             isStartingRecording = false
             isLiveListening = false
             isRecordingVoice = false
+            isVoiceEnabled = false
+            stopVoiceLevelMonitor()
             liveBaseInput = ""
             liveCommittedText = ""
             // 真机冷启动/从别的 App 切回瞬间，音频会话可能尚未就绪（CoreAudio 例如 2003329396）；
@@ -757,7 +1394,7 @@ final class AppModel {
                 }
                 return
             }
-            // 权限被拒/不可用等启动失败：暂停自动重试，避免反复弹窗；用户点麦克风或重存设置后再试
+            // 权限被拒/不可用等启动失败：暂停自动重试，避免反复弹窗；用户点语音球或重存设置后再试
             liveAutoPaused = true
             let message = "无法开始语音输入：\(Self.describeVoiceError(error))"
             setStatusMessage(message, style: .error)
@@ -766,8 +1403,9 @@ final class AppModel {
             return
         }
         guard liveSessionID == sessionID else {
-            // 启动过程中被取消（切后台 / 清空会话 / 开始任务等）
+            // 启动过程中被取消（切后台 / 清空会话 / 停止语音等）
             liveSpeech.cancel()
+            stopVoiceLevelMonitor()
             return
         }
         isStartingRecording = false
@@ -776,7 +1414,10 @@ final class AppModel {
         if audioKeeper.isRunning {
             audioKeeper.stop()
         }
-        caption = "正在聆听，随时说话（点麦克风暂停）…"
+        if !isRunning {
+            caption = "正在聆听，随时说话（点麦克风暂停）…"
+        }
+        startVoiceLevelMonitor()
         syncLiveActivity()
     }
 
@@ -784,11 +1425,13 @@ final class AppModel {
     func finishLiveListening() {
         guard isLiveListening, isRecordingVoice, !isTranscribing else { return }
         liveAutoPaused = true
+        isVoiceEnabled = false
         isTranscribing = true
         // 用户手动暂停监听：放弃还没落地的 partial 试探，最终句只填入输入框。
         cancelPartialSpeculation()
         pendingLiveFinalGoal = nil
         caption = "正在结束语音输入…"
+        stopVoiceLevelMonitor()
         syncLiveActivity()
         liveSpeech.finish()
     }
@@ -852,13 +1495,18 @@ final class AppModel {
         case .failed(let message):
             guard isLiveListening || isStartingRecording else { return }
             liveAutoPaused = true
+            isVoiceEnabled = false
             cancelPartialSpeculation()
             resetLiveListeningState(revertPartial: false)
             setStatusMessage("语音识别失败：\(message)", style: .error)
+            stopICTRLAfterVoiceStoppedUnexpectedly()
         case .ended:
             guard isLiveListening || isStartingRecording else { return }
+            liveAutoPaused = true
+            isVoiceEnabled = false
             cancelPartialSpeculation()
             resetLiveListeningState(revertPartial: false)
+            stopICTRLAfterVoiceStoppedUnexpectedly()
         }
     }
 
@@ -1093,7 +1741,7 @@ final class AppModel {
 
     /// 取消实时监听（不等待收尾结果）。
     private func cancelLiveListening(revertPartial: Bool) {
-        let wasActive = isLiveListening || isRecordingVoice || isStartingRecording
+        let wasActive = isLiveListening || isRecordingVoice || isStartingRecording || isTranscribing
         liveSpeech.cancel()
         guard wasActive else {
             liveSessionID = UUID()
@@ -1106,6 +1754,7 @@ final class AppModel {
         liveSessionID = UUID()
         cancelPartialSpeculation()
         resetLivePartialUtteranceState(clearPreempt: true)
+        stopVoiceLevelMonitor()
         if revertPartial {
             taskInput = Self.joinVoiceParts([liveBaseInput, liveCommittedText])
         }
@@ -1120,6 +1769,33 @@ final class AppModel {
         }
         restoreKeepAliveAfterRecording()
         syncLiveActivity()
+    }
+
+    /// 开始以约 20 Hz 采样实时输入音量并平滑，供语音球随音量做形变与脉动。
+    private func startVoiceLevelMonitor() {
+        voiceLevelTask?.cancel()
+        voiceLevelTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 50_000_000)
+                guard !Task.isCancelled, let self else { return }
+                guard self.isLiveListening else {
+                    self.voiceInputLevel = 0
+                    return
+                }
+                let target = min(max(self.liveSpeech.audioLevel, 0), 1)
+                let current = self.voiceInputLevel
+                // 上升快、回落慢，接近人声包络的自然起伏。
+                let factor = target > current ? 0.45 : 0.22
+                self.voiceInputLevel = current + (target - current) * factor
+            }
+        }
+    }
+
+    /// 停止音量采样并复位。
+    private func stopVoiceLevelMonitor() {
+        voiceLevelTask?.cancel()
+        voiceLevelTask = nil
+        if voiceInputLevel != 0 { voiceInputLevel = 0 }
     }
 
     private static func joinVoiceParts(_ parts: [String]) -> String {
@@ -1156,6 +1832,8 @@ final class AppModel {
             syncLiveActivity()
         } catch {
             isStartingRecording = false
+            isVoiceEnabled = false
+            liveAutoPaused = true
             let message = "无法开始录音：\(Self.describeVoiceError(error))"
             setStatusMessage(message, style: .error)
             restoreKeepAliveAfterRecording()
@@ -1163,7 +1841,7 @@ final class AppModel {
         }
     }
 
-    /// 结束录音 → 调用 ASR 转写 → 把识别文本填入任务输入框；任何失败都显示可见错误。
+    /// 结束录音 → 调用 ASR 转写 → 把识别文本写入内部语音识别缓冲；任何失败都显示可见错误。
     func stopRecordingAndTranscribe() async {
         guard isRecordingVoice else { return }
         isRecordingVoice = false
@@ -1172,8 +1850,14 @@ final class AppModel {
         syncLiveActivity()
         defer {
             isTranscribing = false
+            isVoiceEnabled = false
+            let shouldStopICTRL = cloudVoiceStartedFromOrb && !isRunning
+            cloudVoiceStartedFromOrb = false
             restoreKeepAliveAfterRecording()
             syncLiveActivity()
+            if shouldStopICTRL && settings.autoLaunchICTRLEnabled {
+                scheduleStopICTRLAfterVoiceStop()
+            }
         }
         do {
             let (audio, filename) = try await voiceRecorder.stopRecording()
@@ -1218,6 +1902,12 @@ final class AppModel {
         } else {
             taskInput = existing + " " + transcript
         }
+    }
+
+    /// 语音因识别失败 / 系统结束而非用户点击而关闭时：任务未运行则同步关闭 iCTRL。
+    private func stopICTRLAfterVoiceStoppedUnexpectedly() {
+        guard !isRunning, settings.autoLaunchICTRLEnabled else { return }
+        scheduleStopICTRLAfterVoiceStop()
     }
 
     private func restoreKeepAliveAfterRecording() {
@@ -1268,12 +1958,15 @@ final class AppModel {
         container.settingsBox.value = sanitized
         applyKeepAliveSetting()
 
-        // 语音识别设置变化：重新评估实时监听（开启/切换 provider 时自动开始或停止）。
+        // 语音识别设置变化：重新评估实时监听（仅在语音球开关开启时自动恢复；关闭 ASR/切到云端则停止并关闭语音）。
         if previousASR != sanitized.asr {
             liveAutoPaused = false
+            if !sanitized.asr.enabled || sanitized.asr.provider != .system {
+                isVoiceEnabled = false
+            }
         }
         if settings.asr.enabled && isLiveVoiceMode {
-            ensureAutoLiveListening()
+            resumeLiveListeningIfVoiceEnabled()
         } else if isLiveListening || isRecordingVoice || (isStartingRecording && isLiveVoiceMode) {
             cancelLiveListening(revertPartial: false)
             applyKeepAliveSetting()
@@ -1290,27 +1983,29 @@ final class AppModel {
         audioKeeper.stop()
     }
 
-    /// 场景生命周期变化：前台刷新状态并恢复实时监听；退后台时实时监听继续识别（不交出麦克风），
-    /// 只有未在实时监听时才由静音保活接管音频。
+    /// 场景生命周期变化：
+    /// - 前台：刷新状态、移除灵动岛实时活动，语音开关开启时恢复监听；
+    /// - 退后台（inactive 过渡态 / background）：仅当任务运行中或语音会话活跃时展示灵动岛实时活动，
+    ///   否则结束/不创建活动（语音关闭后灵动岛不残留）；实时监听继续识别，否则由静音保活接管音频。
     func onScenePhaseChange(_ newPhase: ScenePhase) {
+        currentScenePhase = newPhase
         switch newPhase {
         case .active:
             isAppBackgrounded = false
             clearLiveActivityTerminalHold()
             // 回到 App 前台：移除灵动岛/锁屏实时活动（App 内界面本身就是完整状态）。
-            liveActivity.end()
+            if liveActivity.isActive {
+                liveActivity.end()
+            }
             Task { [weak self] in
                 await self?.refreshStatus()
             }
-            ensureAutoLiveListening()
+            resumeLiveListeningIfVoiceEnabled()
         case .background:
             isAppBackgrounded = true
-            // 灵动岛/锁屏实时活动：inactive 过渡态未能启动时在后台再尝试一次（系统可能拒绝，静默忽略）。
-            if liveActivity.isActive {
-                liveActivity.update(status: liveActivityStatus)
-            } else {
-                liveActivity.start(status: liveActivityStatus)
-            }
+            // 灵动岛/锁屏实时活动：inactive 过渡态未能启动时在后台再尝试一次（系统可能拒绝，静默忽略）；
+            // 语音关闭且无任务运行时结束已有活动，确保灵动岛不显示任何内容。
+            syncLiveActivity()
             // 实时监听依赖 UIBackgroundModes: audio + 活跃的录音音频会话在后台继续识别，
             // 这里不取消已有监听；若未在监听（例如用户手动暂停或云端模式），则按开关启动静音保活。
             if isLiveListening || (isStartingRecording && isLiveVoiceMode) {
@@ -1321,8 +2016,8 @@ final class AppModel {
             }
         case .inactive:
             // App 正在切到后台（回到主屏 / 锁屏 / 任务切换到别的 App）：此刻仍处前台过渡态，
-            // 是 ActivityKit 允许发起 Live Activity 的时机；灵动岛/锁屏开始展示当前状态。
-            liveActivity.start(status: liveActivityStatus)
+            // 是 ActivityKit 允许发起 Live Activity 的时机；按当前是否应展示来开启或结束。
+            syncLiveActivity()
         @unknown default:
             break
         }
@@ -1369,27 +2064,36 @@ final class AppModel {
                         livePartialPreemptSummary = summary
                     }
                 }
+                let message = Self.completedDetail(summary: summary, caption: caption, goal: currentGoal)
+                finishHistoryRecord(outcome: .completed(summary: summary), message: message)
                 beginLiveActivityTerminalHold()
                 finishKeepAliveIfNeeded()
-                ensureAutoLiveListening()
+                resumeLiveListeningIfVoiceEnabled()
+                flushPendingICTRLStopIfNeeded()
             case .failed(let message):
                 isRunning = false
                 clearPartialInstantPreemptIfNeeded()
                 if !message.isEmpty {
                     setStatusMessage(message, style: .error)
                 }
+                let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+                let finalMessage = !trimmed.isEmpty ? trimmed : (caption.isEmpty ? "任务执行失败" : caption)
+                finishHistoryRecord(outcome: .failed(message: finalMessage), message: finalMessage)
                 beginLiveActivityTerminalHold()
                 finishKeepAliveIfNeeded()
-                ensureAutoLiveListening()
+                resumeLiveListeningIfVoiceEnabled()
+                flushPendingICTRLStopIfNeeded()
             case .stopped:
                 isRunning = false
                 clearPartialInstantPreemptIfNeeded()
                 if caption.isEmpty || caption == "正在停止…" {
                     caption = "已停止"
                 }
+                finishHistoryRecord(outcome: .stopped, message: "已停止")
                 beginLiveActivityTerminalHold()
                 finishKeepAliveIfNeeded()
-                ensureAutoLiveListening()
+                resumeLiveListeningIfVoiceEnabled()
+                flushPendingICTRLStopIfNeeded()
             }
 
         case .step(let entry):
@@ -1410,6 +2114,7 @@ final class AppModel {
 
         case .screenshot(let snapshot):
             latestScreenshot = snapshot
+            recordHistoryScreenshot(snapshot)
         }
         syncLiveActivity()
     }
@@ -1433,15 +2138,32 @@ final class AppModel {
         switch phase {
         case .completed, .failed, .stopped:
             isRunning = false
+            if activeTaskRecordID != nil {
+                switch phase {
+                case .completed(let summary):
+                    finishHistoryRecord(
+                        outcome: .completed(summary: summary),
+                        message: Self.completedDetail(summary: summary, caption: caption, goal: currentGoal)
+                    )
+                case .failed(let message):
+                    let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+                    finishHistoryRecord(outcome: .failed(message: trimmed), message: trimmed.isEmpty ? caption : trimmed)
+                default:
+                    finishHistoryRecord(outcome: .stopped, message: "已停止")
+                }
+            }
+            flushPendingICTRLStopIfNeeded()
         default:
             phase = .stopped
             isRunning = false
             if caption.isEmpty || caption == "正在停止…" {
                 caption = "已停止"
             }
+            finishHistoryRecord(outcome: .stopped, message: "已停止")
             beginLiveActivityTerminalHold()
             finishKeepAliveIfNeeded()
-            ensureAutoLiveListening()
+            resumeLiveListeningIfVoiceEnabled()
+            flushPendingICTRLStopIfNeeded()
         }
     }
 
@@ -1461,9 +2183,13 @@ final class AppModel {
             if self.caption.isEmpty || self.caption == "正在停止…" {
                 self.caption = "已停止"
             }
+            if self.activeTaskRecordID != nil {
+                self.finishHistoryRecord(outcome: .stopped, message: "已停止")
+            }
             self.beginLiveActivityTerminalHold()
             self.syncLiveActivity()
-            self.ensureAutoLiveListening()
+            self.resumeLiveListeningIfVoiceEnabled()
+            self.flushPendingICTRLStopIfNeeded()
         }
     }
 
@@ -1472,6 +2198,7 @@ final class AppModel {
         if steps.count > Self.maxStepCount {
             steps.removeFirst(steps.count - Self.maxStepCount)
         }
+        recordHistoryStep(entry)
     }
 
     private func setStatusMessage(_ message: String, style: ErrorBanner.Style) {
@@ -1504,6 +2231,11 @@ extension BrainPhase {
         case .completed, .failed, .stopped: return true
         case .idle, .working, .reflecting: return false
         }
+    }
+
+    var isFailed: Bool {
+        if case .failed = self { return true }
+        return false
     }
 
     var isActive: Bool {

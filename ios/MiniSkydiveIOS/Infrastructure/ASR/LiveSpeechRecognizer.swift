@@ -51,6 +51,9 @@ final class LiveSpeechRecognizer: LiveSpeechRecognizing {
 
     var isListening: Bool { isActive && !isStopping && !isSessionEnded }
 
+    /// 当前麦克风输入音量（0…1，来自每帧 RMS），用于语音球随音量形变与脉动。
+    var audioLevel: Double { Double(requestBox.currentLevel()) }
+
     init(maxUtteranceDuration: TimeInterval = 50,
          finalizeGrace: TimeInterval = 0.9,
          silenceTimeout: TimeInterval = 1.5,
@@ -536,6 +539,8 @@ private final class BufferRequestBox: @unchecked Sendable {
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var lastLoudTime: TimeInterval = 0
     private var detectedSpeech = false
+    /// 最近一帧的归一化音量（0…1），供语音球做随音量形变。
+    private var level: Float = 0
     /// 人声能量阈值（Float32 采样 RMS，约 -40 dBFS）：低于它视为静音。
     private let loudThreshold: Float = 0.01
 
@@ -546,6 +551,7 @@ private final class BufferRequestBox: @unchecked Sendable {
         request = newRequest
         lastLoudTime = Self.now()
         detectedSpeech = false
+        level = 0
         lock.unlock()
         return old
     }
@@ -554,11 +560,15 @@ private final class BufferRequestBox: @unchecked Sendable {
         lock.lock()
         // 两句之间的空档（没有活动识别请求）直接丢弃音频，不做能量计算。
         guard let request else {
+            level = 0
             lock.unlock()
             return
         }
         let rms = Self.rms(of: buffer)
         request.append(buffer)
+        // 说话 RMS 约 0.02–0.12：线性映射并钳制到 0…1，再做轻微平滑，避免音量指针抖动。
+        let target = min(max(rms * 9.0, 0), 1)
+        level = level * 0.55 + target * 0.45
         if rms >= loudThreshold {
             lastLoudTime = Self.now()
             detectedSpeech = true
@@ -571,8 +581,16 @@ private final class BufferRequestBox: @unchecked Sendable {
         lock.lock()
         let old = request
         request = nil
+        level = 0
         old?.endAudio()
         lock.unlock()
+    }
+
+    /// 当前输入音量（0…1）。
+    func currentLevel() -> Float {
+        lock.lock()
+        defer { lock.unlock() }
+        return level
     }
 
     /// 返回（距最近一次人声的静音时长，本句是否检测到过人声）；当前没有识别请求时返回 nil。

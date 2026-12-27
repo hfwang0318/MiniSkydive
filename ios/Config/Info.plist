@@ -39,6 +39,10 @@
 			</array>
 		</dict>
 	</array>
+	<key>LSApplicationQueriesSchemes</key>
+	<array>
+		<string>ictrl</string>
+	</array>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>用于语音输入任务指令</string>
 	<key>NSSpeechRecognitionUsageDescription</key>

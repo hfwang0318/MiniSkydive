@@ -35,7 +35,7 @@ final class AppModelLiveActivityTests: XCTestCase {
         XCTAssertEqual(activity.startStatuses.first?.phase, .listening)
         XCTAssertTrue(activity.startStatuses.first?.headline.contains("正在聆听") ?? false,
                       "实际：\(activity.startStatuses.first?.headline ?? "nil")")
-        XCTAssertEqual(activity.startStatuses.first?.detail, "说完填入输入框", "关闭自动开始时提示只填入输入框")
+        XCTAssertEqual(activity.startStatuses.first?.detail, "说完显示识别文本", "关闭自动开始时提示只显示识别文本")
 
         // 中间结果实时刷新到 detail
         live.emit(.partial("打开设置"))
@@ -65,20 +65,24 @@ final class AppModelLiveActivityTests: XCTestCase {
         harness.keeper.stop()
     }
 
-    func testBackgroundWithoutInactiveStillAttemptsToStart() async {
+    func testBackgroundWithoutVoiceOrTaskDoesNotStartLiveActivity() async {
         let harness = AppTestHarness(settings: appTestSettings())
         let activity = harness.liveActivity
         let model = harness.model
 
-        // 某些路径可能直接进入 background（没有经过 inactive 回调）：后台再做一次兜底尝试
+        // 语音关闭（未点语音球）且没有任务在跑：后台不创建任何灵动岛活动
+        model.onScenePhaseChange(.inactive)
+        XCTAssertFalse(activity.isActive)
+        XCTAssertTrue(activity.startStatuses.isEmpty)
+
         model.onScenePhaseChange(.background)
-        XCTAssertTrue(activity.isActive)
-        XCTAssertEqual(activity.startStatuses.count, 1)
-        XCTAssertEqual(activity.startStatuses.first?.phase, .idle)
+        XCTAssertFalse(activity.isActive, "语音关闭且无任务运行时灵动岛不显示任何内容")
+        XCTAssertTrue(activity.startStatuses.isEmpty)
+        XCTAssertNil(activity.lastStatus)
 
         model.onScenePhaseChange(.active)
         XCTAssertFalse(activity.isActive)
-        XCTAssertEqual(activity.endCallCount, 1)
+        XCTAssertEqual(activity.endCallCount, 0)
     }
 
     func testForegroundStateChangesDoNotStartLiveActivity() async {
@@ -102,22 +106,27 @@ final class AppModelLiveActivityTests: XCTestCase {
         harness.keeper.stop()
     }
 
-    func testIdleStatusWhenBackgroundedWithoutListeningOrTask() async {
-        // 默认设置：ASR 未启用、没有任务在跑
+    func testIdleBackgroundWithVoiceOffKeepsDynamicIslandEmpty() async {
+        // 默认设置：ASR 未启用、语音球未开启、没有任务在跑
         let harness = AppTestHarness(settings: appTestSettings())
         let activity = harness.liveActivity
         let model = harness.model
 
+        XCTAssertFalse(model.isVoiceEnabled, "初始语音球为关闭状态")
+        XCTAssertEqual(model.voiceOrbPresentation.phase, .standby)
+
         model.onScenePhaseChange(.inactive)
-        XCTAssertEqual(activity.startStatuses.first?.phase, .idle)
-        XCTAssertEqual(activity.startStatuses.first?.headline, "待命中")
+        XCTAssertFalse(activity.isActive, "待命时不创建灵动岛活动")
+        XCTAssertTrue(activity.startStatuses.isEmpty)
 
         model.onScenePhaseChange(.background)
-        XCTAssertEqual(activity.startStatuses.count, 1)
-        XCTAssertEqual(activity.lastStatus?.phase, .idle, "后台待命时保持待命中状态")
+        XCTAssertFalse(activity.isActive, "后台待命时灵动岛不显示任何内容")
+        XCTAssertNil(activity.lastStatus)
+        XCTAssertTrue(activity.updateStatuses.isEmpty)
 
         model.onScenePhaseChange(.active)
         XCTAssertFalse(activity.isActive)
+        XCTAssertEqual(activity.endCallCount, 0)
     }
 
     // MARK: - 任务阶段映射：thinking → acting → reflecting → completed
@@ -133,7 +142,8 @@ final class AppModelLiveActivityTests: XCTestCase {
         model.taskInput = "打开设置"
 
         model.onScenePhaseChange(.inactive)
-        XCTAssertEqual(activity.startStatuses.first?.phase, .idle)
+        XCTAssertFalse(activity.isActive, "语音关闭且尚未开始任务时不展示灵动岛")
+        XCTAssertTrue(activity.startStatuses.isEmpty)
 
         model.startTask()
         let finished = await waitUntil(timeout: 5) {
@@ -167,6 +177,11 @@ final class AppModelLiveActivityTests: XCTestCase {
         }
         XCTAssertEqual(activity.lastStatus?.phase, .completed)
         XCTAssertEqual(activity.lastStatus?.step, 1, "完成后保留步骤号")
+
+        // 语音关闭时：终态短暂展示后结束灵动岛活动，不残留「待命中」条目
+        let ended = await waitUntil(timeout: 2.5) { !activity.isActive }
+        XCTAssertTrue(ended, "语音关闭时任务终态展示后应结束灵动岛活动")
+        XCTAssertEqual(activity.endCallCount, 1)
     }
 
     func testFailedTaskShowsFailedStatus() async {
@@ -530,11 +545,12 @@ final class AppModelLiveActivityTests: XCTestCase {
         let model = harness.model
 
         model.onScenePhaseChange(.inactive)
-        XCTAssertEqual(activity.startStatuses.first?.phase, .idle)
+        XCTAssertFalse(activity.isActive, "语音关闭且无任务时不创建灵动岛活动")
 
         model.toggleRecording()
         let recording = await waitUntil { model.isRecordingVoice }
         XCTAssertTrue(recording)
+        XCTAssertTrue(activity.isActive, "开始录音（语音会话活跃）时在后台过渡态启动实时活动")
         XCTAssertEqual(activity.lastStatus?.phase, .listening)
         XCTAssertEqual(activity.lastStatus?.headline, "正在录音…")
 
@@ -547,7 +563,10 @@ final class AppModelLiveActivityTests: XCTestCase {
         gate.open()
         let done = await waitUntil { !model.isTranscribing && model.taskInput == "打开设置" }
         XCTAssertTrue(done)
-        XCTAssertEqual(activity.lastStatus?.phase, .idle, "转写完且未监听时回到待命中")
+        XCTAssertFalse(model.isVoiceEnabled, "云端单次录音转写完成后语音关闭")
+        XCTAssertFalse(activity.isActive, "语音关闭且未运行任务时结束灵动岛活动，不显示待命条目")
+        XCTAssertEqual(activity.endCallCount, 1)
+        XCTAssertEqual(activity.lastStatus?.headline, "正在识别语音…")
         XCTAssertTrue(activity.allStatuses.contains { $0.phase == .listening && $0.headline == "正在开启录音…" },
                       "启动麦克风阶段应显示正在开启录音：\(activity.allStatuses.map { "\($0.phase.rawValue):\($0.headline)" })")
     }

@@ -18,10 +18,17 @@ enum LiveSpeechEvent: Equatable, Sendable {
 protocol LiveSpeechRecognizing: AnyObject {
     /// 当前是否正在监听。
     var isListening: Bool { get }
+    /// 当前输入音量（0…1，用于语音球随音量形变与脉动；不支持的实现返回 0）。
+    var audioLevel: Double { get }
     /// 申请权限并开始持续监听；事件回调在主线程触发。启动失败抛错（中文可读）。
     func start(language: String, onEvent: @escaping @MainActor (LiveSpeechEvent) -> Void) async throws
     /// 结束监听：收尾当前这句话并输出 final，随后输出 ended（不再自动续听）。
     func finish()
     /// 立即停止监听并丢弃未收尾的结果（不触发事件）。
     func cancel()
+}
+
+extension LiveSpeechRecognizing {
+    /// 默认不提供音量（测试替身无需实现）。
+    var audioLevel: Double { 0 }
 }

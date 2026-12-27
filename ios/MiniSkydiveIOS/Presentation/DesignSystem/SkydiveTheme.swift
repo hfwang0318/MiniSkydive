@@ -43,16 +43,9 @@ enum SkydiveTheme {
 
     // MARK: 背景
 
+    /// 全局纯色背景：极简、深浅自适应（浅色偏冷灰白 / 深色纯黑），玻璃控件在其上呈现层次。
     enum Backdrop {
-        static let top = Color(lightHex: 0xF3F6FD, darkHex: 0x060A15)
-        static let mid = Color(lightHex: 0xE6ECF9, darkHex: 0x0B1426)
-        static let bottom = Color(lightHex: 0xF8F1EB, darkHex: 0x090E1B)
-
-        /// 缓慢漂浮的光斑颜色。
-        static let orbIndigo = Color(lightHex: 0x818CF8, darkHex: 0x6366F1)
-        static let orbCoral = Color(lightHex: 0xFD9A80, darkHex: 0xF97355)
-        static let orbAmber = Color(lightHex: 0xFCD38D, darkHex: 0xF59E0B)
-        static let orbSky = Color(lightHex: 0x7DD3FC, darkHex: 0x0EA5E9)
+        static let solid = Color(lightHex: 0xF2F2F7, darkHex: 0x000000)
     }
 
     // MARK: 玻璃表面
@@ -79,6 +72,18 @@ enum SkydiveTheme {
     static let glassScrim = Color(
         light: UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.16),
         dark: UIColor(red: 0.0, green: 0.0, blue: 0.0, alpha: 0.18)
+    )
+
+    /// 侧边栏旧系统回退材质上叠加的半透明填充（浅色偏白、深色偏深蓝黑，保证文字可读）。
+    static let panelFill = Color(
+        light: UIColor(red: 0.97, green: 0.98, blue: 1.0, alpha: 0.66),
+        dark: UIColor(red: 0.05, green: 0.08, blue: 0.15, alpha: 0.74)
+    )
+
+    /// 侧边栏原生玻璃上的可读性遮罩。
+    static let panelScrim = Color(
+        light: UIColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 0.30),
+        dark: UIColor(red: 0.02, green: 0.04, blue: 0.09, alpha: 0.38)
     )
 
     /// 默认发丝描边：深色白 26%，浅色黑 14%。

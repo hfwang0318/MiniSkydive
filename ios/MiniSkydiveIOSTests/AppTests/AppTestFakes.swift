@@ -22,9 +22,12 @@ enum AppTestImage {
 }
 
 /// 测试用设置：默认模型已配置、后台保活开启。
+/// 注意：`autoLaunchICTRLEnabled` 测试默认关闭，避免旧语音测试隐式触发 iCTRL 拉起/停止；
+/// 语音球 ↔ iCTRL 联动测试显式传入 `true`（生产默认值为 `true`，见 `AppSettings`）。
 func appTestSettings(llmConfigured: Bool = true,
                      keepAliveEnabled: Bool = true,
-                     ictrlBaseURL: String = "http://127.0.0.1:8200") -> AppSettings {
+                     ictrlBaseURL: String = "http://127.0.0.1:8200",
+                     autoLaunchICTRLEnabled: Bool = false) -> AppSettings {
     AppSettings(
         llm: LlmSettings(
             baseURL: "https://llm.test/v1",
@@ -34,7 +37,8 @@ func appTestSettings(llmConfigured: Bool = true,
         ),
         asr: ASRSettings(provider: .openAICompatible, enabled: false, baseURL: "https://asr.test/v1", apiKey: "", model: "whisper-1", language: "zh"),
         ictrl: ICTRLSettings(baseURL: ictrlBaseURL),
-        keepAliveEnabled: keepAliveEnabled
+        keepAliveEnabled: keepAliveEnabled,
+        autoLaunchICTRLEnabled: autoLaunchICTRLEnabled
     )
 }
 
@@ -80,13 +84,21 @@ final class FakeICTRLClient: ICTRLClientProtocol, @unchecked Sendable {
         ICTRLDeviceInfo(deviceID: "dev-1234567890", protocolVersion: "1", serverVersion: "0.1")
     )
     private var _pairGate: AsyncGate?
+    private var _connectionStatusGate: AsyncGate?
+    private var _callGate: AsyncGate?
+    private var _callError: Error?
+    private var _stopServerUpdatesStatus = true
 
     private var _connectionStatusCallCount = 0
     private var _pairCallCount = 0
     private var _pairingStatusCallCount = 0
     private var _clearPairingCallCount = 0
+    private var _callCount = 0
+    private var _callMethods: [String] = []
     private var _lastBaseURL: String?
     private var _lastClientName: String?
+    private var _lastCallMethod: String?
+    private var _lastCallParams: [String: Any]?
 
     var connectionStatusResult: ICTRLConnectionStatus {
         get { lock.lock(); defer { lock.unlock() }; return _connectionStatusResult }
@@ -108,8 +120,54 @@ final class FakeICTRLClient: ICTRLClientProtocol, @unchecked Sendable {
         set { lock.lock(); _pairGate = newValue; lock.unlock() }
     }
 
+    /// 设置后，`connectionStatus` 会停在闸门等待（用于断言「正在启动 iCTRL…」等中间态）。
+    var connectionStatusGate: AsyncGate? {
+        get { lock.lock(); defer { lock.unlock() }; return _connectionStatusGate }
+        set { lock.lock(); _connectionStatusGate = newValue; lock.unlock() }
+    }
+
+    /// 设置后，`call`（RPC）会停在闸门等待。
+    var callGate: AsyncGate? {
+        get { lock.lock(); defer { lock.unlock() }; return _callGate }
+        set { lock.lock(); _callGate = newValue; lock.unlock() }
+    }
+
+    /// 让 `call` 抛出指定错误（例如停止 iCTRL 服务失败）。
+    var callError: Error? {
+        get { lock.lock(); defer { lock.unlock() }; return _callError }
+        set { lock.lock(); _callError = newValue; lock.unlock() }
+    }
+
+    /// `config{stop_server:true}` 成功后是否把本假客户端的连接状态切到未运行（默认 true）。
+    var stopServerUpdatesStatus: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return _stopServerUpdatesStatus }
+        set { lock.lock(); _stopServerUpdatesStatus = newValue; lock.unlock() }
+    }
+
     var connectionStatusCallCount: Int {
         lock.lock(); defer { lock.unlock() }; return _connectionStatusCallCount
+    }
+
+    var callCount: Int {
+        lock.lock(); defer { lock.unlock() }; return _callCount
+    }
+
+    var callMethods: [String] {
+        lock.lock(); defer { lock.unlock() }; return _callMethods
+    }
+
+    var lastCallMethod: String? {
+        lock.lock(); defer { lock.unlock() }; return _lastCallMethod
+    }
+
+    var lastCallParams: [String: Any]? {
+        lock.lock(); defer { lock.unlock() }; return _lastCallParams
+    }
+
+    /// 是否已发出 `config{stop_server:true}`。
+    var requestedStopServer: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return _lastCallMethod == "config" && (_lastCallParams?["stop_server"] as? Bool) == true
     }
 
     var pairCallCount: Int {
@@ -167,6 +225,12 @@ final class FakeICTRLClient: ICTRLClientProtocol, @unchecked Sendable {
         lock.lock()
         _connectionStatusCallCount += 1
         _lastBaseURL = baseURL
+        let gate = _connectionStatusGate
+        lock.unlock()
+        if let gate {
+            await gate.wait()
+        }
+        lock.lock()
         let result = _connectionStatusResult
         lock.unlock()
         return result
@@ -175,7 +239,26 @@ final class FakeICTRLClient: ICTRLClientProtocol, @unchecked Sendable {
     func call(baseURL: String, method: String, params: [String: Any]) async throws -> [String: Any] {
         lock.lock()
         _lastBaseURL = baseURL
+        _callCount += 1
+        _callMethods.append(method)
+        _lastCallMethod = method
+        _lastCallParams = params
+        let gate = _callGate
+        let error = _callError
         lock.unlock()
+        if let gate {
+            await gate.wait()
+        }
+        if let error {
+            throw error
+        }
+        if method == "config", (params["stop_server"] as? Bool) == true {
+            lock.lock()
+            if _stopServerUpdatesStatus {
+                _connectionStatusResult = .runnerNotRunning("服务已停止")
+            }
+            lock.unlock()
+        }
         return [:]
     }
 
@@ -186,6 +269,37 @@ final class FakeICTRLClient: ICTRLClientProtocol, @unchecked Sendable {
         _pairingStatusResult = ICTRLPairingStatus(isPaired: false)
         _connectionStatusResult = .notPaired(ICTRLDeviceInfo(deviceID: "dev-1234567890"))
         lock.unlock()
+    }
+}
+
+// MARK: - 假 URL 打开器（iCTRL 自动拉起）
+
+/// 测试用 `ICTRLURLOpening`：记录 `canOpen` / `open` 调用，并可在打开 `ictrl://start` 时模拟服务启动。
+@MainActor
+final class FakeURLOpener: ICTRLURLOpening {
+    var canOpenResult: Bool = true
+    var openResult: Bool = true
+    private(set) var canOpenURLs: [URL] = []
+    private(set) var openedURLs: [URL] = []
+    /// 在 `open(url:)` 成功返回前调用（通常用来把假 iCTRL 客户端切成已运行/已配对）。
+    var onOpen: ((URL) -> Void)?
+    /// 设置后 `open(url:)` 会等待闸门（用于断言启动中间态）。
+    var openGate: AsyncGate?
+
+    func canOpen(url: URL) -> Bool {
+        canOpenURLs.append(url)
+        return canOpenResult
+    }
+
+    func open(url: URL) async -> Bool {
+        openedURLs.append(url)
+        if let openGate {
+            await openGate.wait()
+        }
+        if openResult {
+            onOpen?(url)
+        }
+        return openResult
     }
 }
 
@@ -553,6 +667,93 @@ final class FakeVoiceRecorder: VoiceRecording {
     }
 }
 
+// MARK: - 假任务历史存储
+
+/// 内存版任务历史存储：测试不触碰真实磁盘，便于断言读取/写入/删除与截图引用。
+final class InMemoryTaskHistoryStore: TaskHistoryStoring, @unchecked Sendable {
+    private let lock = NSLock()
+    private var records: [TaskHistoryRecord]
+    private var screenshots: [String: Data] = [:]
+    private var screenshotCounter = 0
+    private var _saveCallCount = 0
+    private var _deleteCallCount = 0
+    private var _clearCallCount = 0
+
+    init(records: [TaskHistoryRecord] = []) {
+        self.records = records.sorted { $0.startedAt > $1.startedAt }
+    }
+
+    func load() -> [TaskHistoryRecord] {
+        lock.lock(); defer { lock.unlock() }
+        return records
+    }
+
+    func save(_ record: TaskHistoryRecord) {
+        lock.lock()
+        _saveCallCount += 1
+        if let index = records.firstIndex(where: { $0.id == record.id }) {
+            records[index] = record
+        } else {
+            records.append(record)
+        }
+        records.sort { $0.startedAt > $1.startedAt }
+        lock.unlock()
+    }
+
+    func delete(id: UUID) {
+        lock.lock()
+        _deleteCallCount += 1
+        records.removeAll { $0.id == id }
+        screenshots = screenshots.filter { !$0.key.contains(id.uuidString) }
+        lock.unlock()
+    }
+
+    func clear() {
+        lock.lock()
+        _clearCallCount += 1
+        records.removeAll()
+        screenshots.removeAll()
+        lock.unlock()
+    }
+
+    func storeScreenshot(_ data: Data, taskID: UUID, sequence: Int) -> String? {
+        guard !data.isEmpty else { return nil }
+        lock.lock()
+        screenshotCounter += 1
+        let reference = "screenshots/\(taskID.uuidString)/\(sequence)-\(screenshotCounter).jpg"
+        screenshots[reference] = data
+        lock.unlock()
+        return reference
+    }
+
+    func screenshotData(for reference: String) -> Data? {
+        lock.lock(); defer { lock.unlock() }
+        return screenshots[reference]
+    }
+
+    func deleteScreenshot(reference: String) {
+        lock.lock()
+        screenshots.removeValue(forKey: reference)
+        lock.unlock()
+    }
+
+    var saveCallCount: Int {
+        lock.lock(); defer { lock.unlock() }; return _saveCallCount
+    }
+
+    var deleteCallCount: Int {
+        lock.lock(); defer { lock.unlock() }; return _deleteCallCount
+    }
+
+    var clearCallCount: Int {
+        lock.lock(); defer { lock.unlock() }; return _clearCallCount
+    }
+
+    var storedScreenshotReferences: [String] {
+        lock.lock(); defer { lock.unlock() }; return Array(screenshots.keys).sorted()
+    }
+}
+
 // MARK: - 假静音音频驱动
 
 final class FakeAudioDriver: SilentAudioDriving {
@@ -615,8 +816,11 @@ struct AppTestHarness {
     let liveSpeech: FakeLiveSpeechRecognizer
     let voiceRecorder: FakeVoiceRecorder
     let liveActivity: FakeLiveActivityController
+    let historyStore: InMemoryTaskHistoryStore
     let driver: FakeAudioDriver
     let keeper: SilentAudioKeeper
+    let urlOpener: FakeURLOpener
+    let ictrlLauncher: ICTRLServiceLauncher
     let container: AppContainer
     let model: AppModel
 
@@ -628,6 +832,9 @@ struct AppTestHarness {
          liveSpeech: FakeLiveSpeechRecognizer? = nil,
          voiceRecorder: FakeVoiceRecorder? = nil,
          liveActivity: FakeLiveActivityController? = nil,
+         historyStore: InMemoryTaskHistoryStore? = nil,
+         urlOpener: FakeURLOpener? = nil,
+         launcherConfiguration: ICTRLServiceLauncher.Configuration? = nil,
          driver: FakeAudioDriver = FakeAudioDriver(),
          keeperRetryDelays: [TimeInterval] = [],
          instantCommandsEnabled: Bool = false) {
@@ -636,8 +843,19 @@ struct AppTestHarness {
         let liveSpeech = liveSpeech ?? FakeLiveSpeechRecognizer()
         let voiceRecorder = voiceRecorder ?? FakeVoiceRecorder()
         let liveActivity = liveActivity ?? FakeLiveActivityController()
+        let historyStore = historyStore ?? InMemoryTaskHistoryStore()
         let source = screenshotSource ?? FakeScreenshotSource()
         let keeper = SilentAudioKeeper(factory: { driver }, retryDelays: keeperRetryDelays)
+        let opener = urlOpener ?? FakeURLOpener()
+        let configuration = launcherConfiguration ?? ICTRLServiceLauncher.Configuration(
+            pollInterval: 0.01,
+            readyTimeout: 0.6
+        )
+        let launcher = ICTRLServiceLauncher(
+            probe: ICTRLClientProbeAdapter(client: client),
+            opener: opener,
+            configuration: configuration
+        )
         let container = AppContainer(
             settingsStore: store,
             ictrlClient: client,
@@ -647,6 +865,8 @@ struct AppTestHarness {
             audioKeeper: keeper,
             liveActivity: liveActivity,
             voiceRecorder: voiceRecorder,
+            historyStore: historyStore,
+            ictrlLauncher: launcher,
             screenshotSource: source,
             executor: executor,
             settingsProvider: nil,
@@ -662,8 +882,11 @@ struct AppTestHarness {
         self.liveSpeech = liveSpeech
         self.voiceRecorder = voiceRecorder
         self.liveActivity = liveActivity
+        self.historyStore = historyStore
         self.driver = driver
         self.keeper = keeper
+        self.urlOpener = opener
+        self.ictrlLauncher = launcher
         self.container = container
         self.model = model
     }

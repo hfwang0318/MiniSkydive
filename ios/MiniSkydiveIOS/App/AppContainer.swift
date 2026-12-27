@@ -43,6 +43,10 @@ final class AppContainer {
     let liveActivity: LiveActivityControlling
     /// 语音输入录音器（主界面麦克风按钮使用）。
     let voiceRecorder: VoiceRecording
+    /// 任务历史本地持久化（侧边栏历史列表与任务详情页）。
+    let historyStore: TaskHistoryStoring
+    /// iCTRL 自动检测 / 拉起服务（探测 /whoami，必要时打开 ictrl://start 并轮询等待就绪）。
+    let ictrlLauncher: ICTRLServiceLaunching
     let screenshotSource: ScreenshotSource
     let executor: AutomationExecutor
     let brain: SkydiveBrain
@@ -58,6 +62,8 @@ final class AppContainer {
          audioKeeper: SilentAudioKeeper? = nil,
          liveActivity: LiveActivityControlling? = nil,
          voiceRecorder: VoiceRecording? = nil,
+         historyStore: TaskHistoryStoring? = nil,
+         ictrlLauncher: ICTRLServiceLaunching? = nil,
          screenshotSource: ScreenshotSource? = nil,
          executor: AutomationExecutor? = nil,
          settingsProvider: (() -> LlmSettings)? = nil,
@@ -72,6 +78,11 @@ final class AppContainer {
         self.audioKeeper = audioKeeper ?? SilentAudioKeeper()
         self.liveActivity = liveActivity ?? TaskLiveActivityController()
         self.voiceRecorder = voiceRecorder ?? VoiceRecorder()
+        self.historyStore = historyStore ?? FileTaskHistoryStore()
+        self.ictrlLauncher = ictrlLauncher ?? ICTRLServiceLauncher(
+            probe: ICTRLClientProbeAdapter(client: ictrlClient),
+            opener: SystemICTRLURLOpener()
+        )
 
         // 默认由同一个 ICTRLExecutorBridge 同时充当截图源与执行器，
         // 其 baseURL 实时读取设置盒，设置页改地址后无需重建。

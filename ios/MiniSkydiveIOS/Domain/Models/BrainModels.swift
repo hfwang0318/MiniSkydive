@@ -10,15 +10,15 @@ enum BrainPhase: Equatable, Sendable {
 }
 
 struct StepLogEntry: Identifiable, Equatable, Sendable {
-    enum Kind: String, Equatable, Sendable { case info, model, action, result, warning, error, user }
+    enum Kind: String, Codable, Equatable, Sendable { case info, model, action, result, warning, error, user }
     let id: UUID
     let step: Int
     let kind: Kind
     let text: String
     let timestamp: Date
 
-    init(step: Int, kind: Kind, text: String, timestamp: Date = Date()) {
-        self.id = UUID()
+    init(id: UUID = UUID(), step: Int, kind: Kind, text: String, timestamp: Date = Date()) {
+        self.id = id
         self.step = step
         self.kind = kind
         self.text = text
