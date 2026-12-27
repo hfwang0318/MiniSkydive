@@ -112,6 +112,7 @@ final class TaskLiveActivityController: LiveActivityControlling {
             detail: status.detail,
             goal: status.goal,
             step: status.step,
+            canStop: status.canStop,
             updatedAt: Date()
         )
         return ActivityContent(state: state, staleDate: nil)

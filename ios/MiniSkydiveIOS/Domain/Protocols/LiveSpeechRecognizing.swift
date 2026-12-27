@@ -24,12 +24,4 @@ protocol LiveSpeechRecognizing: AnyObject {
     func finish()
     /// 立即停止监听并丢弃未收尾的结果（不触发事件）。
     func cancel()
-    /// 暂停识别但保留麦克风会话与音频引擎（用于任务执行期间）：
-    /// 暂停后不产出 partial/final 事件，但音频会话保持活跃；任务结束后可调用 `resume()`，
-    /// 即使 App 在后台（iOS 不允许后台新开麦克风）也能立刻继续监听。未在监听时为空操作。
-    func suspend()
-    /// 从 `suspend()` 恢复识别并开始听下一句。
-    /// 返回 `true` 表示已恢复；`false` 表示会话已失效（如被音频中断打断）或未处于暂停状态，调用方应 `cancel()` 后重新开始。
-    @discardableResult
-    func resume() -> Bool
 }

@@ -31,6 +31,8 @@ struct TaskActivityAttributes: ActivityAttributes {
         var goal: String
         /// 当前步骤序号（从 1 开始；0 表示尚无步骤）。
         var step: Int
+        /// 是否有可停止的任务在运行（为 true 时展开态显示「停止任务」按钮）。
+        var canStop: Bool
         /// 最近一次状态变化的时间。
         var updatedAt: Date
     }

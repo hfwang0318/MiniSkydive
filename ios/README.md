@@ -12,7 +12,7 @@ App 与 runner 之间走 iCTRL 协议 v1：首次在本机回环上 `plain:true`
 
 ## 1. 概述与当前完成范围
 
-**当前状态（已验证）**：工程可在 Xcode 27.2 / iOS 27.2 模拟器上干净构建，315 个单元测试全部通过（详见 [第 5 节](#5-构建与测试)）。**真机链路已于 2026-12-27 在 iPhone 17 Pro（iOS 27.3）上验证**：Xcode 27.2 + 免费个人团队签名安装 App、经 `xcodebuild build-for-testing` / `test-without-building` 启动 iCTRL runner、完成 `plain:true` 配对、跑通一条真实任务（“Open the Settings app”，含步骤日志/字幕/错误显示）；iOS 自带语音识别实时监听（持续监听、说完一句自动续听、实时中间结果填入输入框）已验证，且在 App 退到后台（主屏幕）与锁屏状态下仍能继续识别；**语音说一句后自动开始任务**已验证（说“打开设置”→自动执行 `open_url App-Prefs:root` →打开系统设置→任务完成后回到 App 自动恢复监听）；**灵动岛 / 锁屏实时状态（Live Activity）**已验证（App 退到后台后灵动岛出现「聆听」→ 识别文本实时刷新 → 自动任务切「思考」→「执行」→ 打开设置后显示「完成」→ 约 1.2 s 自动回到「聆听」，无需回到 App；随后在后台连续说出第二条“打开微信”→ 灵动岛「思考」→ 多步「执行」→「完成」→ 再次自动回到「聆听」；回到 App 即移除）；**SideStore 侧载路线与后台保活长时间稳定性仍未验证**，详见 [第 7 节](#7-已知限制与未验证项)。
+**当前状态（已验证）**：工程可在 Xcode 27.2 / iOS 27.2 模拟器上干净构建，320 个单元测试全部通过（详见 [第 5 节](#5-构建与测试)）。**真机链路已于 2026-12-27 在 iPhone 17 Pro（iOS 27.3）上验证**：Xcode 27.2 + 免费个人团队签名安装 App、经 `xcodebuild build-for-testing` / `test-without-building` 启动 iCTRL runner、完成 `plain:true` 配对、跑通一条真实任务（“Open the Settings app”，含步骤日志/字幕/错误显示）；iOS 自带语音识别实时监听（持续监听、说完一句自动续听、实时中间结果填入输入框）已验证，且在 App 退到后台（主屏幕）与锁屏状态下仍能继续识别；**语音说一句后自动开始任务**已验证（说“打开设置”→自动执行 `open_url App-Prefs:root` →打开系统设置→任务完成后回到 App 自动恢复监听）；**灵动岛 / 锁屏实时状态（Live Activity）**已验证（App 退到后台后灵动岛出现「聆听」→ 识别文本实时刷新 → 自动任务切「思考」→「执行」→ 打开设置后显示「完成」→ 约 1.2 s 自动回到「聆听」，无需回到 App；随后在后台连续说出第二条“打开微信”→ 灵动岛「思考」→ 多步「执行」→「完成」→ 再次自动回到「聆听」；**展开态「停止任务」按钮**：后台执行“等待20秒”任务时点按，旧任务在等待中立即停止、无需离开当前 App，灵动岛显示「已停止」后回到「聆听」；**任务执行中的新语音指令（barge-in）**：后台执行“等待20秒”期间说“打开备忘录”，旧任务被立即中止，灵动岛切到「思考」→「执行」`open_app "备忘录"` →「完成」→「聆听」，系统备忘录被打开；回到 App 即移除）；**SideStore 侧载路线与后台保活长时间稳定性仍未验证**，详见 [第 7 节](#7-已知限制与未验证项)。
 
 ### MVP 必须项对应情况
 
@@ -32,10 +32,10 @@ App 与 runner 之间走 iCTRL 协议 v1：首次在本机回环上 `plain:true`
 ### P1
 
 - **语音输入（已完成，iOS 自带实时监听为默认）**：
-  - **实时监听（`ASRSettings.provider == .system`）**：`LiveSpeechRecognizer`（`AVAudioEngine` + `SFSpeechAudioBufferRecognitionRequest`，设备端可用时离线识别，否则系统回退 Apple 服务器）持续监听——中间结果实时替换填入任务输入框，检测到人声后连续静音 1.5 s 自动收尾为一句（`final`）并自动开始听下一句（单句 50 s 上限自动轮换）。**识别到一句后立即开始任务**：设置「识别到后立即开始任务」（`ASRSettings.autoStartTask`，默认开启）打开时，收尾出的文本会直接作为任务目标自动点「开始任务」；关闭时只填入输入框等待手动确认；手动点麦克风暂停监听（`liveAutoPaused`）时不自动开始；模型未配置时只提示错误并继续监听。**任务期间只暂停识别、不关闭麦克风会话**：开始任务时调用 `LiveSpeechRecognizer.suspend()`（停止产出识别结果、保留 `AVAudioEngine` 与已激活的音频会话），任务到达终态后立即 `resume()` 继续听下一句——即使任务把别的 App 调到前台（本 App 在后台，iOS 不允许新开麦克风会话）也能立刻续听；灵动岛先保留「已完成/失败/已停止」约 1.2 s 再切回「聆听」（期间用户继续说话会提前结束停留）。启用「语音识别」后，App 启动/回前台/任务结束/清空会话时自动开始监听；App 退到后台或锁屏后已开始的监听仍继续（依赖 `UIBackgroundModes: audio` + 活跃录音音频会话，状态栏显示麦克风使用指示）；若任务期间音频会话被系统打断（如来电）导致 `resume()` 失败，则回到 App 前台后自动重新开始监听；点主界面麦克风可手动暂停/继续（暂停后不自动恢复）。
+  - **实时监听（`ASRSettings.provider == .system`）**：`LiveSpeechRecognizer`（`AVAudioEngine` + `SFSpeechAudioBufferRecognitionRequest`，设备端可用时离线识别，否则系统回退 Apple 服务器）持续监听——中间结果实时替换填入任务输入框，检测到人声后连续静音 1.5 s 自动收尾为一句（`final`）并自动开始听下一句（单句 50 s 上限自动轮换）。**识别到一句后立即开始任务**：设置「识别到后立即开始任务」（`ASRSettings.autoStartTask`，默认开启）打开时，收尾出的文本会直接作为任务目标自动点「开始任务」；关闭时只填入输入框等待手动确认；手动点麦克风暂停监听（`liveAutoPaused`）时不自动开始；模型未配置时只提示错误并继续监听。**任务期间保持监听，新指令打断当前任务（barge-in）**：开始任务时不暂停、不关闭麦克风会话（`LiveSpeechRecognizer` 持续识别，但任务期间的中间结果不写入输入框、字幕与灵动岛，避免打断任务显示）；任务执行中识别到新的一句（`final`）时：若「识别到后立即开始任务」开启（默认），立即中止当前任务——停止旧循环并取消在途模型请求，旧任务剩余动作与结果全部丢弃——并把新句子作为目标自动开始新任务；若该开关关闭，只把新句子追加到任务输入框，等当前任务结束后手动开始。任务到达终态后无需重新开麦即可继续听下一轮（即使任务把别的 App 调到前台、本 App 在后台）；灵动岛先保留「已完成/失败/已停止」约 1.2 s 再切回「聆听」（期间用户继续说话会提前结束停留）。启用「语音识别」后，App 启动/回前台/任务结束/清空会话时自动开始监听；App 退到后台或锁屏后已开始的监听仍继续（依赖 `UIBackgroundModes: audio` + 活跃录音音频会话，状态栏显示麦克风使用指示）；若任务期间音频会话被系统打断（如来电）导致识别失败，则回到 App 前台后自动重新开始监听；点主界面麦克风可手动暂停/继续（暂停后不自动恢复）。
   - **云端录音转写（`provider == .openAICompatible`）**：`VoiceRecorder` 录 AAC/m4a（44.1 kHz 单声道）→ `RoutingASRClient` → `OpenAICompatibleASRClient` 调 `/audio/transcriptions`，点一下开始、再点一下结束并转写。
   - 两种方式都会在录音/监听前暂停静音保活、结束后按开关恢复；失败以顶部横幅可见提示。
-- **Live Activity / 灵动岛（已完成）**：新增 Widget 扩展 `MiniSkydiveWidgets`（`project.yml` 中为 app-extension target，由主 App 嵌入 `PlugIns/MiniSkydiveWidgets.appex`）与 ActivityKit 控制器 `TaskLiveActivityController`。App 退到后台 / 锁屏时（`scenePhase == .inactive` 发起请求，`.background` 兜底重试）在灵动岛与锁屏显示实时状态：紧凑态为阶段图标 + 2 字标签（聆听 / 思考 / 执行 / 完成 / 失败 / 停止 / 待命），展开态为图标 + 主文案 + 说明（中间识别文本 / 动作原文 / 摘要 / 错误）+ 目标行与步骤号，最小态为图标；回到 App 前台立即移除，前台期间不展示。详见 [2.6 节](#26-灵动岛--锁屏实时状态live-activity)。
+- **Live Activity / 灵动岛（已完成）**：新增 Widget 扩展 `MiniSkydiveWidgets`（`project.yml` 中为 app-extension target，由主 App 嵌入 `PlugIns/MiniSkydiveWidgets.appex`）与 ActivityKit 控制器 `TaskLiveActivityController`。App 退到后台 / 锁屏时（`scenePhase == .inactive` 发起请求，`.background` 兜底重试）在灵动岛与锁屏显示实时状态：紧凑态为阶段图标 + 2 字标签（聆听 / 思考 / 执行 / 完成 / 失败 / 停止 / 待命），展开态为图标 + 主文案 + 说明（中间识别文本 / 动作原文 / 摘要 / 错误）+ 目标行与步骤号，最小态为图标；任务运行中展开态底部提供「停止任务」按钮（`StopTaskLiveActivityIntent`，在 App 进程内后台执行，点按直接停止当前任务、不把 App 切到前台）；回到 App 前台立即移除，前台期间不展示。详见 [2.6 节](#26-灵动岛--锁屏实时状态live-activity)。
 
 ### 界面说明
 
@@ -129,7 +129,7 @@ App 只有两个界面（未随仓库附带截图）：
 - `Config/Info.plist` 声明 `UIBackgroundModes: [audio]`。
 - `SilentAudioKeeper`（`@MainActor @Observable`）：`AVAudioSession` 设为 `.playback` + `.mixWithOthers`（不抢占别的 App 音频、不接管 Now Playing），`AVAudioEngine` + `AVAudioPlayerNode` 循环调度 0.75 s 的全零 PCM buffer（单声道、跟随输出采样率、`player.volume = 0`，播完回调自动续播）。
 - 生命周期恢复：监听 `interruptionNotification`（打断结束后重新激活并重启）、`routeChangeNotification`（路由变化后重配重启）、`mediaServicesResetNotification`（丢弃旧引擎重建）；失败写入 `lastError` 并自动重试（重试延迟 0.6 s / 1.0 s），`stop()` 后不再重试；幂等。
-- 开关：设置页「静音音频后台保活」默认开启（`AppSettings.keepAliveEnabled = true`）；开启时开始任务/切后台自动确保运行，关闭后任务终态停止；语音录音/实时监听期间临时暂停，结束后恢复（实时监听本身依靠录音音频会话在后台继续识别，无需静音保活）；实时监听被任务暂停（suspended）期间音频会话仍由 `LiveSpeechRecognizer` 持有，也不启动静音保活；设置页可手动「测试开启/停止」并查看运行状态与错误。
+- 开关：设置页「静音音频后台保活」默认开启（`AppSettings.keepAliveEnabled = true`）；开启时开始任务/切后台自动确保运行，关闭后任务终态停止；语音录音/实时监听期间临时暂停，结束后恢复（实时监听本身依靠录音音频会话在后台继续识别，无需静音保活；任务执行期间监听保持运行，也不启动静音保活）；设置页可手动「测试开启/停止」并查看运行状态与错误。
 
 ### 2.5 液态玻璃界面
 
@@ -144,10 +144,10 @@ App 只有两个界面（未随仓库附带截图）：
 
 像 macOS 端底部悬浮窗一样，App 退到后台后在灵动岛（及锁屏横幅）展示当前状态；回到 App 即收起。
 
-- **共享类型**：`Shared/LiveActivity/TaskActivityAttributes.swift` 同时编译进主 App 与 Widget 扩展，定义 `TaskActivityAttributes` 与 `ContentState`（`phase` / `headline` / `detail` / `goal` / `step` / `updatedAt`），只依赖 Foundation + ActivityKit。
+- **共享类型**：`Shared/LiveActivity/TaskActivityAttributes.swift` 与 `StopTaskLiveActivityIntent.swift` 同时编译进主 App 与 Widget 扩展。前者定义 `TaskActivityAttributes` 与 `ContentState`（`phase` / `headline` / `detail` / `goal` / `step` / `canStop` / `updatedAt`），只依赖 Foundation + ActivityKit；后者提供展开态「停止任务」按钮的 `LiveActivityIntent`（`StopTaskLiveActivityIntent`）与 App 共用的停止信号桥 `LiveActivityStopSignal`。
 - **分层**：`Domain/Protocols/LiveActivityControlling.swift` 定义 `LiveActivityStatus`（`idle/listening/thinking/acting/completed/failed/stopped` 快照）与协议；`Infrastructure/LiveActivity/TaskLiveActivityController.swift` 用 ActivityKit 实现：`Activity.request` 创建、`Activity.update` 原地刷新（更新按调用顺序串行排队）、`Activity.end(.immediate)` 结束；启动时清理上次残留的活动；系统关闭「实时活动」或请求失败时静默忽略（只写 `lastError` 与系统日志 `subsystem=ai.miniskydive.ios, category=LiveActivity`），不影响主流程。
 - **生命周期**：`AppModel.onScenePhaseChange`——`.inactive`（正切到主屏 / 锁屏 / 任务切到别的 App，仍属前台过渡态，是 ActivityKit 允许发起 Live Activity 的时机）调用 `start`；`.background` 若尚未创建再兜底尝试一次；`.active` 立即 `end`。前台状态变化只更新已存在的活动，不会在前台开启。
-- **完成后的无缝续听**：任务期间实时监听只是被暂停（`isLiveSuspended`，见第 1 节 P1 语音输入）；任务到达终态时 `AppModel` 先记下终态保持（`liveActivityTerminalHold`，默认 1.2 s）并立即 `resume()` 识别。保持期内灵动岛显示「已完成 / 任务失败 / 已停止」，到时自动刷新为「正在聆听…」；若用户在保持期内就开口，`partial` 事件会立即结束保持并切换到聆听文本。识别里 `resume()` 失败（音频会话已失效）时后台停留在终态，回到前台自动重新开始监听。
+- **任务期间持续监听与完成后的无缝续听**：任务期间实时监听保持运行（见第 1 节 P1 语音输入），不暂停/恢复识别；任务执行中识别到新的一句会中止当前任务并开始新任务（`AppModel.handleLiveInstructionWhileRunning`）。任务到达终态时，若灵动岛正在展示，`AppModel` 先记下终态保持（`liveActivityTerminalHold`，默认 1.2 s）。保持期内灵动岛显示「已完成 / 任务失败 / 已停止」，到时自动刷新为「正在聆听…」；若用户在保持期内就开口，`partial` 事件会立即结束保持并切换到聆听文本；若保持期内识别到完整的一句（`final`），按空闲规则直接以该句开始新任务。未在监听时（例如 ASR 未启用）后台停留在终态，回到前台或重新开始监听后更新。
 - **阶段映射**（`AppModel.liveActivityStatus`）：
 
 | 阶段 | 触发状态 | 主文案 | 灵动岛紧凑态 |
@@ -155,10 +155,11 @@ App 只有两个界面（未随仓库附带截图）：
 | `listening` | 实时监听中（说明为实时中间文本 /「已识别：…」/ 自动开始提示）、云端录音中、启动麦克风中 | 正在聆听… / 正在录音… / 正在开启语音监听… | 波形图标 + 聆听（天蓝） |
 | `thinking` | 任务运行中且没有待响应的动作（模型思考）、慢校验中、语音转写中、请求停止中 | 正在思考… / 正在验证结果… / 正在识别语音… / 正在停止… | 脑图标 + 思考（靛蓝） |
 | `acting` | 最近一轮指令的 `.action` / `.result` 步骤尚未进入下一轮 `.model`（说明为动作原文） | 正在执行动作 | 点按图标 + 执行（珊瑚） |
-| `completed` / `failed` / `stopped` | 任务终态；监听会立即 `resume()`，灵动岛先保持约 1.2 s 再切回聆听（无法恢复监听时保留到回到 App）（说明为摘要 / 错误 / 已停止） | 已完成 / 任务失败 / 已停止 | 勾 / 警告 / 停止图标（绿 / 玫红 / 琥珀） |
+| `completed` / `failed` / `stopped` | 任务终态；灵动岛先保持约 1.2 s 再切回聆听（说明为摘要 / 错误 / 已停止；未在监听时保留到回到 App 或重新开始监听） | 已完成 / 任务失败 / 已停止 | 勾 / 警告 / 停止图标（绿 / 玫红 / 琥珀） |
 | `idle` | 后台待命（ASR 未启用、手动暂停监听且无任务） | 待命中 | 暂停图标 + 待命（灰） |
 
-- **界面**：`MiniSkydiveWidgets/TaskLiveActivityWidget.swift` 提供锁屏横幅（深色背景 + 图标 + 主文案 + 徽标 + 说明 + 目标行/步骤号）与灵动岛（展开态：图标、主文案、说明、底部目标行 + `第 N 步` 或 `点按打开`；紧凑态：图标 + 2 字标签；最小态：图标）。点按通过 `miniskydive://status`（`Config/Info.plist` 注册 `CFBundleURLTypes`，`RootView.onOpenURL` 刷新连接状态）回到 App，回到前台后活动自动结束。
+- **展开态「停止任务」按钮**：`ContentState.canStop` 只在任务运行中（`thinking` / `acting` 等运行分支）为 `true`，`ExpandedFooter` 据此显示「停止任务」按钮，其余阶段显示「点按打开」。按钮触发 `StopTaskLiveActivityIntent`（AppIntents `LiveActivityIntent`）：系统在 **App 进程内**后台执行 `perform()`，不把 App 切到前台；它调用 `LiveActivityStopSignal.requestStop()`（`NSLock` 保护的 `pendingStop` 标记 + `NotificationCenter` 通知 `ai.miniskydive.ios.liveActivity.stopTask`）。`AppModel` 初始化时以主队列 block 观察者监听通知 → `handleLiveActivityStopRequest()`：仅当本实例正在跑任务（`isRunning`）时消费一次待处理标记并调用 `stopTask()`（与 App 内停止按钮相同，写入「已请求停止任务」并产出 `.stopped`）；若请求到达时 App 尚未创建 `AppModel`，待处理标记由初始化时的新实例消费一次；无任务运行时收到信号直接忽略。App 与 `.appex` 的 `Metadata.appintents/extract.actionsdata` 由 Xcode 自动抽取（含 `StopTaskLiveActivityIntent`，`openAppWhenRun=false`）。
+- **界面**：`MiniSkydiveWidgets/TaskLiveActivityWidget.swift` 提供锁屏横幅（深色背景 + 图标 + 主文案 + 徽标 + 说明 + 目标行/步骤号，无按钮）与灵动岛（展开态：图标、主文案、说明、底部目标行 + `第 N 步` + 右侧按钮——任务运行中为「停止任务」，否则为「点按打开」；紧凑态：图标 + 2 字标签；最小态：图标）。点按按钮以外区域通过 `miniskydive://status`（`Config/Info.plist` 注册 `CFBundleURLTypes`，`RootView.onOpenURL` 刷新连接状态）回到 App，回到前台后活动自动结束。
 - **配置**：`Config/Info.plist` 增加 `NSSupportsLiveActivities = true`；Widget 扩展 `Config/WidgetsInfo.plist` 声明 `NSExtensionPointIdentifier = com.apple.widgetkit-extension`，Bundle ID `ai.miniskydive.ios.widgets`。
 
 ## 3. 目录结构
@@ -169,7 +170,8 @@ ios/
 ├── Config/Info.plist                   真实 Info.plist（后台音频、麦克风/语音识别说明、实时活动开关、URL scheme、ATS 回环例外、竖屏、显示名）
 ├── Config/WidgetsInfo.plist            Widget 扩展 Info.plist（widgetkit-extension 扩展点）
 ├── Shared/LiveActivity/
-│   └── TaskActivityAttributes.swift    主 App 与 Widget 扩展共享的 Live Activity 属性/内容状态
+│   ├── TaskActivityAttributes.swift    主 App 与 Widget 扩展共享的 Live Activity 属性/内容状态
+│   └── StopTaskLiveActivityIntent.swift 展开态「停止任务」按钮（LiveActivityIntent）与停止信号桥
 ├── MiniSkydiveWidgets/
 │   ├── MiniSkydiveWidgetsBundle.swift  Widget 扩展入口（WidgetBundle）
 │   └── TaskLiveActivityWidget.swift    灵动岛（紧凑/展开/最小）与锁屏横幅视图
@@ -217,7 +219,7 @@ ios/
 - **未来扩展方向**：
   - iOS 26+ 新 Speech API（`SpeechAnalyzer` / `SpeechTranscriber`）：可在 `SystemSpeechASRClient` 内用 `if #available(iOS 26.0, *)` 分支替换 `SFSpeechRecognizer`，其余调用方不变；离线本地 ASR（SenseVoice / sherpa-onnx）同样只需新增 `ASRService` 实现并在路由中接入。
   - 多指手势 / 捏合 / 直接返回键：iCTRL 当前没有对应 RPC，需要 fork iCTRL（Apache-2.0）新增方法后在 `ICTRLExecutorBridge` 补映射。
-  - 灵动岛交互按钮（停止任务等）：可在 Widget 扩展中加 `LiveActivityIntent`（iOS 17+）与 App 共享状态；当前只展示状态，点按回 App。
+  - 灵动岛更多交互按钮（如确认/取消）：沿用 `StopTaskLiveActivityIntent` + `Shared/LiveActivity` 信号桥模式新增 `LiveActivityIntent` 即可（在 App 进程内执行，不切前台）；当前已提供「停止任务」。
   - `screen_text` / `page_source` 辅助观察：iCTRL 已提供 OCR 文本与无障碍树 RPC，可在 `ScreenshotSource` 旁新增观察协议，把结构化屏幕文本并入提示词或在找不到坐标时兜底。
   - 多机 / 远程访问：当前仅支持本机回环 `127.0.0.1:8200`，`plain:true` 配对也仅回环可用；远程访问开关在 iCTRL 侧默认关闭，如未来支持需改用 X25519 `pub` 配对并注意网络安全。
 
@@ -285,7 +287,7 @@ xcodebuild -project ios/MiniSkydiveIOS.xcodeproj -scheme MiniSkydiveIOS \
 |---|---|---|
 | 工程可复现 | `xcodegen generate --spec ios/project.yml --project ios` | 成功生成 `ios/MiniSkydiveIOS.xcodeproj`，工程文件内无绝对路径/用户名，无 `xcuserdata`/`DerivedData`/`.xcresult` 产物 |
 | 干净构建 | `xcodebuild ... -derivedDataPath /tmp/dd-final clean build` | `** BUILD SUCCEEDED **` |
-| 全量单元测试 | `xcodebuild ... -derivedDataPath /tmp/dd-final test` | `Executed 315 tests, with 0 failures (0 unexpected)`，`** TEST SUCCEEDED **`，无跳过测试 |
+| 全量单元测试 | `xcodebuild ... -derivedDataPath /tmp/dd-final test` | `Executed 320 tests, with 0 failures (0 unexpected)`，`** TEST SUCCEEDED **`，无跳过测试 |
 | 构建产物 Info.plist | `plutil -p …/MiniSkydiveIOS.app/Info.plist` | `CFBundleIdentifier = ai.miniskydive.ios`、`MinimumOSVersion = 17.4`、`CFBundleDisplayName = MiniSkydive`、`UIBackgroundModes = [audio]`、`NSSupportsLiveActivities = true`、`CFBundleURLTypes` 含 `miniskydive`、`NSMicrophoneUsageDescription` 与 `NSSpeechRecognitionUsageDescription` 存在、`NSAppTransportSecurity` 含 `NSAllowsLocalNetworking = true` 及 `127.0.0.1`/`localhost` 的 `NSExceptionAllowsInsecureHTTPLoads = true` |
 | Domain 依赖边界 | `grep -rhn "^import " ios/MiniSkydiveIOS/Domain \| sort -u` | 仅 `CoreGraphics`、`Foundation`、`ImageIO` |
 | Liquid Glass 守卫 | `grep -rn "if #available(iOS 26" ios/MiniSkydiveIOS` + `grep -rn "glassEffect" …` | 3 处 `if #available(iOS 26.0, *)` 守卫；`glassEffect` 用于卡片/胶囊，`GlassEffectContainer` 用于控件组 |
@@ -296,17 +298,18 @@ xcodebuild -project ios/MiniSkydiveIOS.xcodeproj -scheme MiniSkydiveIOS \
 
 | Widget 扩展嵌入 | `ls …/MiniSkydiveIOS.app/PlugIns` + `plutil -p …/MiniSkydiveWidgets.appex/Info.plist` | `MiniSkydiveWidgets.appex` 存在；`CFBundleIdentifier = ai.miniskydive.ios.widgets`、`CFBundlePackageType = XPC!`、`NSExtensionPointIdentifier = com.apple.widgetkit-extension`、`MinimumOSVersion = 17.4` |
 | 无 poki / fish-pocket 代码（含扩展） | `grep -rni "poki\|fish-pocket" ios/` | 无匹配（Shared 与 Widget 扩展同样为零第三方依赖） |
+| 灵动岛停止按钮元数据 | 检查 App 与 `.appex` 内 `Metadata.appintents/extract.actionsdata` | 两端均含 `StopTaskLiveActivityIntent`，`title = 停止任务`，`openAppWhenRun = false` |
 
-测试类明细（共 22 个测试类 / 315 个用例，全部通过）：
+测试类明细（共 22 个测试类 / 320 个用例，全部通过）：
 
 | 目录 | 测试类（用例数） | 小计 |
 |---|---|---|
 | `DomainTests` | `ASRSettingsTests` (5)、`ActionParserTests` (32)、`ConversationMemoryTests` (9)、`CrosshairRendererTests` (3)、`ReflectionDecisionTests` (8)、`SkydiveBrainTests` (20) | 77 |
 | `ICTRLTests` | `ICTRLClientTests` (43)、`ICTRLExecutorBridgeTests` (37)、`SecureEnvelopeVectorTests` (14) | 94 |
-| `LLMTests` | `ASRClientTests` (9)、`LiveSpeechRecognizerTests` (6)、`LlmClientReflectTests` (9)、`LlmClientStreamTests` (15)、`SettingsStoreTests` (6)、`SystemSpeechASRClientTests` (6)、`URLResolutionTests` (11) | 62 |
-| `AppTests` | `AppModelLiveActivityTests` (13)、`AppModelLiveVoiceTests` (16)、`AppModelStatusTests` (18)、`AppModelTaskTests` (12)、`AppModelVoiceTests` (13)、`SilentAudioKeeperTests` (10) | 82 |
+| `LLMTests` | `ASRClientTests` (9)、`LiveSpeechRecognizerTests` (5)、`LlmClientReflectTests` (9)、`LlmClientStreamTests` (15)、`SettingsStoreTests` (6)、`SystemSpeechASRClientTests` (6)、`URLResolutionTests` (11) | 61 |
+| `AppTests` | `AppModelLiveActivityTests` (16)、`AppModelLiveVoiceTests` (19)、`AppModelStatusTests` (18)、`AppModelTaskTests` (12)、`AppModelVoiceTests` (13)、`SilentAudioKeeperTests` (10) | 88 |
 
-> 单元测试全部在模拟器上以 mock / fake / `URLProtocol` / 内存存储运行，不访问真实网络与真实设备。测试日志里 `CVPixelBufferCreate returned err -6680` 是模拟器上 CoreGraphics/ImageIO 处理测试用小图（如 `CrosshairRendererTests`、`SkydiveBrainTests`）时的系统日志，不影响测试结果；`Metadata extraction skipped, no AppIntents.framework dependency found` 为无 AppIntents 依赖的常规警告。
+> 单元测试全部在模拟器上以 mock / fake / `URLProtocol` / 内存存储运行，不访问真实网络与真实设备。测试日志里 `CVPixelBufferCreate returned err -6680` 是模拟器上 CoreGraphics/ImageIO 处理测试用小图（如 `CrosshairRendererTests`、`SkydiveBrainTests`）时的系统日志，不影响测试结果。
 
 ## 6. 真机安装 iCTRL runner 与配对步骤要点
 
@@ -362,15 +365,15 @@ xcodebuild -project ios/MiniSkydiveIOS.xcodeproj -scheme MiniSkydiveIOS \
 
 ### 6.6 配置语音输入（P1，可选）
 
-设置 →「语音识别（ASR）」：打开「启用语音识别」。识别方式默认「iOS 自带（设备端）」，无需 Base URL / API Key：首次使用会由系统申请语音识别与麦克风权限；Language 填 `zh-CN`、`en-US` 等（留空默认 `zh-CN`；`zh` 会自动补全为 `zh-CN`）。偏好设备端识别（`requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition`），当前语言不支持设备端时由系统回退到 Apple 服务器识别。启用后主界面会自动进入**持续实时监听**：说话时中间结果实时填入任务输入框，停顿约 1.5 秒自动收尾为一句并继续听下一句；「识别到后立即开始任务」（默认开启）打开时，识别到一句后自动以该句文本为目标开始任务，关闭时只填入输入框等待点「开始任务」；手动点麦克风暂停监听时不自动开始；模型未配置时只提示错误并继续监听。任务运行期间只暂停识别、保留麦克风会话，任务完成后立即恢复聆听下一句（任务把别的 App 调到前台、本 App 在后台时也能直接续听）；灵动岛会先显示约 1.2 秒的「已完成/失败/已停止」再切回「聆听」。App 退到后台或锁屏后已开始的监听仍继续（系统状态栏显示麦克风使用指示、耗电增加；任务执行期间麦克风也保持占用直到恢复聆听）；仅当任务期间音频会话被系统打断（如来电）导致无法续听时，才需要回到 App 前台自动重新开始；点主界面麦克风可手动暂停/继续。需要云端服务时切到「OpenAI 兼容服务」，填写 Base URL（同上自动补 `/audio/transcriptions` 规则，默认 `https://api.openai.com/v1`）、Model（默认 `whisper-1`）、API Key、Language（默认 `zh`）；该模式不支持实时流式，点麦克风开始录音、再点一下结束并转写。失败会在顶部横幅显示原因。
+设置 →「语音识别（ASR）」：打开「启用语音识别」。识别方式默认「iOS 自带（设备端）」，无需 Base URL / API Key：首次使用会由系统申请语音识别与麦克风权限；Language 填 `zh-CN`、`en-US` 等（留空默认 `zh-CN`；`zh` 会自动补全为 `zh-CN`）。偏好设备端识别（`requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition`），当前语言不支持设备端时由系统回退到 Apple 服务器识别。启用后主界面会自动进入**持续实时监听**：说话时中间结果实时填入任务输入框，停顿约 1.5 秒自动收尾为一句并继续听下一句；「识别到后立即开始任务」（默认开启）打开时，识别到一句后自动以该句文本为目标开始任务，关闭时只填入输入框等待点「开始任务」；手动点麦克风暂停监听时不自动开始；模型未配置时只提示错误并继续监听。任务运行期间监听保持开启（麦克风不关闭，任务期间的中间结果不写入输入框，状态栏麦克风指示持续显示）；任务执行中说出新的一句时：默认开启「识别到后立即开始任务」会立即中止当前任务并以新句子开始新任务（barge-in；关闭时只追加到任务输入框，等任务结束后手动开始）；任务完成后无需开麦即可继续聆听下一句（任务把别的 App 调到前台、本 App 在后台时同样适用），灵动岛会先显示约 1.2 秒的「已完成/失败/已停止」再切回「聆听」。App 退到后台或锁屏后已开始的监听仍继续（系统状态栏显示麦克风使用指示、耗电增加）；仅当音频会话被系统打断（如来电）导致识别失败时，才需要回到 App 前台自动重新开始；点主界面麦克风可手动暂停/继续。需要云端服务时切到「OpenAI 兼容服务」，填写 Base URL（同上自动补 `/audio/transcriptions` 规则，默认 `https://api.openai.com/v1`）、Model（默认 `whisper-1`）、API Key、Language（默认 `zh`）；该模式不支持实时流式，点麦克风开始录音、再点一下结束并转写。失败会在顶部横幅显示原因。
 
 ### 6.7 灵动岛 / 锁屏实时状态（自动，无需配置）
 
 - 前提：系统「设置 → 灵动岛」未关闭本 App 的「实时活动」；iPhone 需支持灵动岛（无灵动岛机型退化为锁屏横幅 / 顶部实时活动条）。首次在灵动岛出现时系统可能询问是否允许，选择允许即可。
-- 用法：无需任何设置。**App 退到后台（回到主屏、锁屏、任务切换到别的 App）时自动在灵动岛显示当前状态**；回到 MiniSkydive 前台后自动移除。点按灵动岛/锁屏横幅回到 App。
+- 用法：无需任何设置。**App 退到后台（回到主屏、锁屏、任务切换到别的 App）时自动在灵动岛显示当前状态**；回到 MiniSkydive 前台后自动移除。点按灵动岛/锁屏横幅回到 App。**任务运行中长按灵动岛展开后，底部右侧有「停止任务」按钮**，点按直接停止当前任务（无需打开 App、不离开当前正在操作的 App）。
 - 状态：待命（灰）、聆听（天蓝，说明行实时显示正在识别的文本）、思考（靛蓝：模型思考 / 验证结果 / 识别语音 / 停止中）、执行（珊瑚：显示正在执行的动作原文与步骤号）、完成（绿）、失败（玫红）、停止（琥珀）。
-- 与语音自动任务配合：后台监听时灵动岛显示「聆听」，说出指令后自动切「思考」→「执行」→「完成」，全程无需打开 App。
-- 真机实测（iPhone 17 Pro / iOS 27.3）：主屏后台待命与聆听的紧凑/展开态、语音识别中间文本刷新、自动任务过程中的「思考」→「执行」→ 打开设置后的「完成」、回到 App 后移除与监听恢复均已验证。
+- 与语音自动任务配合：后台监听时灵动岛显示「聆听」，说出指令后自动切「思考」→「执行」→「完成」，全程无需打开 App；任务执行中再说出新的指令会立即中止当前任务并开始执行新任务（见 6.6）。
+- 真机实测（iPhone 17 Pro / iOS 27.3）：主屏后台待命与聆听的紧凑/展开态、语音识别中间文本刷新、自动任务过程中的「思考」→「执行」→ 打开设置后的「完成」、展开态「停止任务」按钮（后台执行“等待20秒”时点按，任务在等待中立即停止，灵动岛显示「已停止」后回到「聆听」，App 内步骤末尾为「已请求停止任务」）、任务执行中说出新指令（后台执行“等待20秒”至第 3 步时说出“打开备忘录”，旧任务被立即中止，灵动岛切「思考」→「执行」`open_app "备忘录"` →「完成」→「聆听」，系统备忘录被打开）、回到 App 后移除与监听恢复均已验证。
 
 ## 7. 已知限制与未验证项
 
@@ -378,14 +381,14 @@ xcodebuild -project ios/MiniSkydiveIOS.xcodeproj -scheme MiniSkydiveIOS \
 
 1. **SideStore 侧载与 DDI 重挂未验证**：真机 runner 走的是 Xcode `build-for-testing` / `test-without-building` + USB 路线（已跑通）；SideStore 免费签名（含 `.xctest` 相关开放 issue #16/#19）、LocalDevVPN/Clash Mi 回环、重启后重挂 DDI 的实际成功率未验证。
 2. **后台保活长时间稳定性未验证**：`SilentAudioKeeper` 的状态机与恢复逻辑有单元测试、模拟器上真引擎可启动不崩溃，但锁屏/低电量模式/内存压力/长时间后台（数十分钟至数小时）下能否持续保活未在真机验证；被系统挂起或终止属于预期风险。
-3. **灵动岛 / 锁屏实时状态未覆盖项**：真机已验证灵动岛紧凑态（主屏 / 设置 App 前台）、展开态（主屏）、聆听/思考/执行/完成阶段切换与回到 App 后移除；**锁屏横幅样式与最小态（多活动并存时）未在真机截图确认**（锁屏截图在 iCTRL 下为黑屏），iOS 17.4–18 的表现、用户首次「允许实时活动」弹窗、后台待命超过 8 小时被系统自动清理后的表现未逐一实测。
-4. **iOS 自带语音识别细节未完全验证**：真机已验证实时持续监听（中间结果实时填入、约 1.5 s 静音断句收尾、自动续听、多句追加）、App 退到后台（主屏幕）与锁屏状态下继续识别、识别到一句后自动开始任务并跑通（用 Mac 朗读语音测试，识别文本存在误识别）；并在后台串联跑通两轮：说“打开设置”→任务执行并打开系统设置→灵动岛显示完成后自动回到聆听→在设置页前台、本 App 后台的状态下再说“打开微信”→`open_app`/`wait`/`open_url weixin://` 多步执行→微信打开→完成后再次自动回到聆听（全程未回到本 App）；系统打断（来电/耳机插拔）导致 `resume()` 失败的路径仅有单测，未在真机上实测；是否走设备端（`supportsOnDeviceRecognition`）未从日志确认，设备端不支持语言回退 Apple 服务器的路径、新设备首次授权弹窗、通话/Siri 打断与耳机插拔后的自动恢复、以及 iOS 17.4–18 上的表现未逐一实测。
+3. **灵动岛 / 锁屏实时状态未覆盖项**：真机已验证灵动岛紧凑态（主屏 / 系统设置 App 前台）、展开态（主屏 / 系统设置 App 前台）、聆听/思考/执行/完成/停止阶段切换、展开态「停止任务」按钮（运行中出现，非运行态为「点按打开」；点按后在后台直接停止任务）、任务执行中语音新指令（barge-in）切换任务与回到 App 后移除；**锁屏横幅样式与最小态（多活动并存时）未在真机截图确认**（锁屏截图在 iCTRL 下为黑屏），iOS 17.4–18 的表现、用户首次「允许实时活动」弹窗、后台待命超过 8 小时被系统自动清理后的表现未逐一实测。
+4. **iOS 自带语音识别细节未完全验证**：真机已验证实时持续监听（中间结果实时填入、约 1.5 s 静音断句收尾、自动续听、多句追加）、App 退到后台（主屏幕）与锁屏状态下继续识别、识别到一句后自动开始任务并跑通（用 Mac 朗读语音测试，识别文本存在误识别）；并在后台串联跑通两轮：说“打开设置”→任务执行并打开系统设置→灵动岛显示完成后自动回到聆听→在设置页前台、本 App 后台的状态下再说“打开微信”→`open_app`/`wait`/`open_url weixin://` 多步执行→微信打开→完成后再次自动回到聆听（全程未回到本 App）；**任务执行中语音打断当前任务（barge-in）已验证一次**：后台执行“等待20秒”至第 3 步时（系统设置 App 在前台）说“打开备忘录”，旧任务在等待中被中止（未再继续等待步骤），灵动岛切「思考」→「执行」`open_app "备忘录"` →「完成」→「聆听」，系统备忘录被打开；关闭「识别到后立即开始任务」时任务中只填入输入框、以及任务中环境音误识别触发 barge-in 的行为仅有单测；系统打断（来电/耳机插拔）导致识别失败后回到前台自动重试的路径仅有单测，未在真机上实测；是否走设备端（`supportsOnDeviceRecognition`）未从日志确认，设备端不支持语言回退 Apple 服务器的路径、新设备首次授权弹窗、通话/Siri 打断与耳机插拔后的自动恢复、以及 iOS 17.4–18 上的表现未逐一实测。
 5. **旧系统回退玻璃材质未实测**：iOS 17.4–18.x 的 `.ultraThinMaterial` 回退路径仅经过编译期与代码路径校验；模拟器/真机运行时为 iOS 27.x，实际走的是 iOS 26+ 原生 `glassEffect`。
 6. **真机已跑通范围**：配对、截图、动作执行、慢校验与一条真实任务（“Open the Settings app”，模型 `deepseek-flash`）已跑通；锁屏/解锁、多轮复杂任务、中文键盘输入等场景仅做了部分覆盖；语音识别后自动开始任务与灵动岛状态联动已真机跑通一条（后台说“打开设置”→灵动岛 聆听/思考/执行/完成 → 打开设置）。
 
 **已知限制**：
 
-- **Live Activity / 灵动岛限制**：只在 App 退到后台/锁屏时出现，回到前台即移除（前台状态以 App 内界面为准）；只展示状态，不能在灵动岛上停止任务或确认操作（点按仅回到 App）；系统关闭「实时活动」时静默不显示；活动在后台最多保留约 8 小时（系统限制）；App 被强杀时残留的活动会在下次启动 App 时清理；后台若因系统调度被挂起，灵动岛停留在最后一次状态（App 未加 `staleDate`）。
+- **Live Activity / 灵动岛限制**：只在 App 退到后台/锁屏时出现，回到前台即移除（前台状态以 App 内界面为准）；展开态可在任务运行中点「停止任务」（仅停止当前任务，不提供确认/取消等其他操作；紧凑/最小态与锁屏横幅无按钮，点按回到 App）；系统关闭「实时活动」时静默不显示；活动在后台最多保留约 8 小时（系统限制）；App 被强杀时残留的活动会在下次启动 App 时清理；后台若因系统调度被挂起，灵动岛停留在最后一次状态（App 未加 `staleDate`）。
 - **锁屏后 iCTRL 不可操作**：锁屏截图为黑、点击无效；长任务需保持解锁并设自动锁定为「永不」，操作期间用户不能同时使用手机。
 - **无多指手势/捏合/直接返回键**：iCTRL 当前无对应 RPC，这些指令会被降级忽略；批注/覆盖层指令（pen/circle/ellipse/caption/label 等）同样只记警告不执行。系统提示词已按 iOS 能力重写、不再列出这些指令；若模型仍只输出这类指令，该轮按无效输出重试，连续 3 轮则明确失败，不会误判为“已完成”。
 - **中文输入**：经 iCTRL 输入可能走屏幕键盘（拼音逐字，约 1 s/字），速度较慢。

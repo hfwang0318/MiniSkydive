@@ -8,7 +8,9 @@
 
 /* Begin PBXBuildFile section */
 		2A2A5B2D83B38C46B496984F /* MiniSkydiveWidgets.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 96E0C837AE1ED5FB3E2F8D62 /* MiniSkydiveWidgets.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		3E53040500E2FE8C3E2859DF /* StopTaskLiveActivityIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9FA0F9D6DB50FC1EAEA87E3E /* StopTaskLiveActivityIntent.swift */; };
 		61A883BD84712AD13F0C9D8B /* TaskActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 577D33A7EFD965A7C4F1BD5F /* TaskActivityAttributes.swift */; };
+		878CE770CE2A1A272CBE2618 /* StopTaskLiveActivityIntent.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9FA0F9D6DB50FC1EAEA87E3E /* StopTaskLiveActivityIntent.swift */; };
 		FA5F47F5842875B5A1E96EAC /* TaskActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 577D33A7EFD965A7C4F1BD5F /* TaskActivityAttributes.swift */; };
 /* End PBXBuildFile section */
 
@@ -48,6 +50,7 @@
 		4FB3FC41355EC1E9519EF9E7 /* MiniSkydiveIOSTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = MiniSkydiveIOSTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		577D33A7EFD965A7C4F1BD5F /* TaskActivityAttributes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TaskActivityAttributes.swift; sourceTree = "<group>"; };
 		96E0C837AE1ED5FB3E2F8D62 /* MiniSkydiveWidgets.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = MiniSkydiveWidgets.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		9FA0F9D6DB50FC1EAEA87E3E /* StopTaskLiveActivityIntent.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StopTaskLiveActivityIntent.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
@@ -84,6 +87,7 @@
 		2B4BA061959B38F59F7A9B63 /* LiveActivity */ = {
 			isa = PBXGroup;
 			children = (
+				9FA0F9D6DB50FC1EAEA87E3E /* StopTaskLiveActivityIntent.swift */,
 				577D33A7EFD965A7C4F1BD5F /* TaskActivityAttributes.swift */,
 			);
 			path = LiveActivity;
@@ -260,6 +264,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				3E53040500E2FE8C3E2859DF /* StopTaskLiveActivityIntent.swift in Sources */,
 				61A883BD84712AD13F0C9D8B /* TaskActivityAttributes.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -275,6 +280,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				878CE770CE2A1A272CBE2618 /* StopTaskLiveActivityIntent.swift in Sources */,
 				FA5F47F5842875B5A1E96EAC /* TaskActivityAttributes.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

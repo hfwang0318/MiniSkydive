@@ -29,15 +29,6 @@ final class LiveSpeechRecognizerTests: XCTestCase {
         XCTAssertFalse(recognizer.isListening)
     }
 
-    func testSuspendAndResumeAreSafeWhenNotStarted() {
-        let recognizer = LiveSpeechRecognizer()
-        recognizer.suspend()
-        XCTAssertFalse(recognizer.isListening)
-        XCTAssertFalse(recognizer.resume(), "未在监听时 resume 应返回 false")
-        recognizer.cancel()
-        XCTAssertFalse(recognizer.isListening)
-    }
-
     func testUnsupportedLocaleWhenRecognizerMissingThrowsUnavailable() async {
         let recognizer = makeRecognizer(recognizerMissing: true)
         do {

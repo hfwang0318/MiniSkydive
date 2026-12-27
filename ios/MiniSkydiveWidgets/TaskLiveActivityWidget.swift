@@ -1,11 +1,13 @@
 import ActivityKit
+import AppIntents
 import SwiftUI
 import WidgetKit
 
 /// MiniSkydive 实时状态 Live Activity：锁屏横幅 + 灵动岛（紧凑 / 展开 / 最小）。
 ///
 /// 主 App 退到后台时由 `TaskLiveActivityController` 启动，按 listening / thinking / acting 等阶段
-/// 刷新这里的图标、强调色与文案；回到 App 前台即移除。
+/// 刷新这里的图标、强调色与文案；回到 App 前台即移除。展开态在任务运行中显示「停止任务」按钮
+/// （`StopTaskLiveActivityIntent`，在 App 进程内后台执行，不切走当前 App）。
 struct TaskLiveActivityWidget: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: TaskActivityAttributes.self) { context in
@@ -132,7 +134,18 @@ private struct ExpandedFooter: View {
                 Text("第 \(state.step) 步")
                     .font(.caption2.monospacedDigit())
                     .foregroundStyle(.secondary)
-                    .padding(.trailing, 4)
+            }
+            if state.canStop {
+                // 点按直接在 App 进程内停止当前任务（LiveActivityIntent，不离开当前 App）。
+                Button(intent: StopTaskLiveActivityIntent()) {
+                    Label("停止任务", systemImage: "stop.fill")
+                        .font(.caption2.weight(.semibold))
+                        .labelStyle(.titleAndIcon)
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
+                .controlSize(.mini)
+                .tint(Color(red: 0.93, green: 0.29, blue: 0.39))
             } else {
                 Text("点按打开")
                     .font(.caption2)

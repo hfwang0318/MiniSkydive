@@ -225,9 +225,9 @@ final class AppModelLiveVoiceTests: XCTestCase {
         harness.keeper.stop()
     }
 
-    func testStartTaskSuspendsLiveListeningAndResumesAfterTaskEnds() async {
-        let llm = FakeLlm(fastResponses: ["done \"好了\"\n"])
-        let harness = AppTestHarness(settings: liveSettings(enabled: true), llm: llm)
+    func testStartTaskKeepsLiveListeningAndIgnoresPartialsDuringTask() async {
+        let llm = FakeLlm(blockingFast: true)
+        let harness = AppTestHarness(settings: liveSettings(enabled: true, autoStartTask: false), llm: llm)
         let live = harness.liveSpeech
         let model = harness.model
 
@@ -238,27 +238,160 @@ final class AppModelLiveVoiceTests: XCTestCase {
         XCTAssertEqual(model.taskInput, "打开设置")
 
         model.startTask()
+        let running = await waitUntil { llm.fastCallCount == 1 }
+        XCTAssertTrue(running)
 
-        XCTAssertEqual(live.suspendCallCount, 1, "开始任务时应暂停识别但保留麦克风会话")
-        XCTAssertEqual(live.cancelCallCount, 0, "不应彻底关闭麦克风会话（否则后台无法恢复）")
-        XCTAssertTrue(model.isLiveSuspended)
-        XCTAssertFalse(model.isLiveListening)
-        XCTAssertFalse(model.isRecordingVoice)
-        XCTAssertNil(model.statusMessage, "暂停识别不应弹错误")
+        XCTAssertTrue(model.isRunning)
+        XCTAssertTrue(model.isLiveListening, "任务运行期间保持实时监听（不关麦克风会话），用于接收新指令")
+        XCTAssertTrue(model.isRecordingVoice)
+        XCTAssertEqual(live.cancelCallCount, 0, "开始任务不应关闭麦克风会话")
+        XCTAssertEqual(live.startCallCount, 1, "全程复用同一个监听会话，不重新开麦")
+        XCTAssertEqual(model.taskInput, "", "任务开始后输入框应清空")
 
-        let finished = await waitUntil(timeout: 4) { !model.isRunning }
-        XCTAssertTrue(finished, "任务应正常结束")
-        XCTAssertEqual(model.phase, .completed(summary: "好了"))
+        // 任务执行中：中间结果不写入界面，也不覆盖任务字幕
+        live.emit(.partial("打开微信"))
+        XCTAssertEqual(model.taskInput, "", "任务执行中不把中间结果写进输入框")
+        XCTAssertFalse(model.caption.hasPrefix("正在聆听"), "任务执行中字幕不应被识别中间结果覆盖")
 
-        let resumed = await waitUntil { model.isLiveListening && live.resumeCallCount == 1 }
-        XCTAssertTrue(resumed, "任务结束后应立即恢复实时监听（复用原会话，不重新开启麦克风）")
-        XCTAssertFalse(model.isLiveSuspended)
-        XCTAssertEqual(live.startCallCount, 1, "恢复应走 resume，而不是重新 start")
-        XCTAssertTrue(model.caption.contains("正在聆听"), "实际：\(model.caption)")
+        // 关闭「识别到后立即开始任务」：新的一句只追加到输入框，不打断当前任务
+        live.emit(.final("打开微信"))
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(llm.fastCallCount, 1, "关闭自动开始时新的一句不应中止当前任务")
+        XCTAssertTrue(model.isRunning)
+        XCTAssertEqual(model.taskInput, "打开微信", "新的一句应填进输入框，等当前任务结束后手动开始")
 
-        // 恢复后事件仍走原会话回调，继续听下一句
-        live.emit(.partial("再看时间"))
-        XCTAssertEqual(model.taskInput, "再看时间")
+        model.stopTask()
+        let stopped = await waitUntil(timeout: 3) { model.phase == .stopped && !model.isRunning }
+        XCTAssertTrue(stopped, "实际阶段：\(model.phase)")
+        XCTAssertTrue(model.isLiveListening, "任务结束后继续聆听，无需重新开麦")
+        XCTAssertEqual(live.startCallCount, 1)
+        XCTAssertEqual(live.cancelCallCount, 0)
+        XCTAssertNil(model.statusMessage)
+
+        // 任务结束后下一句照常听写（任务前的旧文本不会拼回来）
+        live.emit(.partial("查看时间"))
+        XCTAssertEqual(model.taskInput, "打开微信 查看时间")
+
+        harness.keeper.stop()
+    }
+
+    // MARK: - 任务执行中收到新指令（barge-in）
+
+    func testNewVoiceInstructionDuringRunningTaskAbortsCurrentActionAndStartsNewTask() async {
+        let llm = FakeLlm(fastResponses: ["click 10 20\n", "done \"新任务完成\"\n"])
+        let executor = FakeExecutor()
+        let gate = AsyncGate()
+        executor.startGate = gate
+        let harness = AppTestHarness(settings: liveSettings(enabled: true, autoStartTask: true), llm: llm, executor: executor)
+        let live = harness.liveSpeech
+        let model = harness.model
+
+        model.ensureAutoLiveListening()
+        let started = await waitUntil { model.isLiveListening }
+        XCTAssertTrue(started)
+
+        live.emit(.final("打开设置"))
+        // 旧任务：模型给出 click 指令，执行器停在门口（动作执行中）
+        let inAction = await waitUntil(timeout: 4) { executor.startCount == 1 }
+        XCTAssertTrue(inAction, "旧任务应开始执行动作")
+        XCTAssertEqual(llm.fastCallCount, 1)
+        XCTAssertTrue(model.steps.contains { $0.kind == .user && $0.text == "打开设置" })
+        XCTAssertTrue(model.isRunning)
+
+        // 动作执行中用户说出新的指令
+        live.emit(.final("打开微信"))
+
+        // 旧任务立即被中止：在途模型请求被取消，新任务以新指令为目标开始
+        let switched = await waitUntil(timeout: 4) {
+            llm.fastCallCount == 2
+                && model.steps.contains { $0.kind == .user && $0.text == "打开微信" }
+        }
+        XCTAssertTrue(switched, "新指令应立即中止当前任务并开始新任务")
+        XCTAssertGreaterThanOrEqual(llm.cancelCount, 1, "应取消旧任务在途的模型请求")
+        XCTAssertFalse(model.steps.contains { $0.kind == .user && $0.text == "打开设置" }, "旧任务步骤应被新任务替换")
+        XCTAssertFalse(model.steps.contains { $0.kind == .action }, "旧任务的动作步骤不应残留到新任务")
+
+        let finished = await waitUntil(timeout: 4) {
+            !model.isRunning && model.phase == .completed(summary: "新任务完成")
+        }
+        XCTAssertTrue(finished, "新任务应正常完成，实际阶段：\(String(describing: model.phase))")
+
+        // 放行旧动作后，旧任务不应再产生任何步骤或事件
+        let stepsAfterNewTask = model.steps
+        gate.open()
+        try? await Task.sleep(nanoseconds: 250_000_000)
+        XCTAssertEqual(model.steps, stepsAfterNewTask, "旧任务在被中止后不应再写入步骤")
+        XCTAssertEqual(llm.fastCallCount, 2, "旧任务不应再调用模型")
+        XCTAssertTrue(model.isLiveListening, "新任务完成后继续聆听")
+
+        harness.keeper.stop()
+    }
+
+    func testNewVoiceInstructionDuringRunningTaskAppendsToInputWhenAutoStartDisabled() async {
+        // 关闭「识别到后立即开始任务」：任务执行中说到新的一句时不打断任务，只追加到任务输入框
+        let llm = FakeLlm(fastResponses: ["click 10 20\n", "done \"旧任务完成\"\n"])
+        let executor = FakeExecutor()
+        let gate = AsyncGate()
+        executor.startGate = gate
+        let harness = AppTestHarness(settings: liveSettings(enabled: true, autoStartTask: false), llm: llm, executor: executor)
+        let live = harness.liveSpeech
+        let model = harness.model
+
+        model.ensureAutoLiveListening()
+        let started = await waitUntil { model.isLiveListening }
+        XCTAssertTrue(started)
+
+        // 自动开始关闭：需手动开始任务
+        model.taskInput = "打开设置"
+        model.startTask()
+        let inAction = await waitUntil(timeout: 4) { executor.startCount == 1 }
+        XCTAssertTrue(inAction, "旧任务应开始执行动作")
+
+        live.emit(.final("打开微信"))
+        // 中间结果与收尾的新句子都不应打断任务
+        XCTAssertTrue(model.isRunning, "自动开始关闭时新指令不应中止当前任务")
+        XCTAssertEqual(llm.fastCallCount, 1, "不应为任务中的新句子发起新的模型请求")
+        let inputUpdated = await waitUntil(timeout: 2) { model.taskInput == "打开微信" }
+        XCTAssertTrue(inputUpdated, "新句子应填入任务输入框，实际：\(model.taskInput)")
+
+        live.emit(.partial("别的"))
+        XCTAssertEqual(model.taskInput, "打开微信", "任务执行中的中间结果不应改动输入框")
+
+        gate.open()
+        let finished = await waitUntil(timeout: 4) { !model.isRunning && model.phase == .completed(summary: "旧任务完成") }
+        XCTAssertTrue(finished, "旧任务应正常完成，实际阶段：\(String(describing: model.phase))")
+        XCTAssertTrue(model.isLiveListening, "任务完成后继续聆听")
+        XCTAssertEqual(model.taskInput, "打开微信", "任务完成后保留待手动开始的新指令")
+
+        harness.keeper.stop()
+    }
+
+    func testNewVoiceInstructionIgnoredByBargeInWhenManuallyPausedTaskNotRunning() async {
+        // 防御性：未在运行时（空闲）新指令仍走原有“识别到后自动开始/填入输入框”路径
+        let llm = FakeLlm(fastResponses: ["done \"好了\"\n"])
+        let harness = AppTestHarness(settings: liveSettings(enabled: true, autoStartTask: true), llm: llm)
+        let live = harness.liveSpeech
+        let model = harness.model
+
+        model.ensureAutoLiveListening()
+        let started = await waitUntil { model.isLiveListening }
+        XCTAssertTrue(started)
+        live.emit(.final("打开设置"))
+        let ran = await waitUntil(timeout: 4) { llm.fastCallCount == 1 }
+        XCTAssertTrue(ran)
+        let finished = await waitUntil(timeout: 4) { !model.isRunning && model.phase == .completed(summary: "好了") }
+        XCTAssertTrue(finished)
+        XCTAssertTrue(model.isLiveListening)
+
+        // 完成后再听下一句：仍直接开始新任务
+        live.emit(.partial("打开微信"))
+        live.emit(.final("打开微信"))
+        let second = await waitUntil(timeout: 4) {
+            llm.fastCallCount == 2 && model.steps.contains { $0.kind == .user && $0.text == "打开微信" }
+        }
+        XCTAssertTrue(second, "完成后空闲状态下的下一句应照常开始新任务")
+        let secondDone = await waitUntil(timeout: 4) { !model.isRunning }
+        XCTAssertTrue(secondDone)
 
         harness.keeper.stop()
     }
@@ -322,9 +455,8 @@ final class AppModelLiveVoiceTests: XCTestCase {
 
         live.emit(.final("打开设置"))
 
-        XCTAssertEqual(live.suspendCallCount, 1, "识别完成后应暂停识别（保留麦克风会话）以开始任务")
-        XCTAssertEqual(live.cancelCallCount, 0)
-        XCTAssertTrue(model.isLiveSuspended)
+        XCTAssertEqual(live.cancelCallCount, 0, "开始任务不应关闭麦克风会话")
+        XCTAssertTrue(model.isLiveListening, "任务运行期间保持监听（用于接收新指令）")
         XCTAssertEqual(model.taskInput, "", "任务开始后输入框应清空")
         let ran = await waitUntil(timeout: 4) {
             llm.fastCallCount == 1 && model.steps.contains { $0.kind == .user && $0.text == "打开设置" }
@@ -332,9 +464,9 @@ final class AppModelLiveVoiceTests: XCTestCase {
         XCTAssertTrue(ran, "应把识别到的文本作为任务目标立即开始任务")
         let finished = await waitUntil(timeout: 4) { !model.isRunning && model.phase == .completed(summary: "好了") }
         XCTAssertTrue(finished, "实际阶段：\(String(describing: model.phase))")
-        let resumed = await waitUntil { model.isLiveListening && live.resumeCallCount == 1 }
-        XCTAssertTrue(resumed, "任务结束后应继续监听下一句")
-        XCTAssertEqual(live.startCallCount, 1, "恢复识别复用原会话，不重新开启麦克风")
+        XCTAssertTrue(model.isLiveListening, "任务结束后继续监听下一句")
+        XCTAssertEqual(live.startCallCount, 1, "全程复用同一个监听会话，不重新开启麦克风")
+        XCTAssertEqual(live.cancelCallCount, 0)
 
         harness.keeper.stop()
     }
@@ -427,22 +559,17 @@ final class AppModelLiveVoiceTests: XCTestCase {
         XCTAssertTrue(ran, "后台监听识别到指令后也应立即开始任务")
         let finished = await waitUntil(timeout: 4) { !model.isRunning && model.phase == .completed(summary: "好了") }
         XCTAssertTrue(finished, "实际阶段：\(String(describing: model.phase))")
-        // 任务期间只是暂停识别（suspend）、音频会话保持活跃：任务结束回到聆听时只需 resume，
-        // 不需要在后台新开麦克风会话（iOS 不允许，会报 CoreAudio 2003329396），也不应弹错误。
-        let resumedInBackground = await waitUntil { model.isLiveListening && live.resumeCallCount == 1 }
-        XCTAssertTrue(resumedInBackground, "后台任务结束后应立即恢复聆听（resume 原会话）")
-        XCTAssertFalse(model.isLiveSuspended)
-        XCTAssertEqual(live.suspendCallCount, 1)
+        // 任务期间保持监听、不关闭也不新开麦克风会话（iOS 不允许后台新开），完成后直接继续听下一句
+        XCTAssertTrue(model.isLiveListening, "后台任务结束后应继续聆听")
         XCTAssertEqual(live.cancelCallCount, 0, "任务期间不应关闭麦克风会话")
-        XCTAssertEqual(live.startCallCount, 1, "后台不应尝试新开麦克风（startLiveListening）")
-        XCTAssertNil(model.statusMessage, "后台恢复聆听不应出现启动失败错误")
+        XCTAssertEqual(live.startCallCount, 1, "后台不应尝试新开麦克风")
+        XCTAssertNil(model.statusMessage, "后台继续聆听不应出现启动失败错误")
 
         // 回到前台后继续监听，不重复启动
         model.onScenePhaseChange(.active)
         try? await Task.sleep(nanoseconds: 80_000_000)
         XCTAssertTrue(model.isLiveListening)
         XCTAssertEqual(live.startCallCount, 1)
-        XCTAssertEqual(live.resumeCallCount, 1)
 
         harness.keeper.stop()
     }

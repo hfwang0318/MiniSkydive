@@ -52,9 +52,6 @@ final class AppModel {
     @ObservationIgnored private var isAppBackgrounded = false
     /// 当前任务目标（开始任务时写入，用于灵动岛/锁屏展示；清空会话时重置）。
     @ObservationIgnored private var currentGoal = ""
-    /// 任务执行期间暂停了实时识别但保留麦克风会话（`LiveSpeechRecognizing.suspend()`）：
-    /// 任务结束后可直接 `resume()` 继续监听，App 在后台也能恢复（不必新开麦克风）。
-    private(set) var isLiveSuspended = false
     /// 灵动岛在任务终态（已完成/失败/已停止）停留到该时间点后再切回聆听，给用户结果反馈。
     @ObservationIgnored private var liveActivityHoldUntil: Date?
     @ObservationIgnored private var liveActivityHoldTask: Task<Void, Never>?
@@ -114,6 +111,19 @@ final class AppModel {
         let loaded = container.settingsStore.load()
         self.settings = loaded
         container.settingsBox.value = loaded
+
+        // 灵动岛「停止任务」按钮：LiveActivityIntent 在 App 进程内执行，经共享信号桥通知到这里。
+        NotificationCenter.default.addObserver(
+            forName: LiveActivityStopSignal.notificationName,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleLiveActivityStopRequest()
+            }
+        }
+        // App 启动/重建时清掉遗留的停止信号（此刻没有在跑的任务，直接丢弃）。
+        _ = LiveActivityStopSignal.consumePendingStop()
     }
 
     // MARK: - 计算属性
@@ -226,7 +236,9 @@ final class AppModel {
         let stepNumber = activityStepNumber
         if isRunning {
             if caption == "正在停止…" {
-                return LiveActivityStatus(phase: .thinking, headline: "正在停止…", detail: goal, goal: goal, step: stepNumber)
+                return LiveActivityStatus(
+                    phase: .thinking, headline: "正在停止…", detail: goal, goal: goal, step: stepNumber, canStop: true
+                )
             }
             if case .reflecting = phase {
                 return LiveActivityStatus(
@@ -234,13 +246,18 @@ final class AppModel {
                     headline: "正在验证结果…",
                     detail: caption.isEmpty ? goal : caption,
                     goal: goal,
-                    step: stepNumber
+                    step: stepNumber,
+                    canStop: true
                 )
             }
             if let action = pendingActionText {
-                return LiveActivityStatus(phase: .acting, headline: "正在执行动作", detail: action, goal: goal, step: stepNumber)
+                return LiveActivityStatus(
+                    phase: .acting, headline: "正在执行动作", detail: action, goal: goal, step: stepNumber, canStop: true
+                )
             }
-            return LiveActivityStatus(phase: .thinking, headline: "正在思考…", detail: goal, goal: goal, step: stepNumber)
+            return LiveActivityStatus(
+                phase: .thinking, headline: "正在思考…", detail: goal, goal: goal, step: stepNumber, canStop: true
+            )
         }
 
         // 终态先短暂停留（liveActivityHoldUntil 内），让灵动岛显示「完成/失败/已停止」再切回聆听；
@@ -323,7 +340,8 @@ final class AppModel {
         return last.step + 1
     }
 
-    /// 实时监听字幕里「正在聆听：xxx」的识别文本；非聆听字幕原样返回（如「已识别：xxx」）。
+    /// 实时监听字幕里可展示给灵动岛的识别文本：
+    /// 「正在聆听：xxx」取 xxx，「已识别：xxx」原样返回；任务摘要等非语音字幕返回空串（回落到输入框/提示文案）。
     private static func listeningPreviewText(from caption: String) -> String {
         let prefix = "正在聆听："
         if caption.hasPrefix(prefix) {
@@ -332,7 +350,10 @@ final class AppModel {
         if caption.hasPrefix("正在聆听") {
             return ""
         }
-        return caption.trimmingCharacters(in: .whitespacesAndNewlines)
+        if caption.hasPrefix("已识别：") {
+            return caption.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return ""
     }
 
     /// 后台状态变化时刷新灵动岛/锁屏内容；当前没有活动时不做任何事（不在前台擅自开启）。
@@ -448,9 +469,13 @@ final class AppModel {
             setStatusMessage("正在识别语音，请稍候再开始任务", style: .warning)
             return
         }
-        // 实时监听中开始任务：只暂停识别、保留麦克风会话（不再 teardown），
-        // 任务结束后（即使 App 在后台）可立刻 resume 继续听下一轮指示。
-        if !suspendLiveListeningForTask() {
+        // 实时监听中开始任务：保持识别继续运行（不关麦克风会话、也不新开）：
+        // 任务期间只静默识别——中间结果不写入界面，新收尾的一句作为新指令中止当前任务（barge-in，
+        // 见 handleLiveSpeechEvent）；任务结束后（即使 App 在后台）无需重新开麦即可继续听下一轮。
+        if isLiveListening, isRecordingVoice, isLiveVoiceMode, settings.asr.enabled, !liveAutoPaused {
+            liveBaseInput = ""
+            liveCommittedText = ""
+        } else {
             cancelRecordingIfNeeded()
         }
         clearLiveActivityTerminalHold()
@@ -469,7 +494,9 @@ final class AppModel {
         taskInput = ""
         appendStep(StepLogEntry(step: 0, kind: .user, text: goal))
 
-        if settings.keepAliveEnabled {
+        if isLiveListening || isRecordingVoice {
+            // 实时监听/录音占用音频会话并负责后台存活，不启动静音保活（避免切走音频会话）。
+        } else if settings.keepAliveEnabled {
             ensureKeepAlive()
         } else if audioKeeper.isRunning {
             audioKeeper.stop()
@@ -537,54 +564,31 @@ final class AppModel {
         ensureAutoLiveListening()
     }
 
-    /// 实时监听中开始任务时暂停识别（保留麦克风会话与音频引擎），返回是否已进入暂停。
-    /// 手动暂停监听、识别中/收尾中或非实时模式时返回 `false`，由 callers 走原有取消逻辑。
-    @discardableResult
-    private func suspendLiveListeningForTask() -> Bool {
-        guard isLiveListening, isRecordingVoice, isLiveVoiceMode, settings.asr.enabled, !liveAutoPaused else {
-            return false
-        }
-        liveSpeech.suspend()
-        isLiveSuspended = true
-        isRecordingVoice = false
-        isLiveListening = false
-        liveBaseInput = ""
-        liveCommittedText = ""
-        if caption.hasPrefix("正在聆听") || caption.hasPrefix("正在结束语音") {
-            caption = ""
-        }
-        // 注意：不重置 liveSessionID（识别器保留原回调闭包，resume 后事件仍走原会话）；
-        // 也不恢复静音保活（音频会话仍由识别器持有，任务期间不需要 SilentAudioKeeper）。
-        return true
+    /// 处理灵动岛「停止任务」按钮请求：仅在任务运行中生效。
+    /// 同一进程里可能存在多个 `AppModel`（例如单测宿主），未在跑任务的实例不消费信号，留给真正在跑任务的实例。
+    private func handleLiveActivityStopRequest() {
+        guard isRunning else { return }
+        guard LiveActivityStopSignal.consumePendingStop() else { return }
+        stopTask()
     }
 
-    /// 恢复被任务暂停的实时识别（音频会话仍存活，前台/后台都可直接续听，不必新开麦克风）。
-    private func resumeSuspendedLiveListening() {
-        guard isLiveSuspended, !isRunning, !isVoiceBusy else { return }
-        guard settings.asr.enabled, isLiveVoiceMode, !liveAutoPaused else {
-            cancelLiveListening(revertPartial: false)
-            return
-        }
-        if liveSpeech.resume() {
-            isLiveSuspended = false
-            isRecordingVoice = true
-            isLiveListening = true
+    /// 任务执行期间实时监听识别到新的一句（barge-in）：
+    /// - 开启「识别到后立即开始任务」（默认）时：立即中止当前任务（停止旧循环、取消在途模型请求，
+    ///   旧任务后续事件全部丢弃），以新文本为目标开始新任务；
+    /// - 关闭时：只把新文本追加到任务输入框，等当前任务结束后手动开始。
+    private func handleLiveInstructionWhileRunning(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if settings.asr.autoStartTask && !isTranscribing && !isStartingRecording {
+            liveBaseInput = ""
+            liveCommittedText = ""
+            taskInput = trimmed
+            statusMessage = nil
+            startTask()
+        } else {
+            appendTranscriptToInput(trimmed)
             liveBaseInput = taskInput.trimmingCharacters(in: .whitespacesAndNewlines)
             liveCommittedText = ""
-            caption = "正在聆听，随时说话（点麦克风暂停）…"
-            syncLiveActivity()
-        } else {
-            // 会话已失效（例如任务期间被来电/系统打断）：清理后按前后台规则重新开始
-            liveSpeech.cancel()
-            isLiveSuspended = false
-            liveSessionID = UUID()
-            isRecordingVoice = false
-            isLiveListening = false
-            restoreKeepAliveAfterRecording()
-            syncLiveActivity()
-            if !isAppBackgrounded {
-                ensureAutoLiveListening()
-            }
         }
     }
 
@@ -623,11 +627,6 @@ final class AppModel {
     func ensureAutoLiveListening() {
         guard settings.asr.enabled, isLiveVoiceMode, !liveAutoPaused else { return }
         guard !isRunning, !isVoiceBusy else { return }
-        if isLiveSuspended {
-            // 音频会话仍存活：任务结束后（即使 App 在后台）直接恢复识别，无需新开麦克风。
-            resumeSuspendedLiveListening()
-            return
-        }
         guard !isAppBackgrounded else { return }
         Task { [weak self] in
             await self?.startLiveListening(auto: true)
@@ -709,12 +708,20 @@ final class AppModel {
         switch event {
         case .partial(let text):
             guard isLiveListening else { return }
+            // 任务执行中：识别保持运行但不把中间结果写进界面/灵动岛（避免打断任务字幕）；
+            // 识别收尾的那一句（final）才作为新指令处理。
+            if isRunning { return }
             // 用户继续说话了：立即结束「已完成」保持，灵动岛切回聆听并显示实时文本
             if liveActivityHoldUntil != nil { clearLiveActivityTerminalHold() }
             taskInput = Self.joinVoiceParts([liveBaseInput, liveCommittedText, text])
             caption = "正在聆听：\(text)"
         case .final(let text):
             guard isLiveListening else { return }
+            if isRunning {
+                // barge-in：任务执行中识别到新的一句 → 中止当前动作并开始新任务（或只填入输入框）
+                handleLiveInstructionWhileRunning(text)
+                return
+            }
             if liveActivityHoldUntil != nil { clearLiveActivityTerminalHold() }
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty {
@@ -734,37 +741,20 @@ final class AppModel {
                 }
             }
         case .failed(let message):
-            guard isLiveListening || isStartingRecording || isLiveSuspended else { return }
+            guard isLiveListening || isStartingRecording else { return }
             liveAutoPaused = true
             resetLiveListeningState(revertPartial: false)
             setStatusMessage("语音识别失败：\(message)", style: .error)
         case .ended:
-            guard isLiveListening || isStartingRecording || isLiveSuspended else { return }
+            guard isLiveListening || isStartingRecording else { return }
             resetLiveListeningState(revertPartial: false)
         }
     }
 
-    /// 取消实时监听（不等待收尾结果）；被任务暂停（suspended）的识别也一并彻底结束。
+    /// 取消实时监听（不等待收尾结果）。
     private func cancelLiveListening(revertPartial: Bool) {
-        let wasSuspended = isLiveSuspended
         let wasActive = isLiveListening || isRecordingVoice || isStartingRecording
         liveSpeech.cancel()
-        if wasSuspended {
-            isLiveSuspended = false
-            liveSessionID = UUID()
-            liveBaseInput = ""
-            liveCommittedText = ""
-            isStartingRecording = false
-            isRecordingVoice = false
-            isLiveListening = false
-            isTranscribing = false
-            if caption.hasPrefix("正在聆听") || caption.hasPrefix("正在结束语音") {
-                caption = ""
-            }
-            restoreKeepAliveAfterRecording()
-            syncLiveActivity()
-            return
-        }
         guard wasActive else {
             liveSessionID = UUID()
             return
@@ -779,7 +769,6 @@ final class AppModel {
         }
         liveBaseInput = ""
         liveCommittedText = ""
-        isLiveSuspended = false
         isStartingRecording = false
         isRecordingVoice = false
         isLiveListening = false
@@ -868,7 +857,7 @@ final class AppModel {
 
     /// 取消正在进行的录音 / 实时监听（清空会话或开始任务时调用），并恢复保活。
     func cancelRecordingIfNeeded() {
-        if isLiveListening || isLiveSuspended || (isStartingRecording && isLiveVoiceMode) {
+        if isLiveListening || (isStartingRecording && isLiveVoiceMode) {
             cancelLiveListening(revertPartial: true)
             return
         }
@@ -890,7 +879,7 @@ final class AppModel {
     }
 
     private func restoreKeepAliveAfterRecording() {
-        guard resumeKeepAliveAfterRecording, !isLiveSuspended else { return }
+        guard resumeKeepAliveAfterRecording else { return }
         resumeKeepAliveAfterRecording = false
         if settings.keepAliveEnabled, !audioKeeper.isRunning, !isVoiceBusy {
             audioKeeper.start()
@@ -932,7 +921,7 @@ final class AppModel {
         }
         if settings.asr.enabled && isLiveVoiceMode {
             ensureAutoLiveListening()
-        } else if isLiveListening || isLiveSuspended || isRecordingVoice || (isStartingRecording && isLiveVoiceMode) {
+        } else if isLiveListening || isRecordingVoice || (isStartingRecording && isLiveVoiceMode) {
             cancelLiveListening(revertPartial: false)
             applyKeepAliveSetting()
         }
@@ -971,7 +960,7 @@ final class AppModel {
             }
             // 实时监听依赖 UIBackgroundModes: audio + 活跃的录音音频会话在后台继续识别，
             // 这里不取消已有监听；若未在监听（例如用户手动暂停或云端模式），则按开关启动静音保活。
-            if isLiveListening || isLiveSuspended || (isStartingRecording && isLiveVoiceMode) {
+            if isLiveListening || (isStartingRecording && isLiveVoiceMode) {
                 return
             }
             if settings.keepAliveEnabled, !audioKeeper.isRunning, !isVoiceBusy {
@@ -989,15 +978,14 @@ final class AppModel {
     // MARK: - 事件处理（内部）
 
     private func ensureKeepAlive() {
-        // 任务期间实时识别仅暂停、音频会话仍活跃：无需静音保活（也不能切走音频会话分类）。
-        guard settings.keepAliveEnabled, !isLiveSuspended else { return }
+        // 实时监听/录音占用音频会话并负责后台存活：不启动静音保活（避免切走音频会话分类）。
+        guard settings.keepAliveEnabled, !isLiveListening, !isRecordingVoice else { return }
         if !audioKeeper.isRunning {
             audioKeeper.start()
         }
     }
 
     private func applyKeepAliveSetting() {
-        guard !isLiveSuspended else { return }
         if settings.keepAliveEnabled {
             // 录音期间音频会话归录音器所有，结束后由 restoreKeepAliveAfterRecording 恢复。
             if !audioKeeper.isRunning, !isRecordingVoice, !isStartingRecording {

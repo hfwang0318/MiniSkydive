@@ -347,13 +347,30 @@ final class FakeScreenshotSource: ScreenshotSource, @unchecked Sendable {
 final class FakeExecutor: AutomationExecutor, @unchecked Sendable {
     private let lock = NSLock()
     private var _executed: [ActionCommand] = []
+    private var _startCount = 0
+    private var _startGate: AsyncGate?
     private let error: Error?
 
     init(error: Error? = nil) {
         self.error = error
     }
 
+    /// 设置后，动作开始执行时会停在门口等闸门打开（用于模拟“动作执行中”）。
+    var startGate: AsyncGate? {
+        get { lock.lock(); defer { lock.unlock() }; return _startGate }
+        set { lock.lock(); _startGate = newValue; lock.unlock() }
+    }
+
+    var startCount: Int {
+        lock.lock(); defer { lock.unlock() }; return _startCount
+    }
+
     func execute(_ command: ActionCommand, snapshot: ScreenSnapshot?) async throws -> ActionOutcome {
+        lock.lock()
+        _startCount += 1
+        let gate = _startGate
+        lock.unlock()
+        if let gate { await gate.wait() }
         if let error { throw error }
         lock.lock()
         _executed.append(command)
@@ -418,16 +435,11 @@ final class FakeASRService: ASRService, @unchecked Sendable {
 @MainActor
 final class FakeLiveSpeechRecognizer: LiveSpeechRecognizing {
     private(set) var isListening: Bool = false
-    private(set) var isSuspended: Bool = false
     var startError: Error?
     var startGate: AsyncGate?
     private(set) var startCallCount = 0
     private(set) var finishCallCount = 0
     private(set) var cancelCallCount = 0
-    private(set) var suspendCallCount = 0
-    private(set) var resumeCallCount = 0
-    /// `resume()` 的返回值：置为 false 模拟音频会话在任务期间失效（如被来电打断）。
-    var resumeResult: Bool = true
     private(set) var lastLanguage: String?
     private var onEvent: (@MainActor (LiveSpeechEvent) -> Void)?
 
@@ -440,7 +452,6 @@ final class FakeLiveSpeechRecognizer: LiveSpeechRecognizing {
         if let startError { throw startError }
         self.onEvent = onEvent
         isListening = true
-        isSuspended = false
     }
 
     func finish() {
@@ -450,23 +461,7 @@ final class FakeLiveSpeechRecognizer: LiveSpeechRecognizing {
     func cancel() {
         cancelCallCount += 1
         isListening = false
-        isSuspended = false
         onEvent = nil
-    }
-
-    func suspend() {
-        suspendCallCount += 1
-        isListening = false
-        isSuspended = true
-    }
-
-    @discardableResult
-    func resume() -> Bool {
-        resumeCallCount += 1
-        guard isSuspended, resumeResult else { return false }
-        isSuspended = false
-        isListening = true
-        return true
     }
 
     /// 测试驱动：模拟识别器回调事件。

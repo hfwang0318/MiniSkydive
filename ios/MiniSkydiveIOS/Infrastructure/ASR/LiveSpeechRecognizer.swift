@@ -11,8 +11,8 @@ import Speech
 /// - **自动恢复**：处理音频中断（来电 / Siri）与路由变化（耳机插拔等）后的重新采集。
 /// - **时长上限**：`SFSpeechRecognizer` 单次请求约 1 分钟上限，达到 `maxUtteranceDuration`（默认 50s）后
 ///   自动收尾当前句并续听下一句。
-/// - **任务期间暂停/恢复**：`suspend()` 只停止识别、保留音频引擎与已激活的音频会话（音频丢弃），
-///   任务结束后 `resume()` 直接续听——App 在后台时 iOS 不允许新开麦克风会话，靠这种方式无缝接续下一轮。
+/// - **任务期间持续监听**：任务运行时不停止识别，AppModel 忽略中间结果，新收尾的一句作为新指令
+///   中止当前任务（barge-in）——这样任务在后台跑完也能继续听下一轮，无需重新开启麦克风会话。
 @MainActor
 final class LiveSpeechRecognizer: LiveSpeechRecognizing {
     typealias RecognizerFactory = (Locale) -> SFSpeechRecognizer?
@@ -38,8 +38,6 @@ final class LiveSpeechRecognizer: LiveSpeechRecognizing {
     private var isActive = false
     private var isStopping = false
     private var isSessionEnded = false
-    /// 任务执行期间暂停识别但保留音频引擎/会话（见 `suspend()` / `resume()`）。
-    private var isSuspended = false
     private var utteranceOpen = false
     private var utteranceEnding = false
     private var utteranceGeneration = 0
@@ -51,7 +49,7 @@ final class LiveSpeechRecognizer: LiveSpeechRecognizing {
     private var restartTask: Task<Void, Never>?
     private var silenceTask: Task<Void, Never>?
 
-    var isListening: Bool { isActive && !isStopping && !isSessionEnded && !isSuspended }
+    var isListening: Bool { isActive && !isStopping && !isSessionEnded }
 
     init(maxUtteranceDuration: TimeInterval = 50,
          finalizeGrace: TimeInterval = 0.9,
@@ -111,7 +109,6 @@ final class LiveSpeechRecognizer: LiveSpeechRecognizing {
         isActive = true
         isStopping = false
         isSessionEnded = false
-        isSuspended = false
         utteranceOpen = false
         utteranceEnding = false
         utteranceText = ""
@@ -136,7 +133,7 @@ final class LiveSpeechRecognizer: LiveSpeechRecognizing {
         isStopping = true
         restartTask?.cancel()
         restartTask = nil
-        if isSuspended || !utteranceOpen {
+        if !utteranceOpen {
             // 两句之间的空档：当前没有在识别的话，直接结束
             endSession()
             return
@@ -148,44 +145,10 @@ final class LiveSpeechRecognizer: LiveSpeechRecognizing {
         silentReset()
     }
 
-    /// 暂停识别但保留音频引擎与音频会话（任务执行期间调用）：
-    /// 丢弃当前未收尾的识别请求并停止产出事件，tap 继续运行（音频被丢弃），会话保持活跃；
-    /// 这样任务结束调用 `resume()` 时不必在后台重新激活麦克风（iOS 不允许后台新开会话）。
-    func suspend() {
-        guard isActive, !isSessionEnded, !isStopping, !isSuspended else { return }
-        isSuspended = true
-        restartTask?.cancel()
-        restartTask = nil
-        maxUtteranceTask?.cancel()
-        maxUtteranceTask = nil
-        finalizeTask?.cancel()
-        finalizeTask = nil
-        utteranceGeneration += 1
-        utteranceOpen = false
-        utteranceEnding = false
-        utteranceText = ""
-        requestBox.endCurrentRequest()
-        currentTask?.cancel()
-        currentTask = nil
-    }
-
-    @discardableResult
-    func resume() -> Bool {
-        guard isActive, !isSessionEnded, !isStopping, isSuspended else { return false }
-        isSuspended = false
-        if let engine = audioEngine, engine.isRunning, tapInstalled {
-            beginUtterance()
-            return utteranceOpen
-        }
-        // 暂停期间音频引擎可能因中断/路由变化被停掉：走恢复流程重建采集并开始识别。
-        recoverAudioCapture()
-        return isActive && !isSessionEnded && utteranceOpen
-    }
-
     // MARK: - Utterance lifecycle
 
     private func beginUtterance() {
-        guard isActive, !isStopping, !isSessionEnded, !isSuspended, let recognizer else { return }
+        guard isActive, !isStopping, !isSessionEnded, let recognizer else { return }
         utteranceGeneration += 1
         let generation = utteranceGeneration
         utteranceOpen = true
@@ -356,7 +319,6 @@ final class LiveSpeechRecognizer: LiveSpeechRecognizing {
         isActive = false
         isStopping = true
         isSessionEnded = true
-        isSuspended = false
         onEvent = nil
         teardown()
         isStopping = false
@@ -364,7 +326,6 @@ final class LiveSpeechRecognizer: LiveSpeechRecognizing {
     }
 
     private func teardown() {
-        isSuspended = false
         maxUtteranceTask?.cancel()
         maxUtteranceTask = nil
         finalizeTask?.cancel()
@@ -426,7 +387,7 @@ final class LiveSpeechRecognizer: LiveSpeechRecognizing {
     }
 
     private func checkSilence() {
-        guard isActive, !isSessionEnded, !isStopping, !isSuspended, utteranceOpen, !utteranceEnding else { return }
+        guard isActive, !isSessionEnded, !isStopping, utteranceOpen, !utteranceEnding else { return }
         guard let info = requestBox.silenceSinceLastSpeech(), info.detectedSpeech else { return }
         if info.silence >= silenceTimeout {
             endCurrentUtterance(restartNext: true)
@@ -533,10 +494,7 @@ final class LiveSpeechRecognizer: LiveSpeechRecognizing {
             failSession(ASRError.unavailable("无法恢复麦克风：\(error.localizedDescription)").localizedDescription)
             return
         }
-        // 任务期间暂停识别（suspend）时只恢复音频采集，不开始识别；等任务结束 resume() 再续听。
-        if !isSuspended {
-            beginUtterance()
-        }
+        beginUtterance()
     }
 
     // MARK: - Permissions & request
@@ -594,7 +552,7 @@ private final class BufferRequestBox: @unchecked Sendable {
 
     func append(_ buffer: AVAudioPCMBuffer) {
         lock.lock()
-        // 暂停识别（suspend）期间没有活动请求：直接丢弃音频，不做能量计算。
+        // 两句之间的空档（没有活动识别请求）直接丢弃音频，不做能量计算。
         guard let request else {
             lock.unlock()
             return

@@ -28,6 +28,8 @@ struct LiveActivityStatus: Equatable, Sendable {
     var goal: String
     /// 当前步骤序号（从 1 开始；0 表示尚无步骤）。
     var step: Int
+    /// 是否有可停止的任务在运行（灵动岛展开态据此显示「停止任务」按钮）。
+    var canStop: Bool = false
 }
 
 /// 灵动岛 / 锁屏实时状态控制器抽象。
