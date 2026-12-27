@@ -147,26 +147,33 @@ public enum LiquidGlassDesign {
     )
     /// Top-edge highlight fades to clear at the bottom.
     public static let highlightBottom = NSColor.clear
-    /// Tint for compact floating companion surfaces: lifts dark-appearance system glass so the
-    /// capsule stays airy over bright windows while preserving legibility.
+    /// Tint for compact floating companion surfaces.
     public static let floatingTint = adaptive(
-        light: NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.20),
-        dark: NSColor(srgbRed: 0.96, green: 0.98, blue: 1.0, alpha: 0.22)
+        light: NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: 0.22),
+        dark: NSColor(srgbRed: 0.06, green: 0.09, blue: 0.14, alpha: 0.42)
+    )
+    /// Legibility scrim layered above the system glass (below content). macOS 26 `.regular`
+    /// glass in dark appearance samples bright backdrops and turns too light for white text, and
+    /// `Glass.tint` does not darken it enough; a translucent scrim keeps contrast on white windows
+    /// while the specular sheen/rim preserve the glass look.
+    public static let glassScrim = adaptive(
+        light: NSColor.white.withAlphaComponent(0.30),
+        dark: NSColor.black.withAlphaComponent(0.42)
     )
     /// Liquid Glass specular sheen: top-leading highlight fading through the body to a soft
     /// bottom reflection. Layered by the SwiftUI glass modifiers on macOS 26+ so surfaces read
     /// as curved glass instead of flat translucent blur.
     public static let specularSheenTop = adaptive(
-        light: NSColor.white.withAlphaComponent(0.42),
-        dark: NSColor.white.withAlphaComponent(0.34)
+        light: NSColor.white.withAlphaComponent(0.38),
+        dark: NSColor.white.withAlphaComponent(0.18)
     )
     public static let specularSheenMid = adaptive(
         light: NSColor.white.withAlphaComponent(0.10),
-        dark: NSColor.white.withAlphaComponent(0.06)
+        dark: NSColor.white.withAlphaComponent(0.04)
     )
     public static let specularSheenBottom = adaptive(
         light: NSColor.white.withAlphaComponent(0.14),
-        dark: NSColor.white.withAlphaComponent(0.10)
+        dark: NSColor.white.withAlphaComponent(0.06)
     )
     /// Bright glass rim gradient stops (top → mid → low → bottom).
     public static let specularRimTop = adaptive(
@@ -243,13 +250,13 @@ public enum LiquidGlassDesign {
     // MARK: Brand accents (light/dark adaptive)
 
     public enum Accent {
-        public static let indigo = adaptive(0x4F46E5, 0x6366F1)
-        public static let indigoHi = adaptive(0x6366F1, 0x818CF8)
+        public static let indigo = adaptive(0x4F46E5, 0x818CF8)
+        public static let indigoHi = adaptive(0x6366F1, 0x93C5FD)
         public static let sky = adaptive(0x06B6D4, 0x22D3EE)
-        public static let emerald = adaptive(0x059669, 0x10B981)
-        public static let amber = adaptive(0xD97706, 0xF59E0B)
+        public static let emerald = adaptive(0x059669, 0x34D399)
+        public static let amber = adaptive(0xD97706, 0xFBBF24)
         public static let rose = adaptive(0xE11D48, 0xFB7185)
-        public static let purple = adaptive(0x7C3AED, 0xA855F7)
+        public static let purple = adaptive(0x7C3AED, 0xC084FC)
 
         static func adaptive(_ lightHex: UInt32, _ darkHex: UInt32) -> NSColor {
             LiquidGlassDesign.adaptive(

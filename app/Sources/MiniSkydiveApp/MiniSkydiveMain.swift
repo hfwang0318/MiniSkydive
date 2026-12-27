@@ -31,6 +31,8 @@ final class FloatingBarPanel: NSPanel {
 /// pointer hover even while another application is active.
 final class HoverTrackingHostingView<Content: View>: NSHostingView<Content> {
     var onHoverChange: ((Bool) -> Void)?
+    /// Optional hit test in view coordinates; defaults to the full view bounds.
+    var hoverHitTest: ((CGPoint, CGRect) -> Bool)?
     private var hoverTrackingArea: NSTrackingArea?
 
     override func updateTrackingAreas() {
@@ -72,7 +74,8 @@ final class HoverTrackingHostingView<Content: View>: NSHostingView<Content> {
             return
         }
         let point = convert(window.mouseLocationOutsideOfEventStream, from: nil)
-        onHoverChange?(bounds.contains(point))
+        let inside = hoverHitTest?(point, bounds) ?? bounds.contains(point)
+        onHoverChange?(inside)
     }
 }
 
@@ -85,6 +88,7 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
     private var floatingPanel: FloatingBarPanel?
     private weak var hoverHost: HoverTrackingHostingView<FloatingCompanionView>?
     private var lastExpandedPanelSize: CGSize?
+    private var lastMeasuredContentSize: CGSize?
     private var collapseShrinkWork: DispatchWorkItem?
     private var settingsWindow: NSWindow?
     private var historyWindow: NSWindow?
@@ -306,6 +310,21 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
         hostView.onHoverChange = { [weak self] hovering in
             self?.barPresentation.setHovering(hovering)
         }
+        hostView.hoverHitTest = { [weak self] point, bounds in
+            guard let self else { return bounds.contains(point) }
+            if self.barPresentation.isExpanded {
+                return bounds.contains(point)
+            }
+            // Collapsed: only the capsule itself expands the bar, even when a reply card makes
+            // the transparent window wider/taller above it.
+            let capsuleRect = CGRect(
+                x: (bounds.width - FloatingCompanionLayout.collapsedWidth) / 2,
+                y: bounds.height - FloatingCompanionLayout.collapsedHeight,
+                width: FloatingCompanionLayout.collapsedWidth,
+                height: FloatingCompanionLayout.capsuleHeight
+            )
+            return capsuleRect.contains(point)
+        }
         hostView.frame = NSRect(origin: .zero, size: rect.size)
         hostView.autoresizingMask = [.width, .height]
         hostView.wantsLayer = true
@@ -356,6 +375,7 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
         } else {
             collapseShrinkWork?.cancel()
             collapseShrinkWork = nil
+            lastMeasuredContentSize = nil
             guard panel.isVisible else { return }
             if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
                 shrinkFloatingPanelToCollapsed()
@@ -376,7 +396,8 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
 
     private func shrinkFloatingPanelToCollapsed() {
         guard let panel = floatingPanel, !barPresentation.isExpanded else { return }
-        let targetFrame = FloatingCompanionLayout.panelFrame(current: panel.frame, contentSize: collapsedContentSize)
+        let size = lastMeasuredContentSize ?? collapsedContentSize
+        let targetFrame = FloatingCompanionLayout.panelFrame(current: panel.frame, contentSize: size)
         if !framesApproximatelyEqual(panel.frame, targetFrame) {
             panel.setFrame(targetFrame, display: true)
         }
@@ -386,14 +407,12 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
     /// at the bottom edge and horizontal center. The capsule <-> bar morph animation itself is
     /// handled natively by SwiftUI Liquid Glass (`GlassEffectContainer` + `glassEffect`).
     private func resizeFloatingPanel(toContentSize contentSize: CGSize) {
-        guard let panel = floatingPanel else { return }
-        // While the capsule <-> bar spring runs, SwiftUI reports interpolated layout sizes
-        // (widths between 148 and 596). The transparent window must stay at its settled size so
-        // the native glass morph is never clipped or squeezed mid-flight.
-        let expectedWidth: CGFloat = barPresentation.isExpanded
-            ? FloatingCompanionLayout.expandedWidth
-            : FloatingCompanionLayout.collapsedWidth
-        guard abs(contentSize.width - expectedWidth) < 1 else { return }
+        let width = contentSize.width
+        let isKnownWidth = abs(width - FloatingCompanionLayout.collapsedWidth) < 1
+            || abs(width - FloatingCompanionLayout.expandedWidth) < 1
+        guard isKnownWidth else { return }
+        lastMeasuredContentSize = contentSize
+        guard let panel = floatingPanel, panel.isVisible else { return }
 
         if barPresentation.isExpanded {
             lastExpandedPanelSize = contentSize
@@ -411,13 +430,25 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
 
     func showFloatingPanel(focus: Bool = false) {
         guard let panel = floatingPanel else { return }
+        if !panel.isVisible {
+            // Re-showing starts collapsed; hover (or focusing the input) expands it again.
+            barPresentation.resetForHidden()
+            let size = lastMeasuredContentSize ?? collapsedContentSize
+            let targetFrame = FloatingCompanionLayout.panelFrame(current: panel.frame, contentSize: size)
+            if !framesApproximatelyEqual(panel.frame, targetFrame) {
+                panel.setFrame(targetFrame, display: true)
+            }
+        }
         panel.orderFrontRegardless()
-        barPresentation.expandManually()
         if focus {
             panel.makeKey()
         }
         DispatchQueue.main.async { [weak self] in
-            self?.hoverHost?.syncHoverState()
+            guard let self else { return }
+            if let size = self.lastMeasuredContentSize {
+                self.resizeFloatingPanel(toContentSize: size)
+            }
+            self.hoverHost?.syncHoverState()
         }
     }
 
@@ -428,6 +459,7 @@ final class MiniSkydiveAppDelegate: NSObject, NSApplicationDelegate {
             collapseShrinkWork = nil
             panel.orderOut(nil)
             barPresentation.resetForHidden()
+            lastMeasuredContentSize = collapsedContentSize
             let collapsedFrame = FloatingCompanionLayout.panelFrame(current: panel.frame, contentSize: collapsedContentSize)
             if !framesApproximatelyEqual(panel.frame, collapsedFrame) {
                 panel.setFrame(collapsedFrame, display: true)

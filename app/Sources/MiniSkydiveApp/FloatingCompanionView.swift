@@ -105,10 +105,13 @@ struct FloatingCompanionView: View {
             if isExpanded && showsTopContent {
                 expandedTopContent
                     .transition(reduceMotion ? .identity : .opacity.combined(with: .move(edge: .bottom)))
+            } else if let bubble = collapsedBubble {
+                liveResponseCard(bubble)
+                    .transition(reduceMotion ? .identity : .opacity.combined(with: .move(edge: .bottom)))
             }
             morphingBar
         }
-        .padding(.top, isExpanded ? 14 : 0)
+        .padding(.top, (isExpanded || collapsedBubble != nil) ? 14 : 0)
         .padding(.bottom, isExpanded ? FloatingCompanionLayout.expandedBottomInset : FloatingCompanionLayout.collapsedBottomInset)
         // Fixed expanded-width layout box: the capsule / bar stays horizontally centered inside
         // it while its own width animates, so the native glass morph grows symmetrically around
@@ -117,8 +120,9 @@ struct FloatingCompanionView: View {
         .fixedSize(horizontal: false, vertical: true)
         .background(
             GeometryReader { geo in
+                let usesWideLayout = isExpanded || collapsedBubble != nil
                 let measured = CGSize(
-                    width: isExpanded ? FloatingCompanionLayout.expandedWidth : collapsedPanelWidth,
+                    width: usesWideLayout ? FloatingCompanionLayout.expandedWidth : collapsedPanelWidth,
                     height: geo.size.height
                 )
                 Color.clear
@@ -132,6 +136,10 @@ struct FloatingCompanionView: View {
         .onChange(of: isExpanded) { expanded in
             if !expanded { focusedField = nil }
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { note in
+            guard let window = note.object as? NSWindow, window is FloatingBarPanel else { return }
+            focusedField = nil
+        }
         // Animations stay inside the centered layout box so the outer frame follows the
         // NSWindow size snap instantly instead of sliding from the compact origin.
         .animation(reduceMotion ? nil : barMorphAnimation, value: isExpanded)
@@ -140,6 +148,12 @@ struct FloatingCompanionView: View {
         // Center the fixed-width layout box (it overflows the compact window horizontally while
         // collapsed, and the window clips the transparent margins) and pin it to the bottom edge.
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+    }
+
+    /// Assistant / live reply bubble that stays visible above the capsule even while collapsed.
+    private var collapsedBubble: LiveBubble? {
+        guard !isExpanded, let bubble = vm.bubble, !bubble.usesScreenCaption else { return nil }
+        return bubble
     }
 
     private var showsTopContent: Bool {
@@ -197,6 +211,7 @@ struct FloatingCompanionView: View {
                 removal: .opacity.animation(.easeOut(duration: 0.05))
             )
         let surface = ZStack {
+            Capsule().fill(LiquidGlassDesign.glassScrimColor)
             if isExpanded {
                 expandedBarControls
                     .frame(width: barWidth, height: FloatingCompanionLayout.expandedBarHeight)
@@ -307,7 +322,7 @@ struct FloatingCompanionView: View {
 
     private func toneColor(_ tone: FloatingCompanionStatus.Tone) -> Color {
         switch tone {
-        case .neutral: return .secondary
+        case .neutral: return Color.primary.opacity(0.82)
         case .amber: return MSDesign.amber
         case .rose: return MSDesign.rose
         case .sky: return MSDesign.sky
@@ -347,12 +362,12 @@ struct FloatingCompanionView: View {
                         } else {
                             Image(systemName: "mic.slash.fill")
                                 .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(Color.primary.opacity(0.82))
                         }
                     }
                     Text(info.label)
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .foregroundStyle(vm.liveEnabled ? info.color : .secondary)
+                        .foregroundStyle(vm.liveEnabled ? info.color : Color.primary.opacity(0.78))
                         .lineLimit(1)
                         .frame(maxWidth: 116, alignment: .leading)
                         .fixedSize(horizontal: true, vertical: false)
@@ -369,7 +384,12 @@ struct FloatingCompanionView: View {
             .help(vm.liveEnabled ? "Click to pause 24/7 voice & vision (⌃Space)" : "Click to start 24/7 voice & vision (⌃Space)")
 
             // Center: Direct inline prompt input
-            TextField(info.busy ? "Ask MiniSkydive…" : "Ask MiniSkydive, or just speak…", text: $vm.draftText)
+            TextField(
+                "",
+                text: $vm.draftText,
+                prompt: Text(info.busy ? "Ask MiniSkydive…" : "Ask MiniSkydive, or just speak…")
+                    .foregroundColor(Color.primary.opacity(0.86))
+            )
                 .textFieldStyle(.plain)
                 .font(.system(size: 13.5, weight: .regular))
                 .foregroundStyle(.primary)
@@ -408,7 +428,7 @@ struct FloatingCompanionView: View {
 
             // Subtle divider
             Rectangle()
-                .fill(Color.primary.opacity(0.12))
+                .fill(Color.primary.opacity(0.24))
                 .frame(width: 0.8, height: 20)
 
             // Right: Compact drawer toggles
@@ -440,7 +460,7 @@ struct FloatingCompanionView: View {
         Button(action: action) {
             Image(systemName: icon)
                 .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(active ? MSDesign.indigo : .secondary)
+                .foregroundStyle(active ? MSDesign.indigo : Color.primary.opacity(0.85))
                 .frame(width: 28, height: 28)
                 .background(Circle().fill(active ? MSDesign.indigo.opacity(0.14) : Color.clear))
         }
@@ -537,7 +557,7 @@ struct FloatingCompanionView: View {
             } label: {
                 Image(systemName: "xmark")
                     .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color.primary.opacity(0.82))
                     .frame(width: 18, height: 18)
                     .background(Circle().fill(Color.primary.opacity(0.06)))
             }
@@ -565,7 +585,7 @@ struct FloatingCompanionView: View {
                 Button { vm.dismissBubble() } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 9.5, weight: .semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.primary.opacity(0.82))
                         .frame(width: 18, height: 18)
                         .background(Circle().fill(Color.primary.opacity(0.06)))
                 }
@@ -574,7 +594,7 @@ struct FloatingCompanionView: View {
 
             let content = Text(b.text)
                 .font(.system(size: 13.5, weight: .regular))
-                .foregroundStyle(b.isTranscript ? .secondary : .primary)
+                .foregroundStyle(b.isTranscript ? Color.primary.opacity(0.9) : .primary)
                 .lineSpacing(3)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
@@ -675,7 +695,7 @@ struct FloatingCompanionView: View {
                 Button { drawer = .none } label: {
                     Image(systemName: "xmark")
                         .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.primary.opacity(0.82))
                 }
                 .buttonStyle(.plain)
                 .padding(.leading, 4)
@@ -683,21 +703,21 @@ struct FloatingCompanionView: View {
 
             Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 6) {
                 GridRow {
-                    Text("LLM URL").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                    Text("LLM URL").font(.system(size: 11, weight: .medium)).foregroundStyle(Color.primary.opacity(0.82))
                     TextField("https://api.example.com/v1", text: $vm.llmBaseURL)
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 11.5, design: .monospaced))
                         .focused($focusedField, equals: .llmURL)
                 }
                 GridRow {
-                    Text("Model").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                    Text("Model").font(.system(size: 11, weight: .medium)).foregroundStyle(Color.primary.opacity(0.82))
                     TextField("your-vision-model", text: $vm.llmModel)
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 11.5, design: .monospaced))
                         .focused($focusedField, equals: .llmModel)
                 }
                 GridRow {
-                    Text("LLM Key").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                    Text("LLM Key").font(.system(size: 11, weight: .medium)).foregroundStyle(Color.primary.opacity(0.82))
                     HStack(spacing: 6) {
                         SecureField(vm.hasSavedLLMToken ? "Saved (enter to replace)" : "sk-...", text: $vm.llmTokenInput)
                             .textFieldStyle(.roundedBorder)
@@ -709,7 +729,7 @@ struct FloatingCompanionView: View {
                                 .foregroundStyle(MSDesign.emerald)
                             Button("Clear") { vm.applyConfig(clearLLMToken: true) }
                                 .font(.system(size: 10.5))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(Color.primary.opacity(0.82))
                                 .buttonStyle(.plain)
                         }
                     }
@@ -721,7 +741,7 @@ struct FloatingCompanionView: View {
             HStack {
                 Text("SPEECH / ASR")
                     .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color.primary.opacity(0.82))
                 Spacer()
                 Picker("", selection: $vm.asrMode) {
                     Text("Built-in Local").tag("local")
@@ -740,26 +760,26 @@ struct FloatingCompanionView: View {
                         .foregroundStyle(MSDesign.emerald)
                     Text("On-device speech recognition")
                         .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(Color.primary.opacity(0.82))
                 }
             } else {
                 Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 6) {
                     GridRow {
-                        Text("ASR URL").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                        Text("ASR URL").font(.system(size: 11, weight: .medium)).foregroundStyle(Color.primary.opacity(0.82))
                         TextField("https://api.siliconflow.cn/v1/audio/transcriptions", text: $vm.asrEndpoint)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 11.5, design: .monospaced))
                             .focused($focusedField, equals: .asrURL)
                     }
                     GridRow {
-                        Text("ASR Model").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                        Text("ASR Model").font(.system(size: 11, weight: .medium)).foregroundStyle(Color.primary.opacity(0.82))
                         TextField("FunAudioLLM/SenseVoiceSmall", text: $vm.asrModel)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 11.5, design: .monospaced))
                             .focused($focusedField, equals: .asrModel)
                     }
                     GridRow {
-                        Text("ASR Key").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                        Text("ASR Key").font(.system(size: 11, weight: .medium)).foregroundStyle(Color.primary.opacity(0.82))
                         HStack(spacing: 6) {
                             SecureField(vm.hasSavedASRToken ? "Saved (enter to replace)" : "sk-...", text: $vm.asrTokenInput)
                                 .textFieldStyle(.roundedBorder)
@@ -771,7 +791,7 @@ struct FloatingCompanionView: View {
                                     .foregroundStyle(MSDesign.emerald)
                                 Button("Clear") { vm.applyConfig(clearASRToken: true) }
                                     .font(.system(size: 10.5))
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(Color.primary.opacity(0.82))
                                     .buttonStyle(.plain)
                             }
                         }
@@ -781,7 +801,7 @@ struct FloatingCompanionView: View {
 
             HStack {
                 Button("All Settings...") { drawer = .none; openSettings() }
-                    .font(.system(size: 11.5)).foregroundStyle(.secondary).buttonStyle(.plain)
+                    .font(.system(size: 11.5)).foregroundStyle(Color.primary.opacity(0.82)).buttonStyle(.plain)
                 Spacer()
                 Button(vm.isSavingConfig ? "Applying…" : "Save & Apply") {
                     vm.applyConfig()
@@ -812,7 +832,7 @@ struct FloatingCompanionView: View {
                 .buttonStyle(.plain)
                 .padding(.leading, 8)
                 Button { drawer = .none } label: {
-                    Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
+                    Image(systemName: "xmark").font(.system(size: 10, weight: .semibold)).foregroundStyle(Color.primary.opacity(0.82))
                 }
                 .buttonStyle(.plain)
                 .padding(.leading, 4)
@@ -836,14 +856,14 @@ struct FloatingCompanionView: View {
                             Circle().fill(MSDesign.sky).frame(width: 5, height: 5)
                             Text(note)
                                 .font(.system(size: 11.5))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(Color.primary.opacity(0.82))
                                 .lineLimit(1)
                         }
                     }
                 }
             } else if vm.tasks.isEmpty {
                 Text("No runs yet — speak or type below to get started.")
-                    .font(.system(size: 12)).foregroundStyle(.secondary)
+                    .font(.system(size: 12)).foregroundStyle(Color.primary.opacity(0.82))
             } else {
                 ForEach(vm.tasks.prefix(4)) { t in
                     HStack(spacing: 8) {
@@ -857,13 +877,13 @@ struct FloatingCompanionView: View {
                         } label: {
                             Image(systemName: "arrow.clockwise")
                                 .font(.system(size: 10))
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(Color.primary.opacity(0.82))
                         }
                         .buttonStyle(.plain)
                         .help("Run again")
                         Text(relativeAge(t.updatedAt))
                             .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(Color.primary.opacity(0.82))
                     }
                 }
             }
@@ -871,7 +891,7 @@ struct FloatingCompanionView: View {
             HStack(spacing: 12) {
                 Text("⌃Space Voice · ⌥Space Show/Hide Bar · Esc×2 Pause")
                     .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color.primary.opacity(0.82))
                 Spacer()
             }
             .padding(.top, 2)

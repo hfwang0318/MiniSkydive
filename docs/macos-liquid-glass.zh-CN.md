@@ -76,14 +76,23 @@ surface
 - 拖拽胶囊时根据 `NSEvent.pressedMouseButtons != 0` 抑制 hover 展开。
 - 窗口显示、缩放后调用 `syncHoverState()` 同步状态。
 
-### 7. 玻璃观感：白底不偏暗、边框有液态玻璃质感
+### 7. 玻璃观感：可读性对比度 + 液态玻璃质感
 
-- 系统深色外观下 `.regular` 玻璃在明亮背景上偏灰暗；通过 `LiquidGlassDesign.nativeGlass(style: .regular, tint: floatingTintColor, interactive: true)` 传入浅色调（白色 20%–22%）提亮。
+- 系统深色外观下 `.regular` 玻璃会采样背后内容：放在白色窗口上会变得很亮，白色文字对比度不足；实测 `Glass.tint` 传入深色（黑 / 深蓝黑 0.4–0.8）几乎无法压暗系统 `.regular` 玻璃。
+- 解决办法是在玻璃层之上、内容之下叠加一层自适应可读性 scrim（`LiquidGlassDesign.glassScrim`：深色外观黑色 42%，浅色外观白色 30%）。悬浮栏在 `surface` ZStack 最底层放 `Capsule().fill(glassScrimColor)`，`liquidGlassSurface` 在玻璃 background 内 overlay 同色 scrim；这样保留模糊与透射，但白底上文字对比度稳定，深色桌面也不会过曝。
+- 文字/图标对比度：深色外观下 `.secondary`（约 55% 白）在玻璃上偏淡，悬浮栏内改为 `Color.primary.opacity(0.82–0.86)`，分隔线提高到 0.24，`TextField` 用带颜色的 `prompt` 文本；同时提亮深色外观下的 Accent 色（emerald / amber / indigo / purple）。
 - 在玻璃链路上用 `liquidGlassSpecularRim(in: Capsule())` 叠加：
   - 斜向 linear sheen（顶部高光 → 中段透明 → 底部柔和反射）；
   - 顶部亮、底部回光的亮边渐变（`strokeBorder`，1.2pt）；
   - 内侧 0.7pt 折射细线。
 - 所有令牌放在 `LiquidGlassDesign`，深浅外观自适应；悬浮栏、卡片、抽屉全部 `shadow: nil`，避免出现矩形阴影光晕。
+
+### 9. 收起态的回复卡片与展开触发区域
+
+- 助手/实时回复卡片（`vm.bubble`，非屏幕字幕）在胶囊收起时也显示在胶囊上方：根布局仍用 596pt 固定宽盒子，按内容高度量出窗口尺寸（`GeometryReader` 传入 `onSizeChange`），窗口以底部边缘和水平中心锚定向上生长；气泡消失后窗口自动缩回 148×62。
+- 窗口因回复卡片变宽变大后，hover 判定不能直接用整个窗口 bounds（否则鼠标经过卡片也会展开悬浮栏）。`HoverTrackingHostingView.hoverHitTest` 在收起态只用胶囊自身矩形（水平居中 148pt、距窗口底 22pt 上方 40pt 高）作为展开热区，展开态仍用整个窗口。
+- 输入框聚焦后指针移出窗口会自动收起（并清除焦点）；窗口失焦（`NSWindow.didResignKeyNotification`）也清除 `@FocusState`，避免焦点残留导致无法收起。
+- ⌥Space / 菜单栏隐藏后再次显示默认回到收起胶囊态，不再调用 `expandManually()`；只有指针停在胶囊上或聚焦输入框时才展开。
 
 ### 8. 无障碍与减少动态效果
 
@@ -108,4 +117,4 @@ surface
 | 内容淡入时偏移/被裁 | 动画挂在内容子视图上，连带驱动布局 | 用 `.transition(.asymmetric(...))` 单独动画透明度 |
 | 收起中途内容被切/窗口过早变小 | 形变期间 `GeometryReader` 报告中间宽度触发缩窗 | 按当前状态目标宽度过滤 resize；延迟到动画后收缩窗口 |
 | 展开后自动收回 | 窗口缩放产生虚假 `mouseExited` | 所有 hover 事件统一按真实指针位置重新校验 |
-| 白底偏暗、边框无玻璃感 | 系统深色玻璃透明填充偏灰 | 白色调 + specular sheen + 亮边渐变 + 内折射线 |
+| 白底文字看不清 / 对比度低 | 系统玻璃采样白底变亮，`Glass.tint` 无法压暗 | 玻璃上叠 `glassScrim` 可读性 scrim + 提高文字/图标不透明度 + 提亮强调色 + specular 亮边 |

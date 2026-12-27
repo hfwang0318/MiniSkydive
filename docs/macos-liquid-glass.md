@@ -76,14 +76,23 @@ surface
 - Suppress hover expansion while dragging using `NSEvent.pressedMouseButtons != 0`.
 - Call `syncHoverState()` after showing/resizing the panel.
 
-### 7. Look: bright enough on white, with a real glass rim
+### 7. Look: legible contrast plus a real glass rim
 
-- System `.regular` glass in dark appearance looks gray/dark over bright backgrounds; pass a light tint (white 20–22%) via `nativeGlass(style: .regular, tint: floatingTintColor, interactive: true)`.
+- In dark appearance, system `.regular` glass samples the backdrop: over a white window it turns very light and white text loses contrast. Measured on macOS 27: passing dark colors to `Glass.tint` (black / dark blue 0.4–0.8) barely darkens `.regular` glass.
+- Fix: layer an adaptive legibility scrim between the glass and the content (`LiquidGlassDesign.glassScrim`: black 42% in dark appearance, white 30% in light). The floating bar adds `Capsule().fill(glassScrimColor)` at the bottom of its `surface` ZStack; `liquidGlassSurface` overlays the same scrim inside its glass background. Blur/translucency remain, but white text keeps contrast over white windows and dark backdrops stay readable.
+- Text/icon contrast: dark-appearance `.secondary` (about 55% white) reads faint over glass, so the floating bar uses `Color.primary.opacity(0.82–0.86)`, raises divider opacity to 0.24, styles the `TextField` prompt explicitly, and brightens dark accents (emerald / amber / indigo / purple).
 - Overlay `liquidGlassSpecularRim(in: Capsule())` on the glass chain:
   - diagonal linear sheen (top highlight → clear middle → soft bottom reflection);
   - bright top / bottom-return rim gradient (`strokeBorder`, 1.2pt);
   - inner 0.7pt refraction hairline.
 - Keep all tokens in `LiquidGlassDesign` with light/dark adaptive colors. Set `shadow: nil` for the floating bar, cards, and drawers to avoid a rectangular shadow halo.
+
+### 9. Collapsed reply card and hover hit region
+
+- Assistant / live reply cards (`vm.bubble`, non-caption) stay visible above the collapsed capsule. The root keeps its 596pt fixed-width layout box and reports its measured height through `GeometryReader`; the panel window grows upward anchored at the bottom edge and horizontal center, and shrinks back to 148×62 when the bubble disappears.
+- Once a reply card widens the collapsed window, hover must not test the whole window bounds (passing over the card would expand the bar). `HoverTrackingHostingView.hoverHitTest` uses only the capsule rect while collapsed (centered 148pt wide, 40pt tall, 22pt above the window bottom) and the whole window while expanded.
+- Moving the pointer out collapses the bar even if an input field was focused (and clears focus); window key loss (`NSWindow.didResignKeyNotification`) also clears `@FocusState` so stale focus cannot block collapsing.
+- Hiding and re-showing via ⌥Space or the menu bar starts collapsed again (no `expandManually()`); only hovering the capsule or focusing an input expands it.
 
 ### 8. Accessibility / reduce motion
 
@@ -108,4 +117,4 @@ surface
 | Content shifted/clipped as it fades in | Animation attached to content child also drives its layout | Use `.transition(.asymmetric(...))` for opacity only |
 | Content clipped mid-collapse / window shrinks too early | `GeometryReader` reports interpolated widths during morph | Filter resizes by target state width; shrink window after morph |
 | Expands then collapses by itself | Spurious `mouseExited` from window resizing | Re-validate real pointer position on every hover event |
-| Dark on white background, flat border | Dark-appearance system glass fill is gray | White tint + specular sheen + bright rim gradient + inner refraction line |
+| Faint text on white background | System glass samples white backdrop; `Glass.tint` cannot darken it | `glassScrim` legibility layer over glass, higher text/icon contrast, brighter accents, specular rim |

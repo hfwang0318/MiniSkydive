@@ -34,6 +34,8 @@ public extension LiquidGlassDesign {
     static var tintColor: Color { Color(nsColor: tint) }
     /// SwiftUI tint for the floating companion capsule / bar.
     static var floatingTintColor: Color { Color(nsColor: floatingTint) }
+    /// SwiftUI legibility scrim layered above system glass and below content.
+    static var glassScrimColor: Color { Color(nsColor: glassScrim) }
     /// SwiftUI default hairline stroke color.
     static var strokeColor: Color { Color(nsColor: stroke) }
     /// SwiftUI top-edge highlight color.
@@ -248,6 +250,10 @@ private func liquidGlass26Body<Content: View, S: InsettableShape>(
             shape
                 .fill(Color.clear)
                 .glassEffect(glass, in: shape)
+                .overlay {
+                    shape.fill(LiquidGlassDesign.glassScrimColor)
+                        .allowsHitTesting(false)
+                }
                 .modifier(LiquidGlassShadowModifier(shadow: shadow))
                 .allowsHitTesting(false)
         }

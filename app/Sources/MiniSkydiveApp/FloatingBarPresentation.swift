@@ -4,9 +4,9 @@ import MiniSkydiveKit
 
 /// Hover / focus / manual-reveal state for the floating companion bar.
 ///
-/// The bar starts collapsed as a compact status capsule and expands after the pointer rests on it,
-/// collapses again after the pointer leaves, and stays expanded while a text field owns focus or
-/// after an explicit manual reveal (global hotkey, menu bar toggle, Dock reopen, VoiceOver action).
+/// The bar starts collapsed as a compact status capsule and expands after the pointer rests on it.
+/// Leaving the panel always collapses it again — even if a text field was focused — and losing
+/// input focus while the pointer is away collapses it too. Focusing a field expands immediately.
 
 @MainActor
 final class FloatingBarPresentation: ObservableObject {
@@ -108,7 +108,7 @@ final class FloatingBarPresentation: ObservableObject {
         collapseWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            guard !self.isHovering, !self.isInputFocused else { return }
+            guard !self.isHovering else { return }
             self.isManuallyExpanded = false
             self.updateExpanded(false)
         }
