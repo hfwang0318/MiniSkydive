@@ -64,6 +64,9 @@ struct ASRSettings: Codable, Equatable, Sendable {
     /// 语音还没说完（partial）就抢先执行安全动作，对齐 macOS 的 partial early action：
     /// 明确的开 App / URL / 回桌面等走零模型即时快路径；其余安全准备动作交给快模型输出一条可逆指令。
     var earlyActionOnPartial: Bool = true
+    /// 追加到 iOS 自带实时识别 `contextualStrings` 的额外词表（App 名 / 支付词 / 商品词等）；
+    /// 内置默认词表见 `LiveSpeechRecognizer.defaultContextualStrings`，这里只放用户自定义补充。
+    var extraContextualStrings: [String] = []
 
     var isConfigured: Bool {
         switch provider {
@@ -82,7 +85,8 @@ struct ASRSettings: Codable, Equatable, Sendable {
          model: String = "whisper-1",
          language: String = "zh",
          autoStartTask: Bool = true,
-         earlyActionOnPartial: Bool = true) {
+         earlyActionOnPartial: Bool = true,
+         extraContextualStrings: [String] = []) {
         self.provider = provider
         self.enabled = enabled
         self.baseURL = baseURL
@@ -91,10 +95,12 @@ struct ASRSettings: Codable, Equatable, Sendable {
         self.language = language
         self.autoStartTask = autoStartTask
         self.earlyActionOnPartial = earlyActionOnPartial
+        self.extraContextualStrings = extraContextualStrings
     }
 
     enum CodingKeys: String, CodingKey {
         case provider, enabled, baseURL, apiKey, model, language, autoStartTask, earlyActionOnPartial
+        case extraContextualStrings
     }
 
     init(from decoder: Decoder) throws {
@@ -110,6 +116,8 @@ struct ASRSettings: Codable, Equatable, Sendable {
         autoStartTask = try c.decodeIfPresent(Bool.self, forKey: .autoStartTask) ?? defaults.autoStartTask
         earlyActionOnPartial = try c.decodeIfPresent(Bool.self, forKey: .earlyActionOnPartial)
             ?? defaults.earlyActionOnPartial
+        extraContextualStrings = try c.decodeIfPresent([String].self, forKey: .extraContextualStrings)
+            ?? defaults.extraContextualStrings
     }
 }
 

@@ -418,6 +418,10 @@ final class FakeScreenshotSource: ScreenshotSource, @unchecked Sendable {
     private let pixelWidth: Int
     private let pixelHeight: Int
     private let jpegData: Data
+    /// 模拟 RPC 返回时刻相对截图开始时刻的偏移（秒）；>0 时返回带 `rpcCompletedAt` 的快照。
+    var rpcLatency: TimeInterval = 0
+    /// 模拟解码完成相对 RPC 返回时刻的偏移（秒）。
+    var decodeLatency: TimeInterval = 0
 
     @MainActor
     init(pixelWidth: Int = 36, pixelHeight: Int = 72) {
@@ -447,6 +451,20 @@ final class FakeScreenshotSource: ScreenshotSource, @unchecked Sendable {
         lock.unlock()
         switch result {
         case .success(let snapshot):
+            let start = Date()
+            if rpcLatency > 0 || decodeLatency > 0 {
+                let rpcAt = start.addingTimeInterval(rpcLatency)
+                let decodeAt = rpcAt.addingTimeInterval(decodeLatency)
+                return ScreenSnapshot(
+                    jpegData: snapshot.jpegData,
+                    pixelWidth: snapshot.pixelWidth,
+                    pixelHeight: snapshot.pixelHeight,
+                    scale: snapshot.scale,
+                    sequence: seq,
+                    capturedAt: decodeAt,
+                    rpcCompletedAt: rpcAt
+                )
+            }
             return ScreenSnapshot(
                 jpegData: snapshot.jpegData,
                 pixelWidth: snapshot.pixelWidth,
@@ -464,12 +482,19 @@ final class FakeScreenshotSource: ScreenshotSource, @unchecked Sendable {
     }
 }
 
-final class FakeExecutor: AutomationExecutor, @unchecked Sendable {
+final class FakeExecutor: AutomationExecutor, PaymentRiskInspecting, InFlightActionReporting, @unchecked Sendable {
     private let lock = NSLock()
     private var _executed: [ActionCommand] = []
     private var _startCount = 0
     private var _startGate: AsyncGate?
     private let error: Error?
+    private var _inFlightAction: InFlightActionInfo?
+    private var _waitForInFlightCount = 0
+    private var _settle: ActionSettleFeedback?
+    private var _pageCheck: ActionPageCheckFeedback?
+    private var _paymentInspection: PaymentInspection = .clear(visibleSensitiveLabels: [])
+    private var _prefetchCount = 0
+    private var _inspectCount = 0
 
     init(error: Error? = nil) {
         self.error = error
@@ -481,21 +506,100 @@ final class FakeExecutor: AutomationExecutor, @unchecked Sendable {
         set { lock.lock(); _startGate = newValue; lock.unlock() }
     }
 
+    /// 动作返回的 settle 反馈（默认 nil，保持旧测试行为）。
+    var settle: ActionSettleFeedback? {
+        get { lock.lock(); defer { lock.unlock() }; return _settle }
+        set { lock.lock(); _settle = newValue; lock.unlock() }
+    }
+
+    /// 动作返回的 page_check 反馈（默认 nil）。
+    var pageCheck: ActionPageCheckFeedback? {
+        get { lock.lock(); defer { lock.unlock() }; return _pageCheck }
+        set { lock.lock(); _pageCheck = newValue; lock.unlock() }
+    }
+
+    /// 支付风险检查结果（默认 clear，不阻断任何点击）。
+    var paymentInspection: PaymentInspection {
+        get { lock.lock(); defer { lock.unlock() }; return _paymentInspection }
+        set { lock.lock(); _paymentInspection = newValue; lock.unlock() }
+    }
+
+    var prefetchCount: Int {
+        lock.lock(); defer { lock.unlock() }; return _prefetchCount
+    }
+
+    var inspectCount: Int {
+        lock.lock(); defer { lock.unlock() }; return _inspectCount
+    }
+
     var startCount: Int {
         lock.lock(); defer { lock.unlock() }; return _startCount
+    }
+
+    var waitForInFlightCount: Int {
+        lock.lock(); defer { lock.unlock() }; return _waitForInFlightCount
+    }
+
+    var inFlightAction: InFlightActionInfo? {
+        lock.lock(); defer { lock.unlock() }; return _inFlightAction
+    }
+
+    var isActionInFlight: Bool { inFlightAction != nil }
+
+    @discardableResult
+    func waitForInFlightAction(timeoutMs: Int) async -> Bool {
+        lock.lock()
+        _waitForInFlightCount += 1
+        lock.unlock()
+        let deadline = Date().addingTimeInterval(Double(max(0, timeoutMs)) / 1000)
+        while true {
+            lock.lock()
+            let busy = _inFlightAction != nil
+            lock.unlock()
+            if !busy { return true }
+            if Date() >= deadline || Task.isCancelled { return false }
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
     }
 
     func execute(_ command: ActionCommand, snapshot: ScreenSnapshot?) async throws -> ActionOutcome {
         lock.lock()
         _startCount += 1
+        _inFlightAction = InFlightActionInfo(description: command.raw, startedAt: Date())
         let gate = _startGate
         lock.unlock()
+        defer {
+            lock.lock()
+            _inFlightAction = nil
+            lock.unlock()
+        }
         if let gate { await gate.wait() }
         if let error { throw error }
         lock.lock()
         _executed.append(command)
+        let settle = _settle
+        let pageCheck = _pageCheck
         lock.unlock()
-        return ActionOutcome(status: .executed, detail: "tap (\(Int(command.x)), \(Int(command.y)))")
+        return ActionOutcome(
+            status: .executed,
+            detail: "tap (\(Int(command.x)), \(Int(command.y)))",
+            settle: settle,
+            pageCheck: pageCheck
+        )
+    }
+
+    func inspectPaymentRisk(atPixelX pixelX: Double, pixelY: Double, snapshot: ScreenSnapshot?) async -> PaymentInspection {
+        lock.lock()
+        _inspectCount += 1
+        let result = _paymentInspection
+        lock.unlock()
+        return result
+    }
+
+    func prefetchPaymentRisk(for snapshot: ScreenSnapshot?) async {
+        lock.lock()
+        _prefetchCount += 1
+        lock.unlock()
     }
 
     var executed: [ActionCommand] {
@@ -565,6 +669,13 @@ final class FakeLiveSpeechRecognizer: LiveSpeechRecognizing {
     private(set) var lastLanguage: String?
     /// 测试驱动的实时输入音量（0…1）。
     var audioLevel: Double = 0
+    /// 测试驱动的识别置信度（0…1）；默认 nil（VoiceIntentGuard 保守视为低置信度）。
+    var lastPartialConfidence: Double?
+    var lastFinalConfidence: Double?
+    /// 测试驱动的最近一次诊断事件（时间戳/来源/断句触发原因等）。
+    var lastDiagnosticEvent: SpeechDiagnosticEvent?
+    private(set) var contextualStrings: [String] = []
+    private(set) var updateContextualStringsCallCount = 0
     private var onEvent: (@MainActor (LiveSpeechEvent) -> Void)?
 
     func start(language: String, onEvent: @escaping @MainActor (LiveSpeechEvent) -> Void) async throws {
@@ -589,6 +700,11 @@ final class FakeLiveSpeechRecognizer: LiveSpeechRecognizing {
         cancelCallCount += 1
         isListening = false
         onEvent = nil
+    }
+
+    func updateContextualStrings(_ extra: [String]) {
+        updateContextualStringsCallCount += 1
+        contextualStrings = extra
     }
 
     /// 测试驱动：模拟识别器回调事件。
@@ -676,6 +792,7 @@ final class InMemoryTaskHistoryStore: TaskHistoryStoring, @unchecked Sendable {
     private let lock = NSLock()
     private var records: [TaskHistoryRecord]
     private var screenshots: [String: Data] = [:]
+    private var originals: [String: Data] = [:]
     private var screenshotCounter = 0
     private var _saveCallCount = 0
     private var _deleteCallCount = 0
@@ -707,6 +824,7 @@ final class InMemoryTaskHistoryStore: TaskHistoryStoring, @unchecked Sendable {
         _deleteCallCount += 1
         records.removeAll { $0.id == id }
         screenshots = screenshots.filter { !$0.key.contains(id.uuidString) }
+        originals = originals.filter { !$0.key.contains(id.uuidString) }
         lock.unlock()
     }
 
@@ -715,6 +833,7 @@ final class InMemoryTaskHistoryStore: TaskHistoryStoring, @unchecked Sendable {
         _clearCallCount += 1
         records.removeAll()
         screenshots.removeAll()
+        originals.removeAll()
         lock.unlock()
     }
 
@@ -728,15 +847,65 @@ final class InMemoryTaskHistoryStore: TaskHistoryStoring, @unchecked Sendable {
         return reference
     }
 
+    /// 新存储接口的内存实现：记录真实像素尺寸、按角色保留原图（校验帧默认保留）与原图引用。
+    @discardableResult
+    func storeScreenshot(_ data: Data, taskID: UUID, sequence: Int, role: String, preserveOriginal: Bool?) -> StoredScreenshotInfo? {
+        guard !data.isEmpty else { return nil }
+        let normalizedRole = role.isEmpty ? TaskScreenshotRole.decision.rawValue : role
+        let shouldPreserve = preserveOriginal ?? (normalizedRole == TaskScreenshotRole.verification.rawValue)
+        let image = UIImage(data: data)
+        let dims: (Int?, Int?)
+        if let image {
+            if let cg = image.cgImage {
+                dims = (cg.width, cg.height)
+            } else {
+                dims = (Int((image.size.width * image.scale).rounded()), Int((image.size.height * image.scale).rounded()))
+            }
+        } else {
+            dims = (nil, nil)
+        }
+        lock.lock()
+        screenshotCounter += 1
+        let token = screenshotCounter
+        let reference = "screenshots/\(taskID.uuidString)/\(sequence)-\(token).jpg"
+        screenshots[reference] = data
+        var originalReference: String?
+        if shouldPreserve {
+            let ref = "originals/\(taskID.uuidString)/\(sequence)-\(token).jpg"
+            originals[ref] = data
+            originalReference = ref
+        }
+        lock.unlock()
+        return StoredScreenshotInfo(
+            reference: reference,
+            storedPixelWidth: dims.0,
+            storedPixelHeight: dims.1,
+            originalPixelWidth: dims.0,
+            originalPixelHeight: dims.1,
+            originalReference: originalReference,
+            role: normalizedRole
+        )
+    }
+
     func screenshotData(for reference: String) -> Data? {
         lock.lock(); defer { lock.unlock() }
-        return screenshots[reference]
+        return screenshots[reference] ?? originals[reference]
+    }
+
+    func originalData(for reference: String) -> Data? {
+        lock.lock(); defer { lock.unlock() }
+        return originals[reference] ?? screenshots[reference]
     }
 
     func deleteScreenshot(reference: String) {
         lock.lock()
         screenshots.removeValue(forKey: reference)
+        originals.removeValue(forKey: reference)
         lock.unlock()
+    }
+
+    var storedOriginalReferences: [String] {
+        lock.lock(); defer { lock.unlock() }; return Array(originals.keys).sorted()
     }
 
     var saveCallCount: Int {
@@ -819,6 +988,8 @@ struct AppTestHarness {
     let voiceRecorder: FakeVoiceRecorder
     let liveActivity: FakeLiveActivityController
     let historyStore: InMemoryTaskHistoryStore
+    /// 实际注入 AppModel/AppContainer 的历史存储（默认与 `historyStore` 相同；可注入文件存储做落盘测试）。
+    let anyHistoryStore: TaskHistoryStoring
     let driver: FakeAudioDriver
     let keeper: SilentAudioKeeper
     let urlOpener: FakeURLOpener
@@ -839,13 +1010,16 @@ struct AppTestHarness {
          launcherConfiguration: ICTRLServiceLauncher.Configuration? = nil,
          driver: FakeAudioDriver = FakeAudioDriver(),
          keeperRetryDelays: [TimeInterval] = [],
-         instantCommandsEnabled: Bool = false) {
+         instantCommandsEnabled: Bool = false,
+         customLlm: LlmService? = nil,
+         customHistoryStore: TaskHistoryStoring? = nil) {
         let store = InMemorySettingsStore(settings: settings)
         let client = FakeICTRLClient()
         let liveSpeech = liveSpeech ?? FakeLiveSpeechRecognizer()
         let voiceRecorder = voiceRecorder ?? FakeVoiceRecorder()
         let liveActivity = liveActivity ?? FakeLiveActivityController()
         let historyStore = historyStore ?? InMemoryTaskHistoryStore()
+        let effectiveHistoryStore: TaskHistoryStoring = customHistoryStore ?? historyStore
         let source = screenshotSource ?? FakeScreenshotSource()
         let keeper = SilentAudioKeeper(factory: { driver }, retryDelays: keeperRetryDelays)
         let opener = urlOpener ?? FakeURLOpener()
@@ -861,13 +1035,13 @@ struct AppTestHarness {
         let container = AppContainer(
             settingsStore: store,
             ictrlClient: client,
-            llm: llm,
+            llm: customLlm ?? llm,
             asr: asr,
             liveSpeech: liveSpeech,
             audioKeeper: keeper,
             liveActivity: liveActivity,
             voiceRecorder: voiceRecorder,
-            historyStore: historyStore,
+            historyStore: effectiveHistoryStore,
             ictrlLauncher: launcher,
             screenshotSource: source,
             executor: executor,
@@ -885,6 +1059,7 @@ struct AppTestHarness {
         self.voiceRecorder = voiceRecorder
         self.liveActivity = liveActivity
         self.historyStore = historyStore
+        self.anyHistoryStore = effectiveHistoryStore
         self.driver = driver
         self.keeper = keeper
         self.urlOpener = opener

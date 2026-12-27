@@ -207,4 +207,158 @@ final class ICTRLExecutorBridgeOpenAppTests: XCTestCase {
         XCTAssertTrue(message.contains("无法启动应用 MapTest"), "实际：\(message)")
         XCTAssertTrue(message.contains("Could not activate"), "应保留底层原因：\(message)")
     }
+
+    // MARK: - 微信/企业微信精确优先、单字查询与候选摘要
+
+    func testResolveWeChatPrefersWeChatOverInstalledWeComCandidate() async throws {
+        mock.handler = { method, _ in
+            if method == "resolve_app" {
+                return [
+                    "apps": [
+                        ["name": "企业微信", "bundle_id": "com.tencent.ww", "source": "built-in", "installed_here": true],
+                        ["name": "WeChat", "bundle_id": "com.tencent.xin", "source": "built-in"]
+                    ]
+                ]
+            }
+            return [:]
+        }
+        let outcome = try await bridge.execute(openApp("微信"), snapshot: snapshot())
+        XCTAssertEqual(outcome.status, .executed)
+        XCTAssertEqual(launchBundleID(), "com.tencent.xin",
+                       "精确/别名精确命中的 WeChat 必须胜过靠前且 installed_here 的“企业微信”")
+    }
+
+    func testResolveWeChatRejectsWhenOnlyWeComCandidateExists() async {
+        mock.handler = { method, _ in
+            if method == "resolve_app" {
+                return [
+                    "apps": [
+                        ["name": "企业微信", "bundle_id": "com.tencent.ww", "source": "built-in", "installed_here": true],
+                        ["name": "微信键盘", "bundle_id": "com.tencent.wetype", "source": "app_store"]
+                    ]
+                ]
+            }
+            XCTFail("候选中没有“微信”的精确匹配，不应调用 \(method)")
+            return [:]
+        }
+        let error = await ICTRLTestSupport.captureError {
+            try await self.bridge.execute(self.openApp("微信"), snapshot: self.snapshot())
+        }
+        guard let error, case .rpcError(let code, let message) = error else {
+            return XCTFail("应抛 app_not_resolved 并带候选摘要，实际：\(String(describing: error))")
+        }
+        XCTAssertEqual(code, "app_not_resolved")
+        XCTAssertTrue(message.contains("找不到应用：微信"), "实际：\(message)")
+        XCTAssertTrue(message.contains("企业微信"), "候选摘要应列出企业微信：\(message)")
+        XCTAssertTrue(message.contains("com.tencent.ww"), "候选摘要应带 bundle_id：\(message)")
+        XCTAssertTrue(message.contains("installed_here=true"), "候选摘要应带 installed_here：\(message)")
+        XCTAssertTrue(message.contains("source=built-in"), "候选摘要应带 source：\(message)")
+        XCTAssertEqual(mock.methods, ["resolve_app"], "不得退而启动近似候选")
+    }
+
+    func testResolveMeituanSelectsInstalledExactEntry() async throws {
+        mock.handler = { method, _ in
+            if method == "resolve_app" {
+                return [
+                    "apps": [
+                        ["name": "美团外卖", "bundle_id": "com.sankuai.meituan.takeoutnew", "source": "built-in"],
+                        ["name": "美团", "bundle_id": "com.sankuai.meituan", "source": "built-in", "installed_here": true]
+                    ]
+                ]
+            }
+            return [:]
+        }
+        let outcome = try await bridge.execute(openApp("美团"), snapshot: snapshot())
+        XCTAssertEqual(outcome.status, .executed)
+        XCTAssertEqual(launchBundleID(), "com.sankuai.meituan")
+    }
+
+    func testSingleCharacterQueryDoesNotUseFuzzyOrInstalledFallback() async {
+        mock.handler = { method, _ in
+            if method == "resolve_app" {
+                return [
+                    "apps": [
+                        ["name": "浏览器", "bundle_id": "com.example.browser", "source": "built-in"],
+                        ["name": "谷歌浏览器", "bundle_id": "com.google.chrome.ios", "source": "app_store", "installed_here": true],
+                        ["name": "哔哩哔哩", "bundle_id": "tv.danmaku.bili", "source": "app_store"]
+                    ]
+                ]
+            }
+            XCTFail("单字查询只有模糊候选时不应调用 \(method)")
+            return [:]
+        }
+        let error = await ICTRLTestSupport.captureError {
+            try await self.bridge.execute(self.openApp("浏"), snapshot: self.snapshot())
+        }
+        guard let error, case .rpcError(let code, let message) = error else {
+            return XCTFail("应抛 app_not_resolved，实际：\(String(describing: error))")
+        }
+        XCTAssertEqual(code, "app_not_resolved")
+        XCTAssertTrue(message.contains("找不到应用：浏"), "实际：\(message)")
+        XCTAssertTrue(message.contains("单字名称仅接受精确匹配"), "应提示单字限制：\(message)")
+        XCTAssertTrue(message.contains("浏览器") && message.contains("com.example.browser"),
+                      "错误应包含候选摘要：\(message)")
+        XCTAssertEqual(mock.methods, ["resolve_app"])
+    }
+
+    func testSingleCharacterQueryAcceptsExactCandidate() async throws {
+        mock.handler = { method, _ in
+            if method == "resolve_app" {
+                return [
+                    "apps": [
+                        ["name": "浏", "bundle_id": "com.example.liu", "source": "built-in"]
+                    ]
+                ]
+            }
+            return [:]
+        }
+        let outcome = try await bridge.execute(openApp("浏"), snapshot: snapshot())
+        XCTAssertEqual(outcome.status, .executed)
+        XCTAssertEqual(launchBundleID(), "com.example.liu", "单字精确候选仍可选中")
+    }
+
+    func testResolveEmptyCandidateListReportsNoCandidates() async {
+        mock.handler = { method, _ in
+            if method == "resolve_app" { return ["count": 0, "apps": []] }
+            XCTFail("不应调用 \(method)")
+            return [:]
+        }
+        let error = await ICTRLTestSupport.captureError {
+            try await self.bridge.execute(self.openApp("不存在的应用"), snapshot: self.snapshot())
+        }
+        guard let error, case .rpcError(let code, let message) = error else {
+            return XCTFail("应抛 app_not_resolved，实际：\(String(describing: error))")
+        }
+        XCTAssertEqual(code, "app_not_resolved")
+        XCTAssertTrue(message.contains("找不到应用：不存在的应用"), "实际：\(message)")
+        XCTAssertTrue(message.contains("无候选"), "空结果应写明无候选：\(message)")
+        XCTAssertEqual(mock.methods, ["resolve_app"])
+    }
+
+    func testLaunchFailureIdentifiesResolvedAppAndPossibleMissingInstall() async {
+        mock.handler = { method, _ in
+            if method == "resolve_app" {
+                return [
+                    "apps": [
+                        ["name": "WeChat", "bundle_id": "com.tencent.xin", "source": "built-in"]
+                    ]
+                ]
+            }
+            if method == "launch_app" {
+                throw AutomationError.rpcError(code: "-32000", message: "Could not activate 'com.tencent.xin'")
+            }
+            return [:]
+        }
+        let error = await ICTRLTestSupport.captureError {
+            try await self.bridge.execute(self.openApp("微信"), snapshot: self.snapshot())
+        }
+        guard let error, case .rpcError(let code, let message) = error else {
+            return XCTFail("启动失败应抛 app_launch_failed，实际：\(String(describing: error))")
+        }
+        XCTAssertEqual(code, "app_launch_failed")
+        XCTAssertTrue(message.contains("无法启动应用 WeChat"), "实际：\(message)")
+        XCTAssertTrue(message.contains("com.tencent.xin"), "应带已解析到的 bundle id：\(message)")
+        XCTAssertTrue(message.contains("已解析到该 App 但启动失败，可能未安装"), "实际：\(message)")
+        XCTAssertTrue(message.contains("Could not activate"), "应保留底层原因：\(message)")
+    }
 }

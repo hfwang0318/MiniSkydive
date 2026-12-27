@@ -289,9 +289,24 @@ enum InstantCommandMatcher {
         return nil
     }
 
+    /// 供上层（如 AppModel 的 partial 抢先路径）复用的「App 名是否完整」判断。
+    ///
+    /// 会先按 `cleanTarget` 去掉语气词、引号、`app` 等后缀，再要求剩下的名称至少 2 个字符：
+    /// 语音尚未说完时常见的残缺前缀（`打开美` / `打开备` / `打开浏` / `open a`）不会触发即时 open_app，
+    /// 避免抢先启动错误 App；`打开美图秀秀` 等完整名称不受影响。
+    static func isCompleteAppName(_ target: String) -> Bool {
+        let cleaned = cleanTarget(target)
+        guard !cleaned.isEmpty else { return false }
+        return isValidAppName(cleaned)
+    }
+
     private static func isValidAppName(_ target: String) -> Bool {
         let trimmed = target.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, trimmed.count <= 24 else { return false }
+        // 完整性门槛：App 名至少 2 个字符（去空白后）。中文单字（美/备/浏）与英文单字母均视为不完整前缀，
+        // 交给最终句或模型闭环确认，避免 partial 阶段误启动。
+        let visibleCount = trimmed.filter { !$0.isWhitespace }.count
+        guard visibleCount >= 2 else { return false }
         let bare = compactKey(trimmed)
         if ["app", "应用", "软件", "一个app", "某个app"].contains(bare) { return false }
         // 常见系统开关不是“应用”，交给模型走设置页/URL 深链，避免在 App Store 里搜到同名工具

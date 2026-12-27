@@ -255,6 +255,138 @@ final class ICTRLAutoLaunchTests: XCTestCase {
         XCTAssertFalse(launcher.isLaunching)
     }
 
+    // MARK: - single-flight：并发调用共享同一次拉起与结果
+
+    func testConcurrentEnsureRunningSharesSingleLaunchAndResult() async {
+        let initial = ICTRLConnectionStatus.runnerNotRunning("未启动")
+        let probe = StubICTRLProbe(status: initial)
+        let opener = FakeURLOpener()
+        let gate = AsyncGate()
+        opener.openGate = gate
+        opener.onOpen = { _ in probe.set(ICTRLConnectionStatus.paired(
+            ICTRLDeviceInfo(deviceID: "dev-1234567890", protocolVersion: "1", serverVersion: "0.1"),
+            expiresAt: nil
+        )) }
+        let launcher = ICTRLServiceLauncher(
+            probe: probe,
+            opener: opener,
+            configuration: fastConfiguration()
+        )
+
+        let first = Task { @MainActor in
+            await launcher.ensureRunning(baseURL: "http://127.0.0.1:8200", autoLaunch: true)
+        }
+        let second = Task { @MainActor in
+            await launcher.ensureRunning(baseURL: "http://127.0.0.1:8200", autoLaunch: true)
+        }
+        let opening = await waitUntil { opener.openedURLs.count == 1 }
+        XCTAssertTrue(opening)
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertEqual(opener.openedURLs.count, 1, "并发调用只应打开一次 ictrl://start")
+        gate.open()
+        let o1 = await first.value
+        let o2 = await second.value
+
+        let expected = ICTRLLaunchOutcome.ready(
+            .paired(ICTRLDeviceInfo(deviceID: "dev-1234567890", protocolVersion: "1", serverVersion: "0.1"), expiresAt: nil),
+            launched: true
+        )
+        XCTAssertEqual(o1, expected)
+        XCTAssertEqual(o2, expected, "并发调用应共享同一次拉起结果")
+        XCTAssertEqual(opener.openedURLs.count, 1)
+    }
+
+    func testCancellingOneCallerDoesNotCancelSharedLaunchForOtherCaller() async {
+        let initial = ICTRLConnectionStatus.runnerNotRunning("未启动")
+        let probe = StubICTRLProbe(status: initial)
+        let opener = FakeURLOpener()
+        let gate = AsyncGate()
+        opener.openGate = gate
+        opener.onOpen = { _ in probe.set(ICTRLConnectionStatus.paired(
+            ICTRLDeviceInfo(deviceID: "dev-1234567890", protocolVersion: "1", serverVersion: "0.1"),
+            expiresAt: nil
+        )) }
+        let launcher = ICTRLServiceLauncher(
+            probe: probe,
+            opener: opener,
+            configuration: fastConfiguration()
+        )
+
+        let first = Task { @MainActor in
+            await launcher.ensureRunning(baseURL: "http://127.0.0.1:8200", autoLaunch: true)
+        }
+        let second = Task { @MainActor in
+            await launcher.ensureRunning(baseURL: "http://127.0.0.1:8200", autoLaunch: true)
+        }
+        let opening = await waitUntil { opener.openedURLs.count == 1 }
+        XCTAssertTrue(opening)
+        try? await Task.sleep(nanoseconds: 60_000_000)
+
+        first.cancel()
+        let firstOutcome = await first.value
+        XCTAssertEqual(firstOutcome, .notAttempted(initial), "被取消的调用方立即返回未尝试")
+        XCTAssertEqual(opener.openedURLs.count, 1)
+
+        gate.open()
+        let secondOutcome = await second.value
+        guard case .ready(_, let launched) = secondOutcome else {
+            return XCTFail("其它调用方应正常拿到共享拉起结果，实际：\(secondOutcome)")
+        }
+        XCTAssertTrue(launched)
+        XCTAssertEqual(opener.openedURLs.count, 1, "单个调用方取消不应重新拉起")
+    }
+
+    func testCancellingAllCallersCancelsSharedLaunchAndAllowsFreshRetry() async {
+        let initial = ICTRLConnectionStatus.runnerNotRunning("未启动")
+        let probe = StubICTRLProbe(status: initial)
+        let opener = FakeURLOpener()
+        let gate = AsyncGate()
+        opener.openGate = gate
+        let launcher = ICTRLServiceLauncher(
+            probe: probe,
+            opener: opener,
+            configuration: fastConfiguration()
+        )
+        var launchingChanges: [Bool] = []
+        launcher.onLaunchingChanged = { launchingChanges.append($0) }
+
+        let first = Task { @MainActor in
+            await launcher.ensureRunning(baseURL: "http://127.0.0.1:8200", autoLaunch: true)
+        }
+        let second = Task { @MainActor in
+            await launcher.ensureRunning(baseURL: "http://127.0.0.1:8200", autoLaunch: true)
+        }
+        let opening = await waitUntil { opener.openedURLs.count == 1 }
+        XCTAssertTrue(opening)
+        try? await Task.sleep(nanoseconds: 60_000_000)
+
+        first.cancel()
+        second.cancel()
+        let o1 = await first.value
+        let o2 = await second.value
+        XCTAssertEqual(o1, .notAttempted(initial))
+        XCTAssertEqual(o2, .notAttempted(initial))
+        XCTAssertTrue(launchingChanges.isEmpty, "所有调用方取消后共享拉起不应再进入等待状态")
+        XCTAssertFalse(launcher.isLaunching)
+
+        gate.open()
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertTrue(launchingChanges.isEmpty)
+
+        // 旧会话已废弃：新调用应重新尝试一次拉起
+        opener.openGate = nil
+        opener.onOpen = { _ in probe.set(ICTRLConnectionStatus.paired(
+            ICTRLDeviceInfo(deviceID: "dev-1234567890", protocolVersion: "1", serverVersion: "0.1"),
+            expiresAt: nil
+        )) }
+        let retry = await launcher.ensureRunning(baseURL: "http://127.0.0.1:8200", autoLaunch: true)
+        guard case .ready(_, let launched) = retry else {
+            return XCTFail("取消后重新调用应可成功，实际：\(retry)")
+        }
+        XCTAssertTrue(launched)
+        XCTAssertEqual(opener.openedURLs.count, 2, "取消旧会话后应重新拉起一次")
+    }
+
     // MARK: - 设置默认值
 
     func testAutoLaunchSettingDefaultsOnAndLegacyJSONDecodesAsOn() throws {

@@ -333,13 +333,26 @@ final class TaskHistoryTests: XCTestCase {
         guard let record = model.taskHistory.first else { return XCTFail("应有历史记录") }
         XCTAssertGreaterThan(harness.screenshotSource.captureCount, TaskHistoryRecord.maxScreenshotsPerTask,
                              "测试前提：截图数量应超过保留上限")
-        XCTAssertEqual(record.screenshots.count, TaskHistoryRecord.maxScreenshotsPerTask, "每任务最多保留 6 张截图")
-        XCTAssertEqual(harness.historyStore.storedScreenshotReferences.count, TaskHistoryRecord.maxScreenshotsPerTask,
-                       "被淘汰的截图文件应删除")
-        // 保留的应是最近 6 张（序号递增），最新一张等于最后一张截图事件
-        let sequences = record.screenshots.map(\.sequence)
-        XCTAssertEqual(sequences, sequences.sorted(), "保留的截图按时间顺序排列")
-        XCTAssertEqual(sequences.last, model.latestScreenshot?.sequence, "最新一张必须保留")
-        XCTAssertGreaterThan(sequences.first ?? 0, 1, "最早的截图应已被淘汰")
+        // 保留策略：决策帧最多 6 张；慢校验帧（verification）独立保留，不占决策帧名额、不被决策帧淘汰。
+        let decisionScreenshots = record.screenshots.filter { !$0.isVerification }
+        let verificationScreenshots = record.screenshots.filter(\.isVerification)
+        XCTAssertEqual(decisionScreenshots.count, TaskHistoryRecord.maxScreenshotsPerTask,
+                       "决策帧每任务最多保留 6 张")
+        XCTAssertFalse(verificationScreenshots.isEmpty, "慢校验帧应落盘并独立保留")
+        XCTAssertEqual(record.screenshots.count, decisionScreenshots.count + verificationScreenshots.count)
+        XCTAssertEqual(harness.historyStore.storedScreenshotReferences.count, record.screenshots.count,
+                       "被淘汰的决策帧截图文件应删除，保留的决策帧与校验帧缩略图仍在")
+        for shot in verificationScreenshots {
+            XCTAssertNotNil(harness.historyStore.screenshotData(for: shot.reference), "校验帧缩略图不应被淘汰")
+            XCTAssertEqual(shot.role, TaskScreenshotRole.verification.rawValue)
+            if let originalRef = shot.originalReference {
+                XCTAssertNotNil(harness.historyStore.originalData(for: originalRef), "校验帧原图应保留")
+            }
+        }
+        // 保留的决策帧应是最近 6 张（序号递增），整体最新一张等于最后一张截图事件
+        let decisionSequences = decisionScreenshots.map(\.sequence)
+        XCTAssertEqual(decisionSequences, decisionSequences.sorted(), "保留的决策帧按时间顺序排列")
+        XCTAssertGreaterThan(decisionSequences.first ?? 0, 1, "最早的决策帧应已被淘汰")
+        XCTAssertEqual(record.screenshots.last?.sequence, model.latestScreenshot?.sequence, "最新一张必须保留")
     }
 }

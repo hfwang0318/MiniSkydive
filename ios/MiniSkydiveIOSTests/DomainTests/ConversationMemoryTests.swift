@@ -194,4 +194,157 @@ final class ConversationMemoryTests: XCTestCase {
         XCTAssertEqual(messages[1].role, .assistant)
         XCTAssertEqual(messages[1].text, "noop")
     }
+
+    // MARK: - 图片 base64 缓存（报告 Top 4 / §8 机会①）
+
+    func testBase64IsEncodedOncePerFrameAndReusedAcrossBuilds() {
+        let memory = ConversationMemory(maxTurnsBeforeCompaction: 100, keepRecentImages: 6)
+        let data1 = Data([1, 2, 3, 4])
+        let data2 = Data([5, 6, 7, 8])
+        memory.appendUser("step 1", frame: frame(seq: 1, data: data1))
+        memory.appendAssistant("reply 1")
+        memory.appendUser("step 2", frame: frame(seq: 2, data: data2))
+        memory.appendAssistant("reply 2")
+
+        let first = memory.buildOpenAIMessages()
+        XCTAssertEqual(memory.base64EncodingCount, 2, "两帧各编码一次")
+        let firstBase64_1 = first.first { $0.text == "step 1" }?.imageJPEGBase64
+        let firstBase64_2 = first.first { $0.text == "step 2" }?.imageJPEGBase64
+        XCTAssertEqual(firstBase64_1, data1.base64EncodedString())
+        XCTAssertEqual(firstBase64_2, data2.base64EncodedString())
+
+        let second = memory.buildOpenAIMessages()
+        XCTAssertEqual(memory.base64EncodingCount, 2, "重复构建不应再次编码同一帧")
+        let secondBase64_1 = second.first { $0.text == "step 1" }?.imageJPEGBase64
+        let secondBase64_2 = second.first { $0.text == "step 2" }?.imageJPEGBase64
+        XCTAssertEqual(secondBase64_1, firstBase64_1, "同一帧多次构建 base64 一致")
+        XCTAssertEqual(secondBase64_2, firstBase64_2)
+    }
+
+    func testBase64CacheRespectsKeepRecentImagesLimitAndReleasesOldFrames() {
+        let memory = ConversationMemory(maxTurnsBeforeCompaction: 100, keepRecentImages: 2)
+        for i in 1...4 {
+            let data = Data([UInt8(i), UInt8(i), UInt8(i)])
+            memory.appendUser("step \(i)", frame: frame(seq: i, data: data))
+            memory.appendAssistant("reply \(i)")
+        }
+        let first = memory.buildOpenAIMessages()
+        XCTAssertEqual(memory.base64EncodingCount, 2, "只有最近 2 张图需要编码，旧图降级为文本")
+        XCTAssertEqual(first.compactMap(\.imageJPEGBase64).count, 2, "最多保留 keepRecentImages 张带图")
+
+        // 再追加一帧：窗口前移，新的帧编码一次；已出窗的帧不会重新编码。
+        memory.appendUser("step 5", frame: frame(seq: 5, data: Data([9, 9, 9])))
+        memory.appendAssistant("reply 5")
+        let second = memory.buildOpenAIMessages()
+        XCTAssertEqual(memory.base64EncodingCount, 3, "仅新进入窗口的一帧新增一次编码")
+        XCTAssertEqual(second.compactMap(\.imageJPEGBase64).count, 2)
+        let texts = second.map(\.text)
+        XCTAssertTrue(texts.contains { $0.contains("step 3") && !$0.contains("step 5") } || texts.contains("step 3"))
+        let userWithHistory = second.first { $0.text.contains("[Historical screenshot seq=3") }
+        XCTAssertNotNil(userWithHistory, "旧帧应降级为文本占位")
+        XCTAssertNil(userWithHistory?.imageJPEGBase64)
+
+        // 多次构建计数保持稳定
+        _ = memory.buildOpenAIMessages()
+        XCTAssertEqual(memory.base64EncodingCount, 3)
+    }
+
+    func testCompactionDropsOldFramesFromFutureBuilds() {
+        let memory = ConversationMemory(maxTurnsBeforeCompaction: 6, keepRecentImages: 2)
+        for i in 1...10 {
+            memory.appendUser("goal \(i)", frame: frame(seq: i, data: Data([UInt8(i)])))
+            memory.appendAssistant("answer \(i)")
+        }
+        XCTAssertGreaterThan(memory.archivedCount, 0)
+        let messages = memory.buildOpenAIMessages()
+        XCTAssertEqual(messages.compactMap(\.imageJPEGBase64).count, 2, "压缩后仍只发送最近 2 张图")
+        let joined = messages.map(\.text).joined(separator: "\n")
+        XCTAssertFalse(joined.contains("seq=1 "), "已压缩归档的旧帧不再出现在正文")
+    }
+
+    // MARK: - 跨任务记忆边界（报告 §6 风险）
+
+    func testBeginNewTaskInsertsBoundaryAndDropsPreviousTaskImagesButKeepsText() {
+        let memory = ConversationMemory(maxTurnsBeforeCompaction: 100, keepRecentImages: 6)
+        memory.beginNewTask(goal: "在美团买一个粑粑柑")
+        memory.appendUser("用户: 在美团买点粑粑柑", frame: frame(seq: 1))
+        memory.appendAssistant("click 100 200")
+        memory.appendUser("用户: 看一下地址", frame: frame(seq: 2))
+        memory.appendAssistant("say \"地址是 xxx\"")
+
+        // 第二次任务边界：新任务目标，上一任务截图不再作为图片上下文，文本与边界提示保留。
+        memory.beginNewTask(goal: "打开微信")
+        memory.appendUser("打开微信", frame: frame(seq: 3))
+        memory.appendAssistant("open_app \"微信\"")
+
+        let messages = memory.buildOpenAIMessages()
+        let boundary = messages.first { $0.text.hasPrefix("[NEW TASK]") }
+        XCTAssertNotNil(boundary, "应插入 [NEW TASK] 边界提示")
+        XCTAssertTrue(boundary?.text.contains("购物车/结算页面") ?? false, "边界提示应警告不要沿用旧结算页")
+        XCTAssertTrue(boundary?.text.contains("打开微信") ?? false, "边界提示应包含当前目标")
+        XCTAssertNil(boundary?.imageJPEGBase64)
+
+        // 文本上下文保留（支持“看地址”类跨任务延续）
+        let joinedText = messages.map(\.text).joined(separator: "\n")
+        XCTAssertTrue(joinedText.contains("在美团买点粑粑柑"))
+        XCTAssertTrue(joinedText.contains("看一下地址"))
+        XCTAssertTrue(joinedText.contains("地址是 xxx"))
+
+        // 上一任务截图降级为文本占位并标注；不带图片 base64
+        let oldFrameMessages = messages.filter { $0.text.contains("[Historical screenshot seq=1") }
+        XCTAssertEqual(oldFrameMessages.count, 1)
+        XCTAssertNil(oldFrameMessages.first?.imageJPEGBase64)
+        XCTAssertTrue(oldFrameMessages.first?.text.contains("previous task screenshot omitted") ?? false)
+
+        // 仅当前任务的截图作为图片发送
+        let imageMessages = messages.filter { $0.imageJPEGBase64 != nil }
+        XCTAssertEqual(imageMessages.count, 1, "只携带当前任务的截图")
+        XCTAssertEqual(imageMessages.first?.text, "打开微信")
+        XCTAssertEqual(imageMessages.first?.imageJPEGBase64, Data([1, 2, 3, 4]).base64EncodedString())
+    }
+
+    func testBeginNewTaskWithoutHistoryStillEmitsBoundaryAndLegacyBuildUnaffected() {
+        let memory = ConversationMemory()
+        XCTAssertFalse(memory.hasTaskBoundary)
+        XCTAssertEqual(memory.currentTaskGeneration, 0)
+
+        let legacy = ConversationMemory()
+        legacy.appendUser("打开微信", frame: frame(seq: 1))
+        let legacyMessages = legacy.buildOpenAIMessages()
+        XCTAssertFalse(legacyMessages.contains { $0.text.hasPrefix("[NEW TASK]") },
+                       "未调用 beginNewTask 的旧路径不应自动插入边界提示")
+        XCTAssertEqual(legacyMessages.compactMap(\.imageJPEGBase64).count, 1)
+
+        memory.beginNewTask(goal: "新任务")
+        XCTAssertTrue(memory.hasTaskBoundary)
+        XCTAssertEqual(memory.currentTaskGeneration, 1)
+        let messages = memory.buildOpenAIMessages()
+        XCTAssertTrue(messages.contains { $0.text.hasPrefix("[NEW TASK]") && $0.text.contains("新任务") })
+    }
+
+    func testMultipleTaskBoundariesAndCompactionKeepBoundaryAndOnlyCurrentTaskImages() {
+        let memory = ConversationMemory(maxTurnsBeforeCompaction: 8, keepRecentImages: 3)
+        for task in 1...4 {
+            memory.beginNewTask(goal: "任务 \(task)")
+            for step in 1...4 {
+                let seq = task * 10 + step
+                memory.appendUser("任务 \(task) 步骤 \(step)", frame: frame(seq: seq))
+                memory.appendAssistant("reply \(task)-\(step)")
+            }
+        }
+        XCTAssertGreaterThan(memory.archivedCount, 0, "前置：应触发压缩")
+
+        let messages = memory.buildOpenAIMessages()
+        let boundary = messages.first { $0.text.hasPrefix("[NEW TASK]") }
+        XCTAssertNotNil(boundary, "多次边界与压缩后边界提示仍保留")
+        XCTAssertTrue(boundary?.text.contains("任务 4") ?? false)
+        let imageMessages = messages.filter { $0.imageJPEGBase64 != nil }
+        XCTAssertGreaterThanOrEqual(imageMessages.count, 1)
+        XCTAssertLessThanOrEqual(imageMessages.count, 3, "图片数不超过 keepRecentImages")
+        XCTAssertTrue(imageMessages.allSatisfy { $0.text.contains("任务 4") },
+                      "压缩/多次边界后只发送当前任务（任务 4）的截图")
+        let joined = messages.map(\.text).joined(separator: "\n")
+        XCTAssertTrue(joined.contains("任务 4 步骤 4"), "当前任务文本保留")
+        XCTAssertTrue(joined.contains("任务 3"), "旧任务文本在压缩摘要/历史中保留作参考")
+    }
 }

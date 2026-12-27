@@ -58,6 +58,13 @@ final class AppModel {
     @ObservationIgnored private var livePartialPreemptSummary: String?
     /// partial 即时抢先执行在本次任务里是否失败并回落到了模型流程（失败后最终句应允许重新开始任务）。
     @ObservationIgnored private var livePartialPreemptInstantFailed = false
+    /// partial 即时抢先执行的稳定窗口等待任务（候选变化会重计时；final 到达则取消）。
+    @ObservationIgnored private var livePartialInstantPendingTask: Task<Void, Never>?
+    @ObservationIgnored private var livePartialInstantPendingToken = UUID()
+    @ObservationIgnored private var livePartialInstantPendingGoal: String?
+    @ObservationIgnored private var livePartialInstantPendingSignature: String?
+    /// partial 即时抢先执行的稳定窗口（秒）：候选在此时间内未变化/未继续增长才触发。
+    static var partialInstantStabilityWindow: TimeInterval = 0.4
     /// 本句 partial 快模型安全试探的节流状态（对齐 macOS early_action 阈值）。
     @ObservationIgnored private var livePartialEarlyAttempts = 0
     @ObservationIgnored private var livePartialLastAttemptLength = 0
@@ -68,6 +75,10 @@ final class AppModel {
     @ObservationIgnored private var livePartialSpecPendingRaw: String?
     /// 快模型试探进行中收到最终句：等它最多 0.6s 落地后再启动完整任务。
     @ObservationIgnored private var pendingLiveFinalGoal: String?
+    @ObservationIgnored private var pendingLiveFinalConfirmedPayment = false
+    /// 当前进行中的 partial 快模型试探序号与开始时间（审计用）。
+    @ObservationIgnored private var livePartialSpecInFlightAttempt = 0
+    @ObservationIgnored private var livePartialSpecStartedAt: Date?
     /// 用户手动暂停或启动失败后暂停自动监听，避免反复弹窗/报错；点麦克风或重新保存设置后恢复。
     @ObservationIgnored private var liveAutoPaused = false
     /// App 是否处于后台：iOS 不允许在后台新开麦克风会话（已在监听的可以继续），
@@ -95,6 +106,25 @@ final class AppModel {
     @ObservationIgnored var ictrlStopTask: Task<Void, Never>?
     /// 语音关闭时若任务仍在运行：先停止任务，任务停止后再关闭 iCTRL 服务。
     @ObservationIgnored private var pendingICTRLStopAfterTask = false
+    /// iCTRL 启停意图代次：新语音/新任务开始时递增，令旧的防抖停服任务失效。
+    @ObservationIgnored private var ictrlIntentToken = UUID()
+    /// 语音关闭后停服防抖延迟（秒）：期间重新开语音/开始任务则取消，合并多次启停意图。
+    static var ictrlStopDebounce: TimeInterval = 0.45
+    /// 停服前等待在途动作结束的上限（毫秒）。
+    static var ictrlStopWaitActionTimeoutMs: Int = 4_000
+    /// 任务启动前确保 iCTRL 就绪的准备任务与令牌（stop/新任务可取消，旧任务不得继续启动）。
+    @ObservationIgnored private var taskPreparationTask: Task<Void, Never>?
+    @ObservationIgnored private var taskPreparationToken = UUID()
+    @ObservationIgnored private var isPreparingTaskICTRL = false
+    /// 任务开始前写入历史的未归属审计事件（如触发任务的那句 ASR 与 partial 试探），开始任务时一并归档。
+    @ObservationIgnored private var pendingAuditEvents: [TaskAuditEvent] = []
+    @ObservationIgnored private var pendingVerificationRefs: [Int: String] = [:]
+    static let maxPendingAuditEvents = 80
+    /// 上一轮助手是否在询问支付/结算确认（用于裸确认复述确认）。
+    @ObservationIgnored private var pendingPaymentConfirmationPrompt = false
+    @ObservationIgnored private var pendingPaymentPromptText: String?
+    /// 上一句 partial 的时间（无诊断事件时估算句子耗时）。
+    @ObservationIgnored private var lastPartialEventAt: Date?
     /// 云端单次录音是否由语音球发起（转写结束即关闭语音，需要同步关闭 iCTRL）。
     @ObservationIgnored private var cloudVoiceStartedFromOrb = false
     /// 上一次自动拉起失败写入的错误横幅文案（恢复正常时自动清除，不影响其它错误）。
@@ -192,10 +222,15 @@ final class AppModel {
         self.settings = loaded
         container.settingsBox.value = loaded
         self.taskHistory = Self.loadRecoveredHistory(from: container.historyStore)
+        self.liveSpeech.updateContextualStrings(loaded.asr.extraContextualStrings)
 
         // iCTRL 自动拉起阶段变化 → 同步界面上的「正在启动 iCTRL…」状态。
         container.ictrlLauncher.onLaunchingChanged = { [weak self] launching in
-            self?.isLaunchingICTRL = launching
+            guard let self else { return }
+            self.isLaunchingICTRL = launching
+            if launching, self.isRunning {
+                self.caption = "正在启动 iCTRL…"
+            }
         }
 
         // 灵动岛「停止任务」按钮：LiveActivityIntent 在 App 进程内执行，经共享信号桥通知到这里。
@@ -231,7 +266,7 @@ final class AppModel {
 
     /// 是否正在检测/拉起 iCTRL（语音开启前自动拉起或侧边栏手动启动）。
     var isStartingICTRL: Bool {
-        isLaunchingICTRL || isStartingVoice || isStartingICTRLManually
+        isLaunchingICTRL || isStartingVoice || isStartingICTRLManually || isPreparingTaskICTRL
     }
 
     /// iCTRL 状态胶囊文案：已就绪 / 未启动 / 未配对 / 启动中 / 检查中。
@@ -360,6 +395,15 @@ final class AppModel {
                 phase: .starting,
                 title: "正在启动 iCTRL…",
                 detail: "正在拉起 iCTRL 服务，请稍候"
+            )
+        }
+
+        // 0.5 任务启动前正在检测/拉起 iCTRL（可见准备中状态）
+        if isLaunchingICTRL || isPreparingTaskICTRL {
+            return VoiceOrbPresentation(
+                phase: .starting,
+                title: "正在启动 iCTRL…",
+                detail: "正在准备 iCTRL 服务，请稍候"
             )
         }
 
@@ -537,9 +581,17 @@ final class AppModel {
         return records
     }
 
-    /// 开始记录一次新任务到历史（插到最前并落盘）。
+    /// 开始记录一次新任务到历史（插到最前并落盘），写入配置快照并归档开始前缓冲的审计事件。
     private func beginHistoryRecord(goal: String) {
-        let record = TaskHistoryRecord(goal: goal, startedAt: Date())
+        var record = TaskHistoryRecord(
+            goal: goal,
+            startedAt: Date(),
+            configSnapshot: TaskConfigSnapshot(settings: settings)
+        )
+        if !pendingAuditEvents.isEmpty {
+            record.auditEvents = pendingAuditEvents
+            pendingAuditEvents.removeAll()
+        }
         activeTaskRecordID = record.id
         taskHistory.insert(record, at: 0)
         if taskHistory.count > Self.maxHistoryCount {
@@ -562,6 +614,13 @@ final class AppModel {
         taskHistory[index].outcome = outcome
         taskHistory[index].endedAt = max(taskHistory[index].startedAt, endedAt)
         taskHistory[index].finalMessage = message
+        taskHistory[index].appendAuditEvent(TaskAuditEvent(
+            type: TaskAuditEventType.taskStop,
+            payload: [
+                "outcome": .string(outcome.statusTitle),
+                "message": .string(String(message.prefix(200)))
+            ]
+        ))
         historyStore.save(taskHistory[index])
         activeTaskRecordID = nil
     }
@@ -574,29 +633,105 @@ final class AppModel {
         historyStore.save(taskHistory[index])
     }
 
-    /// 把一张截图存入任务历史（只保留最近 `maxScreenshotsPerTask` 张，淘汰最早的文件）。
-    private func recordHistoryScreenshot(_ snapshot: ScreenSnapshot) {
+    /// 把一张截图存入任务历史（新存储接口：记录实际存档/原图尺寸、角色与原图证据；保留策略交给存储）。
+    @discardableResult
+    private func recordHistoryScreenshot(_ snapshot: ScreenSnapshot,
+                                         role: TaskScreenshotRole = .decision) -> StoredScreenshotInfo? {
         guard let id = activeTaskRecordID,
-              let index = taskHistory.firstIndex(where: { $0.id == id }) else { return }
-        guard let reference = historyStore.storeScreenshot(snapshot.jpegData, taskID: id, sequence: snapshot.sequence) else {
-            return
-        }
-        let item = TaskHistoryScreenshot(
+              let index = taskHistory.firstIndex(where: { $0.id == id }) else { return nil }
+        guard let info = historyStore.storeScreenshot(
+            snapshot.jpegData,
+            taskID: id,
             sequence: snapshot.sequence,
-            pixelWidth: snapshot.pixelWidth,
-            pixelHeight: snapshot.pixelHeight,
+            role: role,
+            preserveOriginal: nil
+        ) else {
+            return nil
+        }
+        let item = info.makeHistoryScreenshot(
+            sequence: snapshot.sequence,
             capturedAt: snapshot.capturedAt,
-            reference: reference
+            fallbackOriginalWidth: snapshot.pixelWidth,
+            fallbackOriginalHeight: snapshot.pixelHeight
         )
         taskHistory[index].screenshots.append(item)
-        if taskHistory[index].screenshots.count > TaskHistoryRecord.maxScreenshotsPerTask {
-            let overflow = taskHistory[index].screenshots.count - TaskHistoryRecord.maxScreenshotsPerTask
-            let evicted = taskHistory[index].screenshots.prefix(overflow)
-            taskHistory[index].screenshots.removeFirst(overflow)
-            for item in evicted {
-                historyStore.deleteScreenshot(reference: item.reference)
-            }
+        if role == .verification {
+            pendingVerificationRefs[snapshot.sequence] = info.reference
         }
+        taskHistory[index] = historyStore.applyRetention(to: taskHistory[index])
+        historyStore.save(taskHistory[index])
+        return info
+    }
+
+    /// 追加/合并一轮指标到当前任务历史，并派发 model.call / reflect.decision 审计事件。
+    private func recordTurnMetric(_ metric: TaskTurnMetric) {
+        guard let id = activeTaskRecordID,
+              let index = taskHistory.firstIndex(where: { $0.id == id }) else { return }
+        var merged = metric
+        if merged.callMode == LlmCallMode.slowReflect.rawValue,
+           merged.verifyScreenshotRef == nil,
+           let seq = merged.screenshotSequence,
+           let ref = pendingVerificationRefs[seq] {
+            merged.verifyScreenshotRef = ref
+        }
+        taskHistory[index].appendTurnMetric(merged)
+
+        if merged.callMode == LlmCallMode.slowReflect.rawValue
+            && (merged.reflectDecision != nil || merged.reflectMs != nil || merged.error != nil) {
+            var payload: [String: JSONValue] = [:]
+            if let decision = merged.reflectDecision { payload["decision"] = .string(decision) }
+            if let plan = merged.reflectNextActionPlan { payload["nextActionPlan"] = .string(String(plan.prefix(200))) }
+            if let trigger = merged.reflectTrigger { payload["trigger"] = .string(trigger) }
+            if let ms = merged.reflectMs { payload["ms"] = .double(ms) }
+            if let error = merged.error { payload["error"] = .string(error) }
+            if let ref = merged.verifyScreenshotRef { payload["verifyScreenshotRef"] = .string(ref) }
+            if let seq = merged.screenshotSequence { payload["verifyScreenshotSeq"] = .int(seq) }
+            if let total = merged.usageTotalTokens { payload["usageTotalTokens"] = .int(total) }
+            taskHistory[index].appendAuditEvent(TaskAuditEvent(
+                type: TaskAuditEventType.reflect,
+                payload: payload
+            ))
+        } else if merged.model != nil || merged.callMode == LlmCallMode.fastAction.rawValue {
+            var payload: [String: JSONValue] = [:]
+            if let model = merged.model { payload["model"] = .string(model) }
+            if let mode = merged.callMode { payload["mode"] = .string(mode) }
+            if let step = merged.step { payload["step"] = .int(step) }
+            if let total = merged.totalMs { payload["totalMs"] = .double(total) }
+            if let firstToken = merged.firstTokenAt, let start = merged.requestStartAt {
+                payload["ttftMs"] = .double(max(0, firstToken.timeIntervalSince(start) * 1000))
+            }
+            if let payloadBytes = merged.payloadBytes { payload["payloadBytes"] = .int(payloadBytes) }
+            if let images = merged.imageCount { payload["imageCount"] = .int(images) }
+            if let messages = merged.messageCount { payload["messageCount"] = .int(messages) }
+            if let prompt = merged.usagePromptTokens { payload["promptTokens"] = .int(prompt) }
+            if let completion = merged.usageCompletionTokens { payload["completionTokens"] = .int(completion) }
+            if let error = merged.error { payload["error"] = .string(error) }
+            taskHistory[index].appendAuditEvent(TaskAuditEvent(
+                type: TaskAuditEventType.modelCall,
+                payload: payload
+            ))
+        }
+        historyStore.save(taskHistory[index])
+    }
+
+    /// 记录一条任务级审计事件：任务运行中直接写入当前记录；空闲时先缓冲，下次任务开始时归档。
+    private func recordAuditEvent(_ event: TaskAuditEvent) {
+        if let id = activeTaskRecordID,
+           let index = taskHistory.firstIndex(where: { $0.id == id }) {
+            taskHistory[index].appendAuditEvent(event)
+            historyStore.save(taskHistory[index])
+            return
+        }
+        pendingAuditEvents.append(event)
+        if pendingAuditEvents.count > Self.maxPendingAuditEvents {
+            pendingAuditEvents.removeFirst(pendingAuditEvents.count - Self.maxPendingAuditEvents)
+        }
+    }
+
+    /// 向指定记录追加审计事件（例如阻止新任务时给刚结束的旧任务补记 barge-in/取消在途动作）。
+    private func recordAuditEvent(forRecordID id: UUID, event: TaskAuditEvent) {
+        guard let index = taskHistory.firstIndex(where: { $0.id == id }) else { return }
+        taskHistory[index].appendAuditEvent(event)
         historyStore.save(taskHistory[index])
     }
 
@@ -848,6 +983,7 @@ final class AppModel {
     /// 已运行则刷新状态；未运行则在前台打开 `ictrl://start` 并轮询等待就绪，失败给出可见引导。
     func startOrReconnectICTRL() async {
         guard !isStartingICTRL, !isStoppingICTRL else { return }
+        cancelScheduledICTRLStop()
         isStartingICTRLManually = true
         defer { isStartingICTRLManually = false }
         let outcome = await ictrlLauncher.ensureRunning(baseURL: settings.ictrl.baseURL, autoLaunch: true)
@@ -858,8 +994,10 @@ final class AppModel {
     }
 
     /// 侧边栏手动「停止 iCTRL / 重新连接」中的停止：已配对时通过 RPC `config{stop_server:true}` 优雅停止。
+    /// 停服前等待在途动作结束（有上限），避免停服窗口打断/吞掉动作。
     func stopICTRLManually() async {
         guard !isStoppingICTRL else { return }
+        cancelScheduledICTRLStop()
         let baseURL = settings.ictrl.baseURL
         guard case .paired = ictrlStatus else {
             let message: String
@@ -877,10 +1015,24 @@ final class AppModel {
         }
         isStoppingICTRL = true
         defer { isStoppingICTRL = false }
+        if let reporter = container.executor as? InFlightActionReporting, reporter.isActionInFlight {
+            let detail = reporter.inFlightAction?.description ?? "上一动作"
+            recordAuditEvent(TaskAuditEvent(type: TaskAuditEventType.ictrlWaitAction, payload: [
+                "reason": .string("manual_stop"),
+                "action": .string(detail),
+                "timeoutMs": .int(Self.ictrlStopWaitActionTimeoutMs)
+            ]))
+            let idle = await reporter.waitForInFlightAction(timeoutMs: Self.ictrlStopWaitActionTimeoutMs)
+            recordAuditEvent(TaskAuditEvent(type: TaskAuditEventType.ictrlWaitAction, payload: [
+                "reason": .string("manual_stop"),
+                "idle": .bool(idle)
+            ]))
+        }
         do {
             _ = try await ictrlClient.call(baseURL: baseURL, method: "config", params: ["stop_server": true])
             markICTRLStopped(message: "已停止 iCTRL 服务")
             pairingMessage = "已停止 iCTRL 服务"
+            recordAuditEvent(TaskAuditEvent(type: TaskAuditEventType.ictrlStop, payload: ["reason": .string("manual")]))
         } catch {
             let message = "停止 iCTRL 服务失败：\(Self.describeVoiceError(error))"
             pairingMessage = message
@@ -901,20 +1053,71 @@ final class AppModel {
         syncLiveActivity()
     }
 
-    /// 关闭语音时同步关闭 iCTRL 服务（已配对时 RPC `config{stop_server:true}`；未配对/失败不阻塞 UI）。
+    /// 取消已排队的语音关闭停服（新任务/重新开启语音/手动启动时撤销最后一次停服意图）。
+    private func cancelScheduledICTRLStop() {
+        pendingICTRLStopAfterTask = false
+        ictrlStopTask?.cancel()
+        ictrlStopTask = nil
+        ictrlIntentToken = UUID()
+    }
+
+    /// 关闭语音后停服：防抖（默认 0.45s）合并多次启停；期间重新开语音/开始任务/仍有任务在跑则取消；
+    /// 发 stop_server 前等待在途动作结束（有上限）；失败仍只给非阻塞提示。
     private func scheduleStopICTRLAfterVoiceStop() {
         ictrlStopTask?.cancel()
+        ictrlStopTask = nil
         let baseURL = settings.ictrl.baseURL
         guard case .paired = ictrlStatus else {
             // 未配对无法通过 RPC 停止服务：忽略，不阻塞语音关闭。
             return
         }
+        if isRunning || taskPreparationTask != nil {
+            pendingICTRLStopAfterTask = true
+            return
+        }
+        let intentToken = ictrlIntentToken
+        let debounce = max(0, Self.ictrlStopDebounce)
         ictrlStopTask = Task { [weak self] in
             guard let self else { return }
+            if debounce > 0 {
+                do {
+                    try await Task.sleep(nanoseconds: UInt64(debounce * 1_000_000_000))
+                } catch {
+                    return
+                }
+            }
+            guard !Task.isCancelled else { return }
+            guard self.ictrlIntentToken == intentToken,
+                  !self.isRunning,
+                  self.taskPreparationTask == nil,
+                  !self.isVoiceSessionBeingEnabledForICTRL else { return }
+
+            if let reporter = self.container.executor as? InFlightActionReporting,
+               reporter.isActionInFlight {
+                let detail = reporter.inFlightAction?.description ?? "上一动作"
+                self.recordAuditEvent(TaskAuditEvent(type: TaskAuditEventType.ictrlWaitAction, payload: [
+                    "reason": .string("voice_stop"),
+                    "action": .string(detail),
+                    "timeoutMs": .int(Self.ictrlStopWaitActionTimeoutMs)
+                ]))
+                let idle = await reporter.waitForInFlightAction(timeoutMs: Self.ictrlStopWaitActionTimeoutMs)
+                self.recordAuditEvent(TaskAuditEvent(type: TaskAuditEventType.ictrlWaitAction, payload: [
+                    "reason": .string("voice_stop"),
+                    "idle": .bool(idle)
+                ]))
+                guard !Task.isCancelled else { return }
+                guard self.ictrlIntentToken == intentToken,
+                      !self.isRunning,
+                      self.taskPreparationTask == nil,
+                      !self.isVoiceSessionBeingEnabledForICTRL else { return }
+            }
             do {
                 _ = try await self.ictrlClient.call(baseURL: baseURL, method: "config", params: ["stop_server": true])
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, self.ictrlIntentToken == intentToken else { return }
                 self.markICTRLStopped(message: "已停止 iCTRL 服务")
+                self.recordAuditEvent(TaskAuditEvent(type: TaskAuditEventType.ictrlStop, payload: [
+                    "reason": .string("voice_stop")
+                ]))
             } catch {
                 guard !Task.isCancelled else { return }
                 // 关闭语音已经完成：失败仅以非阻塞提示说明，不切换语音球失败态。
@@ -927,9 +1130,15 @@ final class AppModel {
         }
     }
 
+    /// 是否正在开启语音（开启过程会取消排队中的停服）。
+    private var isVoiceSessionBeingEnabledForICTRL: Bool {
+        isVoiceEnabled && (isStartingVoice || isLiveListening || isRecordingVoice || isTranscribing)
+    }
+
     /// 若关闭语音时任务正在运行：等任务停止事件收尾后再关闭 iCTRL 服务。
     private func flushPendingICTRLStopIfNeeded() {
         guard pendingICTRLStopAfterTask else { return }
+        guard !isRunning, taskPreparationTask == nil else { return }
         pendingICTRLStopAfterTask = false
         guard settings.autoLaunchICTRLEnabled else { return }
         scheduleStopICTRLAfterVoiceStop()
@@ -977,13 +1186,13 @@ final class AppModel {
 
     // MARK: - 任务
 
-    /// 开始任务：校验输入与模型配置 → 清空上一轮 → 确保保活 → 启动 brain 并消费事件流。
+    /// 开始任务：校验输入与模型配置 → 清空上一轮 → 确保保活 → 确保 iCTRL 就绪后启动 brain 并消费事件流。
     func startTask() {
         let goal = taskInput.trimmingCharacters(in: .whitespacesAndNewlines)
         startTask(goal: goal, origin: .manual)
     }
 
-    private func startTask(goal: String, origin: TaskOrigin) {
+    private func startTask(goal: String, origin: TaskOrigin, confirmedPayment: Bool = false) {
         let isPartialInstant = origin == .partialInstant
         guard !goal.isEmpty else {
             if !isPartialInstant {
@@ -1003,8 +1212,33 @@ final class AppModel {
             }
             return
         }
+        // 新任务需要 iCTRL 运行：取消排队中的停服，并递增意图代次使旧的防抖停服失效。
+        cancelScheduledICTRLStop()
         // 上一轮任务仍在运行（如语音 barge-in 新指令、或运行中再次开始）：旧记录按「已停止」收尾到历史。
-        if activeTaskRecordID != nil {
+        if let oldRecordID = activeTaskRecordID {
+            if let inFlight = inFlightActionDescriptionForAudit() {
+                recordAuditEvent(forRecordID: oldRecordID, event: TaskAuditEvent(
+                    type: TaskAuditEventType.taskBargeIn,
+                    name: "new_task_started",
+                    payload: [
+                        "in_flight_action": .string(inFlight),
+                        "discarded": .bool(true)
+                    ]
+                ))
+                recordAuditEvent(forRecordID: oldRecordID, event: TaskAuditEvent(
+                    type: TaskAuditEventType.actionCancelled,
+                    payload: [
+                        "reason": .string("barge_in"),
+                        "action": .string(inFlight),
+                        "discarded": .bool(true)
+                    ]
+                ))
+            } else {
+                recordAuditEvent(forRecordID: oldRecordID, event: TaskAuditEvent(
+                    type: TaskAuditEventType.taskBargeIn,
+                    name: "new_task_started"
+                ))
+            }
             finishHistoryRecord(outcome: .stopped, message: "被新指令中断")
         }
         // 实时监听中开始任务：保持识别继续运行（不关麦克风会话、也不新开）：
@@ -1023,7 +1257,11 @@ final class AppModel {
             // 新任务会取代正在进行的 partial 快模型试探与上一句的抢先执行记录。
             cancelPartialSpeculation()
             resetLivePartialUtteranceState(clearPreempt: true)
+        } else {
+            cancelPendingPartialInstantPreempt(recordAudit: false, reason: "triggered")
         }
+        // 取消上一任务的 iCTRL 准备（旧任务不得继续启动）。
+        cancelTaskPreparation()
         clearLiveActivityTerminalHold()
 
         // 丢弃旧任务的事件消费。
@@ -1042,8 +1280,22 @@ final class AppModel {
             livePartialPreemptInstantFailed = false
         }
         taskInput = ""
+        pendingVerificationRefs.removeAll()
+        // 跨任务记忆边界：新任务不沿用上一任务的截图与结算页上下文（保留跨任务文本供延续）。
+        brain.memory.beginNewTask(goal: goal)
         beginHistoryRecord(goal: goal)
         appendStep(StepLogEntry(step: 0, kind: .user, text: goal))
+        recordAuditEvent(TaskAuditEvent(
+            type: TaskAuditEventType.taskStart,
+            payload: [
+                "origin": .string(Self.originName(origin)),
+                "confirmedPayment": .bool(confirmedPayment),
+                "goalChars": .int(goal.count)
+            ]
+        ))
+        // 新任务开始：之前助手询问支付确认的上下文不再延续（除非本任务本身就是明确确认句）。
+        pendingPaymentConfirmationPrompt = false
+        pendingPaymentPromptText = nil
 
         if isLiveListening || isRecordingVoice {
             // 实时监听/录音占用音频会话并负责后台存活，不启动静音保活（避免切走音频会话）。
@@ -1053,8 +1305,18 @@ final class AppModel {
             audioKeeper.stop()
         }
 
-        // 已检查过且引擎不可达 / 未配对时给出可见提示，但仍允许 brain 运行，让其截图错误反馈到界面。
-        if hasCheckedConnection {
+        let shouldAutoLaunchICTRL = settings.autoLaunchICTRLEnabled
+            && currentScenePhase == .active
+            && !isAppBackgrounded
+        let cachedPaired: Bool = {
+            if hasCheckedConnection, case .paired = ictrlStatus { return true }
+            return false
+        }()
+        isPreparingTaskICTRL = shouldAutoLaunchICTRL && !cachedPaired
+
+        // 仅探测模式（自动拉起关闭/后台）：保持旧行为，已在缓存中确认不可达/未配对时给可见提示，
+        // 但仍允许 brain 运行（截图错误会反馈到界面）；首次探测不主动打断旧测试的静默语义。
+        if !shouldAutoLaunchICTRL, hasCheckedConnection {
             switch ictrlStatus {
             case .runnerNotRunning:
                 setStatusMessage("提示：iCTRL 引擎未启动，任务可能无法截图或执行动作，请检查设置。", style: .warning)
@@ -1067,7 +1329,124 @@ final class AppModel {
 
         let runID = UUID()
         currentRunID = runID
-        let stream = brain.startTask(goal: goal)
+        let preparationToken = UUID()
+        taskPreparationToken = preparationToken
+        let baseURL = settings.ictrl.baseURL
+        taskPreparationTask = Task { [weak self] in
+            guard let self else { return }
+            let outcome = await self.ictrlLauncher.ensureRunning(baseURL: baseURL, autoLaunch: shouldAutoLaunchICTRL)
+            await self.finishTaskPreparation(
+                token: preparationToken,
+                runID: runID,
+                outcome: outcome,
+                goal: goal,
+                confirmedPayment: confirmedPayment,
+                shouldAutoLaunch: shouldAutoLaunchICTRL
+            )
+        }
+        syncLiveActivity()
+    }
+
+    private static func originName(_ origin: TaskOrigin) -> String {
+        switch origin {
+        case .manual: return "manual"
+        case .liveFinal: return "liveFinal"
+        case .partialInstant: return "partialInstant"
+        }
+    }
+
+    private static func connectionStatusKind(_ status: ICTRLConnectionStatus) -> String {
+        switch status {
+        case .paired: return "paired"
+        case .notPaired: return "notPaired"
+        case .runnerNotRunning: return "runnerNotRunning"
+        }
+    }
+
+    /// 取消正在进行的任务启动前 iCTRL 准备（stop / 新任务 / 清空会话）。
+    private func cancelTaskPreparation() {
+        taskPreparationTask?.cancel()
+        taskPreparationTask = nil
+        taskPreparationToken = UUID()
+        isPreparingTaskICTRL = false
+    }
+
+    /// iCTRL 准备结束：就绪后启动 brain；失败/超时给出清晰引导并收尾为 failed，不进入 0.04s 截图失败。
+    private func finishTaskPreparation(token: UUID,
+                                       runID: UUID,
+                                       outcome: ICTRLLaunchOutcome,
+                                       goal: String,
+                                       confirmedPayment: Bool,
+                                       shouldAutoLaunch: Bool) async {
+        guard taskPreparationToken == token, currentRunID == runID else { return }
+        taskPreparationTask = nil
+        isPreparingTaskICTRL = false
+        guard isRunning else { return }
+        await applyLaunchOutcome(outcome)
+        guard taskPreparationToken == token, currentRunID == runID, isRunning else { return }
+        switch outcome {
+        case .ready(let status, let launched):
+            recordAuditEvent(TaskAuditEvent(type: TaskAuditEventType.ictrlReady, payload: [
+                "launched": .bool(launched),
+                "status": .string(Self.connectionStatusKind(status))
+            ]))
+            startBrainRun(goal: goal, runID: runID, confirmedPayment: confirmedPayment)
+        case .failed(let status, let failure):
+            let guidance = Self.guidance(for: failure)
+            recordAuditEvent(TaskAuditEvent(type: TaskAuditEventType.ictrlLaunchFailed, payload: [
+                "failure": .string(Self.launchFailureName(failure)),
+                "status": .string(Self.connectionStatusKind(status))
+            ]))
+            failTaskBeforeBrainStart(message: guidance)
+        case .notAttempted(let status):
+            if shouldAutoLaunch {
+                let guidance = Self.guidance(for: .timedOut)
+                ictrlLaunchGuidance = guidance
+                autoLaunchStatusMessage = guidance
+                setStatusMessage(guidance, style: .error)
+                recordAuditEvent(TaskAuditEvent(type: TaskAuditEventType.ictrlLaunchFailed, payload: [
+                    "failure": .string("notAttempted"),
+                    "status": .string(Self.connectionStatusKind(status))
+                ]))
+                failTaskBeforeBrainStart(message: guidance)
+            } else {
+                // 自动拉起关闭：探测结果只更新状态，继续由 brain 反馈真实错误（保持旧行为）。
+                startBrainRun(goal: goal, runID: runID, confirmedPayment: confirmedPayment)
+            }
+        }
+    }
+
+    private static func launchFailureName(_ failure: ICTRLLaunchFailure) -> String {
+        switch failure {
+        case .notInstalled: return "notInstalled"
+        case .launchFailed: return "launchFailed"
+        case .timedOut: return "timedOut"
+        }
+    }
+
+    /// 任务在启动 brain 前确定失败（如 iCTRL 无法拉起/超时）：清晰报错并收尾历史，环境就绪后可重试。
+    private func failTaskBeforeBrainStart(message: String) {
+        guard isRunning else { return }
+        isRunning = false
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalMessage = trimmed.isEmpty ? "任务未能开始：iCTRL 服务不可用" : trimmed
+        appendStep(StepLogEntry(step: steps.last?.step ?? 0, kind: .error, text: "任务未能开始：\(finalMessage)"))
+        caption = finalMessage
+        phase = .failed(message: finalMessage)
+        finishHistoryRecord(outcome: .failed(message: finalMessage), message: finalMessage)
+        beginLiveActivityTerminalHold()
+        finishKeepAliveIfNeeded()
+        resumeLiveListeningIfVoiceEnabled()
+        flushPendingICTRLStopIfNeeded()
+        syncLiveActivity()
+    }
+
+    /// 真正启动 brain 并消费事件流（iCTRL 就绪后调用）。
+    private func startBrainRun(goal: String, runID: UUID, confirmedPayment: Bool) {
+        guard currentRunID == runID, isRunning else { return }
+        if caption == "正在启动 iCTRL…" { caption = "" }
+        let stream = brain.startTask(goal: goal, confirmedPayment: confirmedPayment)
+        eventTask?.cancel()
         eventTask = Task { [weak self] in
             for await event in stream {
                 if Task.isCancelled { break }
@@ -1077,23 +1456,77 @@ final class AppModel {
             guard let self, self.currentRunID == runID else { return }
             self.handleStreamEnded(runID: runID)
         }
-        syncLiveActivity()
     }
 
-    /// 停止当前任务。立即在字幕显示「正在停止…」，随后由 `.stopped` 事件收尾为「已停止」。
+    /// 用于审计/步骤记录的当前在途动作描述（优先执行桥真实在途 RPC，其次 brain 正在执行的动作）。
+    private func inFlightActionDescriptionForAudit() -> String? {
+        if let reporter = container.executor as? InFlightActionReporting,
+           let info = reporter.inFlightAction {
+            return info.description
+        }
+        if let raw = brain.inFlightActionDescription, !raw.isEmpty {
+            return raw
+        }
+        return nil
+    }
+
+    /// 停止当前任务。立即在字幕显示「正在停止…」，随后由 `.stopped` 事件收尾为「已停止」；
+    /// 在途动作显式记录为取消/丢弃结果（iCTRL 端动作不可取消，结果不再被消费）。
     func stopTask() {
+        let wasPreparing = taskPreparationTask != nil
+        let inFlightAction = inFlightActionDescriptionForAudit()
         let wasRunning = isRunning
+        cancelTaskPreparation()
         cancelPartialSpeculation()
+        cancelPendingPartialInstantPreempt(recordAudit: false, reason: "stopped")
         pendingLiveFinalGoal = nil
+        pendingLiveFinalConfirmedPayment = false
         brain.stop()
         if wasRunning {
             caption = "正在停止…"
+            if let inFlightAction {
+                appendStep(StepLogEntry(
+                    step: steps.last?.step ?? 0,
+                    kind: .info,
+                    text: "取消/丢弃在途动作：\(inFlightAction)（iCTRL 端动作不可取消，结果不再被消费）"
+                ))
+                recordAuditEvent(TaskAuditEvent(
+                    type: TaskAuditEventType.actionCancelled,
+                    payload: [
+                        "reason": .string("user_stop"),
+                        "action": .string(inFlightAction),
+                        "discarded": .bool(true)
+                    ]
+                ))
+            }
             appendStep(StepLogEntry(step: steps.last?.step ?? 0, kind: .info, text: "已请求停止任务"))
         }
         // 兜底：若事件流已结束（例如流在 stop 前自然结束），及时复位界面运行状态。
         if !brain.isRunning {
-            scheduleStopFallback()
+            if wasPreparing {
+                currentRunID = UUID()
+                finalizeStoppedTaskWithoutBrain()
+            } else {
+                scheduleStopFallback()
+            }
         }
+        syncLiveActivity()
+    }
+
+    /// 任务在 iCTRL 准备阶段被停止（brain 尚未启动）：直接收尾为已停止。
+    private func finalizeStoppedTaskWithoutBrain() {
+        isRunning = false
+        phase = .stopped
+        if caption.isEmpty || caption == "正在停止…" || caption == "正在启动 iCTRL…" {
+            caption = "已停止"
+        }
+        if activeTaskRecordID != nil {
+            finishHistoryRecord(outcome: .stopped, message: "已停止")
+        }
+        beginLiveActivityTerminalHold()
+        finishKeepAliveIfNeeded()
+        resumeLiveListeningIfVoiceEnabled()
+        flushPendingICTRLStopIfNeeded()
         syncLiveActivity()
     }
 
@@ -1102,13 +1535,20 @@ final class AppModel {
         if activeTaskRecordID != nil {
             finishHistoryRecord(outcome: .stopped, message: "会话已清空")
         }
+        cancelTaskPreparation()
         cancelRecordingIfNeeded()
         cancelPartialSpeculation()
         resetLivePartialUtteranceState(clearPreempt: true)
+        cancelPendingPartialInstantPreempt(recordAudit: false, reason: "cleared")
         eventTask?.cancel()
         eventTask = nil
         currentRunID = UUID()
         brain.clearSession()
+        pendingAuditEvents.removeAll()
+        pendingVerificationRefs.removeAll()
+        pendingPaymentConfirmationPrompt = false
+        pendingPaymentPromptText = nil
+        lastPartialEventAt = nil
         steps.removeAll()
         caption = ""
         latestScreenshot = nil
@@ -1138,11 +1578,18 @@ final class AppModel {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         if settings.asr.autoStartTask && !isTranscribing && !isStartingRecording {
-            liveBaseInput = ""
-            liveCommittedText = ""
-            taskInput = trimmed
-            statusMessage = nil
-            startTask()
+            let verdict = evaluateVoiceIntentForExecution(text: trimmed)
+            switch verdict {
+            case .requireExplicitPaymentConfirmation(let prompt):
+                presentPaymentConfirmationReprompt(prompt, textForInput: trimmed)
+                return
+            case .start(let confirmPayment):
+                liveBaseInput = ""
+                liveCommittedText = ""
+                taskInput = trimmed
+                statusMessage = nil
+                startTask(goal: trimmed, origin: .liveFinal, confirmedPayment: confirmPayment)
+            }
         } else {
             appendTranscriptToInput(trimmed)
             liveBaseInput = taskInput.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1174,10 +1621,8 @@ final class AppModel {
             return
         }
         liveAutoPaused = false
-        // 用户重新开启语音：取消之前排队中的关闭 iCTRL 请求。
-        pendingICTRLStopAfterTask = false
-        ictrlStopTask?.cancel()
-        ictrlStopTask = nil
+        // 用户重新开启语音：取消之前排队中的关闭 iCTRL 请求并递增意图代次。
+        cancelScheduledICTRLStop()
         isVoiceEnabled = true
         statusMessage = nil
         let shouldAutoLaunch = settings.autoLaunchICTRLEnabled && currentScenePhase == .active && !isAppBackgrounded
@@ -1450,6 +1895,7 @@ final class AppModel {
         switch event {
         case .partial(let text):
             guard isLiveListening else { return }
+            recordASRAuditEvent(isFinal: false, text: text)
             // 任务执行中：识别保持运行但不把中间结果写进界面/灵动岛（避免打断任务字幕）；
             // 识别收尾的那一句（final）才作为新指令处理。
             if isRunning { return }
@@ -1462,10 +1908,16 @@ final class AppModel {
             maybePreemptOnPartial(candidate: candidate, rawPartial: text)
         case .final(let text):
             guard isLiveListening else { return }
+            recordASRAuditEvent(isFinal: true, text: text)
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             if isRunning {
                 // partial 即时抢先执行已覆盖同一句：不当作新指令重启，等它自己完成。
                 if !trimmed.isEmpty, consumePartialPreemptForFinalIfMatches(trimmed) {
+                    recordAuditEvent(TaskAuditEvent(
+                        type: TaskAuditEventType.speculativePartial,
+                        name: "preempt_deduped_by_final",
+                        payload: ["context": .string("running_task")]
+                    ))
                     return
                 }
                 // barge-in：任务执行中识别到新的一句 → 中止当前动作并开始新任务（或只填入输入框）
@@ -1479,8 +1931,15 @@ final class AppModel {
             }
             // partial 即时抢先执行已完成同一句：最终句只做去重，不重复启动/启动第二次。
             if consumePartialPreemptForFinalIfMatches(trimmed) {
+                recordAuditEvent(TaskAuditEvent(
+                    type: TaskAuditEventType.speculativePartial,
+                    name: "preempt_deduped_by_final",
+                    payload: ["context": .string("idle")]
+                ))
                 return
             }
+            // 正在稳定窗口等待的 partial 即时抢先：final 到达直接走最终句（立即执行、只启动一次）。
+            cancelPendingPartialInstantPreempt(recordAudit: true, reason: "final_arrived")
             // 新的一句：重置 partial 抢先执行/快模型试探计数（in-flight 试探单独等待落地）。
             resetLivePartialUtteranceState(clearPreempt: true)
             liveCommittedText = Self.joinVoiceParts([liveCommittedText, trimmed])
@@ -1492,12 +1951,32 @@ final class AppModel {
             if settings.asr.autoStartTask && !isTranscribing {
                 let goal = taskInput.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !goal.isEmpty {
-                    if livePartialSpecInFlight {
-                        // 正在进行的 partial 安全试探最多再等 0.6s 落地，再交给完整任务续上。
-                        pendingLiveFinalGoal = goal
-                        schedulePartialSpeculationTimeout()
-                    } else {
-                        startTask(goal: goal, origin: .liveFinal)
+                    let verdict = evaluateVoiceIntentForExecution(text: trimmed)
+                    switch verdict {
+                    case .requireExplicitPaymentConfirmation(let prompt):
+                        // 低置信度支付词 / 裸确认且上一轮在问支付：不直接开始敏感执行，先复述确认。
+                        // 清空本轮被拦下的候选文本，避免用户下一句明确确认/新指令与之拼接。
+                        cancelPartialSpeculation()
+                        pendingLiveFinalGoal = nil
+                        pendingLiveFinalConfirmedPayment = false
+                        liveCommittedText = ""
+                        taskInput = ""
+                        presentPaymentConfirmationReprompt(prompt, textForInput: nil)
+                        return
+                    case .start(let confirmPayment):
+                        if livePartialSpecInFlight {
+                            // 正在进行的 partial 安全试探最多再等 0.6s 落地，再交给完整任务续上。
+                            recordAuditEvent(TaskAuditEvent(
+                                type: TaskAuditEventType.speculativePartial,
+                                name: "final_wait",
+                                payload: ["confirmPayment": .bool(confirmPayment)]
+                            ))
+                            pendingLiveFinalGoal = goal
+                            pendingLiveFinalConfirmedPayment = confirmPayment
+                            schedulePartialSpeculationTimeout()
+                        } else {
+                            startTask(goal: goal, origin: .liveFinal, confirmedPayment: confirmPayment)
+                        }
                     }
                 }
             }
@@ -1519,10 +1998,137 @@ final class AppModel {
         }
     }
 
+    // MARK: - 语音审计 / 支付确认守卫
+
+    /// 记录 ASR partial/final 审计事件：时间戳、脱敏文本摘要、字数、置信度、耗时/来源/触发原因。
+    private func recordASRAuditEvent(isFinal: Bool, text: String) {
+        let diag = liveSpeech.lastDiagnosticEvent
+        let confidence = (isFinal ? liveSpeech.lastFinalConfidence : liveSpeech.lastPartialConfidence)
+            ?? diag?.confidence?.average
+        let summary = SpeechDiagnosticTracker.summarize(text, privacy: .default)
+        var payload: [String: JSONValue] = [
+            "textSummary": .string(summary),
+            "textChars": .int(text.count),
+            "source": .string(diag?.source ?? (isLiveVoiceMode ? "system" : "cloud")),
+            "isFinal": .bool(isFinal)
+        ]
+        if let confidence { payload["confidence"] = .double(confidence) }
+        if let diag {
+            if let utteranceMs = diag.utteranceMs { payload["utteranceMs"] = .double(utteranceMs) }
+            if let gapMs = diag.sincePreviousEventMs { payload["gapMs"] = .double(gapMs) }
+            if let trigger = diag.trigger { payload["trigger"] = .string(trigger) }
+            payload["onDevice"] = .bool(diag.requiresOnDeviceRecognition)
+        } else if isFinal, let start = lastPartialEventAt {
+            payload["utteranceMs"] = .double(max(0, Date().timeIntervalSince(start) * 1000))
+        }
+        if !isFinal {
+            if lastPartialEventAt == nil { lastPartialEventAt = Date() }
+        } else {
+            lastPartialEventAt = nil
+        }
+        recordAuditEvent(TaskAuditEvent(
+            type: isFinal ? TaskAuditEventType.asrFinal : TaskAuditEventType.asrPartial,
+            payload: payload
+        ))
+    }
+
+    private enum VoiceIntentVerdict {
+        case start(confirmPayment: Bool)
+        case requireExplicitPaymentConfirmation(prompt: String)
+    }
+
+    /// 结合 ASR 置信度与上一轮支付确认语境，判断该最终句能否直接开始执行：
+    /// - 低置信度 + 支付/下单敏感词：先复述确认，不直接开始；
+    /// - 裸确认（好/嗯/对/确认/去吧…）且上一轮在询问支付确认：即使置信度高也要求明确说「确认支付」；
+    /// - 高置信度敏感词且是明确确认句：放行并标记一次性支付确认；
+    /// - 普通高置信度指令（打开美团等）：正常放行。
+    private func evaluateVoiceIntentForExecution(text: String) -> VoiceIntentVerdict {
+        let diag = liveSpeech.lastDiagnosticEvent
+        let confidence = liveSpeech.lastFinalConfidence ?? diag?.confidence?.average
+        let decision = VoiceIntentGuard.evaluate(text: text, confidence: confidence, policy: .default)
+        let isInstantNonPayment = InstantCommandMatcher.match(text) != nil
+        let sensitive = decision.hasSensitiveKeyword && !isInstantNonPayment
+        let lowConfidenceSensitive = sensitive && decision.isLowConfidence
+        let bareInPaymentPrompt = decision.isBareConfirmation && pendingPaymentConfirmationPrompt
+        let summary = SpeechDiagnosticTracker.summarize(text, privacy: .default)
+
+        if lowConfidenceSensitive || bareInPaymentPrompt {
+            let context: String
+            if let existing = pendingPaymentPromptText, !existing.isEmpty {
+                context = existing
+            } else if let keyword = decision.matchedKeywords.first {
+                context = "与「\(keyword)」相关的操作"
+            } else {
+                context = "刚才的「\(summary)」"
+            }
+            let prompt = "为避免误操作，请先确认：\(context)。如确实要执行，请完整说出「确认支付」或「立即支付」。"
+            recordAuditEvent(TaskAuditEvent(
+                type: TaskAuditEventType.paymentGuard,
+                name: "requires_explicit_confirmation",
+                payload: [
+                    "textSummary": .string(summary),
+                    "confidence": confidence.map { JSONValue.double($0) } ?? .null,
+                    "reasons": .array(decision.reasons.map { .string($0.rawValue) }),
+                    "matchedKeywords": .array(decision.matchedKeywords.map { .string($0) }),
+                    "lowConfidenceSensitive": .bool(lowConfidenceSensitive),
+                    "bareConfirmationInPaymentPrompt": .bool(bareInPaymentPrompt)
+                ]
+            ))
+            return .requireExplicitPaymentConfirmation(prompt: prompt)
+        }
+
+        let explicitConfirmation = sensitive
+            && !decision.isLowConfidence
+            && PaymentGuard.goalExplicitlyConfirmsPayment(text)
+        if explicitConfirmation {
+            recordAuditEvent(TaskAuditEvent(
+                type: TaskAuditEventType.paymentConfirm,
+                name: "explicit_payment_confirmation",
+                payload: [
+                    "textSummary": .string(summary),
+                    "confidence": confidence.map { JSONValue.double($0) } ?? .null,
+                    "matchedKeywords": .array(decision.matchedKeywords.map { .string($0) })
+                ]
+            ))
+        }
+        return .start(confirmPayment: explicitConfirmation)
+    }
+
+    /// 需要明确确认时：展示复述确认文案（字幕 + 顶部提示），不开始任务、不把裸确认当支付授权。
+    private func presentPaymentConfirmationReprompt(_ prompt: String, textForInput: String?) {
+        if let textForInput { taskInput = textForInput }
+        caption = prompt
+        setStatusMessage(prompt, style: .warning)
+        syncLiveActivity()
+    }
+
+    /// 根据助手输出更新「上一轮是否在询问支付/结算确认」语境（用于下一句裸确认复述）。
+    private func updatePaymentPromptContext(fromAssistantText text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if Self.isPaymentConfirmationPrompt(trimmed) {
+            pendingPaymentConfirmationPrompt = true
+            pendingPaymentPromptText = String(trimmed.prefix(120))
+        } else {
+            pendingPaymentConfirmationPrompt = false
+            pendingPaymentPromptText = nil
+        }
+    }
+
+    /// 助手输出是否在向用户询问/要求确认支付或结算。
+    private static func isPaymentConfirmationPrompt(_ text: String) -> Bool {
+        let lowered = text.lowercased()
+        let paymentWords = ["支付", "付款", "下单", "结算", "买单", "pay", "checkout", "order"]
+        guard paymentWords.contains(where: { lowered.contains($0) }) else { return false }
+        let confirmWords = ["确认", "是否", "要不要", "吗", "？", "?", "请确认", "明确"]
+        return confirmWords.contains { lowered.contains($0) }
+    }
+
     // MARK: - Partial 抢先执行（对齐 macOS early_action_on_partial）
 
     /// partial 文本到达时尝试抢先执行：
-    /// 1) 明确的单步指令（打开 App / URL、回桌面、锁屏、等待）走零模型即时快路径，不等最终句；
+    /// 1) 明确的单步指令（打开 App / URL、回桌面、锁屏、等待）走零模型即时快路径，
+    ///    但要求候选文本在稳定窗口内未变化/未继续增长（避免“打开美”→“打开美图秀秀”误启动）；
     /// 2) 其余文本达到字数阈值后，用快模型（关闭思考）输出一条安全、可逆的准备动作或 noop。
     private func maybePreemptOnPartial(candidate: String, rawPartial: String) {
         guard settings.asr.autoStartTask,
@@ -1534,22 +2140,136 @@ final class AppModel {
         let goal = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !goal.isEmpty else { return }
 
-        // 1) 零模型即时快路径（同一句只触发一次）
-        if livePartialPreemptSignature == nil, let cmd = InstantCommandMatcher.match(goal) {
-            livePartialPreemptSignature = cmd.raw.lowercased()
+        let partialDiag = liveSpeech.lastDiagnosticEvent
+        let partialConfidence = liveSpeech.lastPartialConfidence ?? partialDiag?.confidence?.average
+        let intent = VoiceIntentGuard.evaluate(text: goal, confidence: partialConfidence, policy: .default)
+        let instantCmd = InstantCommandMatcher.match(goal)
+
+        if livePartialInstantPendingTask != nil {
+            if let cmd = instantCmd {
+                let signature = cmd.raw.lowercased()
+                let normalizedGoal = Self.normalizeEarlyIntent(goal)
+                let samePending = livePartialInstantPendingSignature == signature
+                    && livePartialInstantPendingGoal.map(Self.normalizeEarlyIntent) == normalizedGoal
+                if samePending {
+                    // 同一候选重复到达：保持稳定计时，不重置也不重复排期。
+                    return
+                }
+            }
+            // 候选继续增长/改写：取消旧计时并按新候选重新评估。
+            cancelPendingPartialInstantPreempt(recordAudit: true, reason: "candidate_changed")
+            livePartialPreemptSignature = nil
+            livePartialPreemptGoal = nil
+        }
+
+        // 1) 零模型即时快路径（同一句只触发一次；稳定窗口后触发）
+        if livePartialPreemptSignature == nil, let cmd = instantCmd {
+            if intent.hasSensitiveKeyword && intent.isLowConfidence {
+                recordAuditEvent(TaskAuditEvent(
+                    type: TaskAuditEventType.speculativePartial,
+                    name: "skipped",
+                    payload: [
+                        "reason": .string("payment_low_confidence_partial"),
+                        "candidateSummary": .string(SpeechDiagnosticTracker.summarize(goal, privacy: .default))
+                    ]
+                ))
+                return
+            }
+            let signature = cmd.raw.lowercased()
+            livePartialPreemptSignature = signature
             livePartialPreemptGoal = goal
             livePartialPreemptCompletedAt = nil
             livePartialPreemptSummary = nil
             cancelPartialSpeculation()
             resetLivePartialUtteranceState(clearPreempt: false)
-            startTask(goal: goal, origin: .partialInstant)
+            schedulePartialInstantPreempt(goal: goal, signature: signature)
             return
         }
-        // 本句已抢先执行过（或正在执行）：等待最终句衔接，不再叠加其它猜测动作。
-        guard livePartialPreemptSignature == nil else { return }
+        // 本句已抢先执行过（或正在执行/等待稳定）：等待最终句衔接，不再叠加其它猜测动作。
+        guard livePartialPreemptSignature == nil, livePartialInstantPendingTask == nil else { return }
+
+        if intent.hasSensitiveKeyword && intent.isLowConfidence {
+            recordAuditEvent(TaskAuditEvent(
+                type: TaskAuditEventType.speculativePartial,
+                name: "skipped",
+                payload: [
+                    "reason": .string("payment_low_confidence_partial"),
+                    "candidateSummary": .string(SpeechDiagnosticTracker.summarize(goal, privacy: .default))
+                ]
+            ))
+            return
+        }
 
         // 2) 快模型安全试探（一条安全动作 / noop）
         maybeStartPartialSpeculation(candidate: goal, rawPartial: rawPartial)
+    }
+
+    /// 稳定窗口计时：候选文本在 `partialInstantStabilityWindow` 内未变化/未继续增长才启动即时任务。
+    private func schedulePartialInstantPreempt(goal: String, signature: String) {
+        let token = UUID()
+        livePartialInstantPendingToken = token
+        livePartialInstantPendingGoal = goal
+        livePartialInstantPendingSignature = signature
+        let window = max(0, Self.partialInstantStabilityWindow)
+        recordAuditEvent(TaskAuditEvent(
+            type: TaskAuditEventType.speculativePartial,
+            name: "partial_instant_scheduled",
+            payload: [
+                "candidateSummary": .string(SpeechDiagnosticTracker.summarize(goal, privacy: .default)),
+                "signature": .string(signature),
+                "windowMs": .double(window * 1000)
+            ]
+        ))
+        livePartialInstantPendingTask = Task { [weak self] in
+            guard let self else { return }
+            if window > 0 {
+                do {
+                    try await Task.sleep(nanoseconds: UInt64(window * 1_000_000_000))
+                } catch {
+                    return
+                }
+            }
+            guard !Task.isCancelled, self.livePartialInstantPendingToken == token else { return }
+            self.livePartialInstantPendingTask = nil
+            self.livePartialInstantPendingGoal = nil
+            self.livePartialInstantPendingSignature = nil
+            guard self.isLiveListening,
+                  !self.isRunning,
+                  !self.isTranscribing,
+                  !self.isStartingRecording,
+                  self.livePartialPreemptSignature == signature else { return }
+            self.recordAuditEvent(TaskAuditEvent(
+                type: TaskAuditEventType.speculativePartial,
+                name: "partial_instant_triggered",
+                payload: [
+                    "candidateSummary": .string(SpeechDiagnosticTracker.summarize(goal, privacy: .default)),
+                    "signature": .string(signature)
+                ]
+            ))
+            self.startTask(goal: goal, origin: .partialInstant)
+        }
+    }
+
+    /// 取消稳定窗口中待触发的 partial 即时抢先；`recordAudit` 为 true 时记录审计事件。
+    private func cancelPendingPartialInstantPreempt(recordAudit: Bool, reason: String) {
+        let hasPending = livePartialInstantPendingTask != nil || livePartialInstantPendingSignature != nil
+        let pendingGoal = livePartialInstantPendingGoal
+        let pendingSignature = livePartialInstantPendingSignature
+        livePartialInstantPendingTask?.cancel()
+        livePartialInstantPendingTask = nil
+        livePartialInstantPendingToken = UUID()
+        livePartialInstantPendingGoal = nil
+        livePartialInstantPendingSignature = nil
+        guard recordAudit, hasPending else { return }
+        recordAuditEvent(TaskAuditEvent(
+            type: TaskAuditEventType.speculativePartial,
+            name: "partial_instant_cancelled",
+            payload: [
+                "reason": .string(reason),
+                "candidateSummary": .string(SpeechDiagnosticTracker.summarize(pendingGoal ?? "", privacy: .default)),
+                "signature": .string(pendingSignature ?? "")
+            ]
+        ))
     }
 
     private func maybeStartPartialSpeculation(candidate: String, rawPartial: String) {
@@ -1575,6 +2295,18 @@ final class AppModel {
 
         livePartialEarlyAttempts += 1
         livePartialLastAttemptLength = cleaned.count
+        livePartialSpecInFlightAttempt = livePartialEarlyAttempts
+        livePartialSpecStartedAt = Date()
+        recordAuditEvent(TaskAuditEvent(
+            type: TaskAuditEventType.speculativePartial,
+            name: "attempt",
+            payload: [
+                "attempt": .int(livePartialEarlyAttempts),
+                "candidateSummary": .string(SpeechDiagnosticTracker.summarize(candidate, privacy: .default)),
+                "candidateChars": .int(candidate.count),
+                "rawPartialChars": .int(rawPartial.count)
+            ]
+        ))
         let token = UUID()
         livePartialSpecToken = token
         livePartialSpecInFlight = true
@@ -1590,6 +2322,53 @@ final class AppModel {
         guard token == livePartialSpecToken else { return }
         livePartialSpecInFlight = false
         livePartialSpecTask = nil
+        let attempt = livePartialSpecInFlightAttempt
+        let startedAt = livePartialSpecStartedAt
+        livePartialSpecStartedAt = nil
+        livePartialSpecInFlightAttempt = 0
+
+        let elapsedMs = outcome.durationMs ?? startedAt.map { max(0, Date().timeIntervalSince($0) * 1000) }
+        let decisionText: String
+        if outcome.acted, let command = outcome.command {
+            decisionText = command.verb.rawValue
+        } else if outcome.errorMessage != nil {
+            decisionText = "error"
+        } else if let command = outcome.command {
+            decisionText = "\(command.verb.rawValue)_not_executed"
+        } else {
+            let trimmed = outcome.raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            decisionText = trimmed.isEmpty ? "empty" : "none"
+        }
+        var payload: [String: JSONValue] = [
+            "attempt": .int(attempt),
+            "decision": .string(decisionText),
+            "acted": .bool(outcome.acted),
+            "committed": .bool(outcome.acted),
+            "cancelledByFinal": .bool(false),
+            "finalArrivedDuringSpeculation": .bool(pendingLiveFinalGoal != nil)
+        ]
+        if let elapsedMs { payload["durationMs"] = .double(elapsedMs) }
+        if let seq = outcome.screenshotSequence { payload["screenshotSequence"] = .int(seq) }
+        if let rpc = outcome.screenshotRpcMs { payload["screenshotRpcMs"] = .double(rpc) }
+        if let decode = outcome.screenshotDecodeMs { payload["screenshotDecodeMs"] = .double(decode) }
+        if let actionMs = outcome.actionRpcMs { payload["actionRpcMs"] = .double(actionMs) }
+        let trimmedRaw = outcome.raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedRaw.isEmpty { payload["rawSummary"] = .string(String(trimmedRaw.prefix(120))) }
+        if let message = outcome.errorMessage { payload["error"] = .string(String(message.prefix(160))) }
+        if let metrics = outcome.metrics {
+            payload["model"] = .string(metrics.model)
+            payload["payloadBytes"] = .int(metrics.payloadBytes)
+            payload["imageCount"] = .int(metrics.imageCount)
+            payload["messageCount"] = .int(metrics.messageCount)
+            if let ttft = metrics.timeToFirstTokenMs { payload["ttftMs"] = .double(ttft) }
+            if let total = metrics.totalMs { payload["totalMs"] = .double(total) }
+            if let err = metrics.error { payload["metricError"] = .string(err) }
+        }
+        recordAuditEvent(TaskAuditEvent(
+            type: TaskAuditEventType.speculativePartial,
+            name: "outcome",
+            payload: payload
+        ))
 
         if outcome.acted, let command = outcome.command {
             applySpeculativeOutcome(outcome, command: command)
@@ -1603,7 +2382,9 @@ final class AppModel {
         }
 
         let pendingFinal = pendingLiveFinalGoal
+        let pendingConfirmPayment = pendingLiveFinalConfirmedPayment
         pendingLiveFinalGoal = nil
+        pendingLiveFinalConfirmedPayment = false
         let pendingCandidate = livePartialSpecPendingCandidate
         let pendingRaw = livePartialSpecPendingRaw
         livePartialSpecPendingCandidate = nil
@@ -1613,7 +2394,7 @@ final class AppModel {
             guard isLiveListening, !isRunning, !isTranscribing else { return }
             let goal = pendingFinal.trimmingCharacters(in: .whitespacesAndNewlines)
             if !goal.isEmpty {
-                startTask(goal: goal, origin: .liveFinal)
+                startTask(goal: goal, origin: .liveFinal, confirmedPayment: pendingConfirmPayment)
             }
             return
         }
@@ -1636,14 +2417,27 @@ final class AppModel {
             self.livePartialSpecInFlight = false
             self.livePartialSpecPendingCandidate = nil
             self.livePartialSpecPendingRaw = nil
+            let attempt = self.livePartialSpecInFlightAttempt
+            self.livePartialSpecInFlightAttempt = 0
+            self.livePartialSpecStartedAt = nil
+            self.recordAuditEvent(TaskAuditEvent(
+                type: TaskAuditEventType.speculativePartial,
+                name: "timeout_cancelled",
+                payload: [
+                    "attempt": .int(attempt),
+                    "cancelledByFinal": .bool(true)
+                ]
+            ))
             let goal = self.pendingLiveFinalGoal
+            let confirmPayment = self.pendingLiveFinalConfirmedPayment
             self.pendingLiveFinalGoal = nil
+            self.pendingLiveFinalConfirmedPayment = false
             guard let goal,
                   !goal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   self.isLiveListening,
                   !self.isRunning,
                   !self.isTranscribing else { return }
-            self.startTask(goal: goal, origin: .liveFinal)
+            self.startTask(goal: goal, origin: .liveFinal, confirmedPayment: confirmPayment)
         }
     }
 
@@ -1657,6 +2451,7 @@ final class AppModel {
         if command.verb == .say, let spoken = outcome.spokenText, !spoken.isEmpty {
             appendStep(StepLogEntry(step: stepNo, kind: .model, text: command.raw))
             caption = spoken
+            updatePaymentPromptContext(fromAssistantText: spoken)
         } else {
             appendStep(StepLogEntry(step: stepNo, kind: .action, text: command.raw))
             appendStep(StepLogEntry(step: stepNo, kind: .result, text: outcome.detail))
@@ -1695,6 +2490,8 @@ final class AppModel {
         livePartialSpecInFlight = false
         livePartialSpecPendingCandidate = nil
         livePartialSpecPendingRaw = nil
+        livePartialSpecInFlightAttempt = 0
+        livePartialSpecStartedAt = nil
     }
 
     private func resetLivePartialUtteranceState(clearPreempt: Bool) {
@@ -1703,7 +2500,9 @@ final class AppModel {
         livePartialSpecPendingCandidate = nil
         livePartialSpecPendingRaw = nil
         pendingLiveFinalGoal = nil
+        pendingLiveFinalConfirmedPayment = false
         if clearPreempt {
+            cancelPendingPartialInstantPreempt(recordAudit: false, reason: "reset")
             livePartialPreemptSignature = nil
             livePartialPreemptGoal = nil
             livePartialPreemptCompletedAt = nil
@@ -1990,6 +2789,7 @@ final class AppModel {
         settingsStore.save(sanitized)
         settings = sanitized
         container.settingsBox.value = sanitized
+        liveSpeech.updateContextualStrings(sanitized.asr.extraContextualStrings)
         applyKeepAliveSetting()
 
         // 语音识别设置变化：重新评估实时监听（仅在语音球开关开启时自动恢复；关闭 ASR/切到云端则停止并关闭语音）。
@@ -2098,6 +2898,7 @@ final class AppModel {
                         livePartialPreemptSummary = summary
                     }
                 }
+                updatePaymentPromptContext(fromAssistantText: summary)
                 let message = Self.completedDetail(summary: summary, caption: caption, goal: currentGoal)
                 finishHistoryRecord(outcome: .completed(summary: summary), message: message)
                 beginLiveActivityTerminalHold()
@@ -2109,6 +2910,9 @@ final class AppModel {
                 clearPartialInstantPreemptIfNeeded()
                 if !message.isEmpty {
                     setStatusMessage(message, style: .error)
+                }
+                if Self.isPaymentConfirmationPrompt(message) {
+                    updatePaymentPromptContext(fromAssistantText: message)
                 }
                 let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
                 let finalMessage = !trimmed.isEmpty ? trimmed : (caption.isEmpty ? "任务执行失败" : caption)
@@ -2142,13 +2946,21 @@ final class AppModel {
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return }
             caption = trimmed
+            updatePaymentPromptContext(fromAssistantText: trimmed)
             if Self.looksLikeErrorCaption(trimmed) {
                 setStatusMessage(trimmed, style: .error)
             }
 
         case .screenshot(let snapshot):
             latestScreenshot = snapshot
-            recordHistoryScreenshot(snapshot)
+            recordHistoryScreenshot(snapshot, role: .decision)
+
+        case .verificationScreenshot(let snapshot):
+            // 慢校验/反思帧：role=verification，独立保留且默认保存原分辨率证据，不替换决策帧预览。
+            recordHistoryScreenshot(snapshot, role: .verification)
+
+        case .turnMetric(let metric):
+            recordTurnMetric(metric)
         }
         syncLiveActivity()
     }

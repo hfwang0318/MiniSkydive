@@ -1,13 +1,90 @@
 import Foundation
 
+/// iCTRL 动作返回的 `settle:{stable, screen_changed, waited_ms, ...}` 结构化反馈。
+/// 旧版 runner 或部分动作可能没有这些字段，全部保持可选，解析失败不影响动作结果。
+struct ActionSettleFeedback: Equatable, Sendable {
+    var stable: Bool?
+    var screenChanged: Bool?
+    var waitedMs: Int?
+    var samples: Int?
+    var firstChangeMs: Int?
+    var continuousMotion: Bool?
+    var smallChangeNearTap: Bool?
+    /// launch_app 在截图过慢时可能只返回 `settle:{skipped:"..."}`，此时 stable 为 nil。
+    var skippedReason: String?
+
+    init(stable: Bool? = nil,
+         screenChanged: Bool? = nil,
+         waitedMs: Int? = nil,
+         samples: Int? = nil,
+         firstChangeMs: Int? = nil,
+         continuousMotion: Bool? = nil,
+         smallChangeNearTap: Bool? = nil,
+         skippedReason: String? = nil) {
+        self.stable = stable
+        self.screenChanged = screenChanged
+        self.waitedMs = waitedMs
+        self.samples = samples
+        self.firstChangeMs = firstChangeMs
+        self.continuousMotion = continuousMotion
+        self.smallChangeNearTap = smallChangeNearTap
+        self.skippedReason = skippedReason
+    }
+
+    var isEmpty: Bool {
+        stable == nil && screenChanged == nil && waitedMs == nil && samples == nil
+            && firstChangeMs == nil && continuousMotion == nil && smallChangeNearTap == nil
+            && skippedReason == nil
+    }
+}
+
+/// iCTRL 坐标动作返回的 `page_check:{same_page, changed_pct, app_changed, seen_ms_ago}`。
+/// `same_page == false` 表示动作实际落在了一屏与上次看到不同的画面上。
+struct ActionPageCheckFeedback: Equatable, Sendable {
+    var samePage: Bool?
+    var changedPct: Double?
+    var appChanged: Bool?
+    var seenMsAgo: Int?
+
+    init(samePage: Bool? = nil,
+         changedPct: Double? = nil,
+         appChanged: Bool? = nil,
+         seenMsAgo: Int? = nil) {
+        self.samePage = samePage
+        self.changedPct = changedPct
+        self.appChanged = appChanged
+        self.seenMsAgo = seenMsAgo
+    }
+}
+
 struct ActionOutcome: Equatable, Sendable {
     enum Status: String, Equatable, Sendable { case executed, ignored, unsupported }
     var status: Status
     var detail: String    // 给步骤日志看的中文短句，如 "tap (201, 430)"、"已忽略：iOS 不支持 pen"
+    // 以下为可选结构化反馈（默认 nil，保持 `ActionOutcome(status:detail:)` 调用点兼容）。
+    var settle: ActionSettleFeedback? = nil
+    var pageCheck: ActionPageCheckFeedback? = nil
+    var hint: String? = nil
+    var touchMayBeDropped: Bool? = nil
+    var appSwitchedTo: String? = nil
+    var foregroundApp: String? = nil
 
-    init(status: Status, detail: String) {
+    init(status: Status,
+         detail: String,
+         settle: ActionSettleFeedback? = nil,
+         pageCheck: ActionPageCheckFeedback? = nil,
+         hint: String? = nil,
+         touchMayBeDropped: Bool? = nil,
+         appSwitchedTo: String? = nil,
+         foregroundApp: String? = nil) {
         self.status = status
         self.detail = detail
+        self.settle = settle
+        self.pageCheck = pageCheck
+        self.hint = hint
+        self.touchMayBeDropped = touchMayBeDropped
+        self.appSwitchedTo = appSwitchedTo
+        self.foregroundApp = foregroundApp
     }
 }
 

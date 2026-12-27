@@ -31,4 +31,8 @@ enum BrainEvent: Equatable, Sendable {
     case step(StepLogEntry)
     case caption(String)            // 字幕/助手回复（say / done / 错误提示 / 完成摘要）
     case screenshot(ScreenSnapshot) // 最新截图（原始截图，供预览；crosshair 仅用于发给模型的那份）
+    /// 慢校验/反思帧：role=verification，供 AppModel 单独落盘保留原图证据，不当作普通决策帧。
+    case verificationScreenshot(ScreenSnapshot)
+    /// 每轮指标更新（模型调用 / 截图耗时 / 动作 RPC / 慢校验），AppModel 合并写入历史 turns。
+    case turnMetric(TaskTurnMetric)
 }

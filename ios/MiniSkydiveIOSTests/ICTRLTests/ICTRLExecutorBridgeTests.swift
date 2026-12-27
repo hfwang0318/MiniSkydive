@@ -630,6 +630,8 @@ final class ICTRLExecutorBridgeTests: XCTestCase {
                                          defaultScale: 2)
         _ = try await custom.execute(makeCommand(.click) { $0.x = 402; $0.y = 430 }, snapshot: makeSnapshot())
         _ = try await custom.execute(makeCommand(.open_url) { $0.text = "https://example.com" }, snapshot: makeSnapshot())
-        XCTAssertEqual(mock.calls.map(\.baseURL), ["http://127.0.0.1:9000", "http://127.0.0.1:9000"])
+        XCTAssertEqual(mock.calls.map(\.baseURL), ["http://127.0.0.1:9000", "http://127.0.0.1:9000", "http://127.0.0.1:9000"],
+                       "点击前的支付安全检查 page_source、tap 与 open_url 都应使用同一个 baseURL")
+        XCTAssertEqual(mock.methods, ["page_source", "tap", "open_url"])
     }
 }

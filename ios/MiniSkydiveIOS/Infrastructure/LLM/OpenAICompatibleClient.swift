@@ -8,7 +8,9 @@ import Foundation
 ///   强制 JSON 输出），解析为 `ReflectionDecision`；思考耗尽 max_tokens 导致 content 为空时，
 ///   用关闭思考的补救请求根据 `reasoning_content` 提取最终 JSON；
 /// - 请求 URL 由 `resolveChatCompletionsURL` 按 Kotlin 规则补全；
-/// - 错误统一映射为 `LlmError`（中文可读文案）。
+/// - 错误统一映射为 `LlmError`（中文可读文案）；
+/// - 新增加带指标的 `streamFastActionMeasured` / `streamFastAction(onMetrics:)` / `reflectMeasured`，
+///   记录 TTFT、首行、流结束、payload 字节、图片/消息数、usage 等（见 `LlmCallMetrics`）。
 final class OpenAICompatibleClient: LlmService, @unchecked Sendable {
     /// 请求模式：决定思考开关、温度、max_tokens 与 JSON 输出约束（不是两套模型配置）。
     enum RequestMode {
@@ -17,17 +19,19 @@ final class OpenAICompatibleClient: LlmService, @unchecked Sendable {
         case reflectRescue
     }
 
-    static let fastActionMaxTokens = 768
-    static let slowReflectMaxTokens = 6144
-    static let rescueMaxTokens = 512
-    static let fastTemperature = 0.1
-    static let slowTemperature = 0.2
-    static let slowReasoningEffort = "low"
+    static let fastActionMaxTokens = LlmRequestDefaults.fastActionMaxTokens
+    static let slowReflectMaxTokens = LlmRequestDefaults.slowReflectMaxTokens
+    static let rescueMaxTokens = LlmRequestDefaults.rescueMaxTokens
+    static let fastTemperature = LlmRequestDefaults.fastTemperature
+    static let slowTemperature = LlmRequestDefaults.slowTemperature
+    static let slowReasoningEffort = LlmRequestDefaults.slowReasoningEffort
 
     private let session: URLSession
     private let lock = NSLock()
     /// 当前在途请求（流式或 reflect）。同一时刻只保留最近一次调用，与 Kotlin 的 activeCallRef 语义一致。
     private var activeCall: (id: UUID, cancel: () -> Void)?
+    /// 最近一次调用指标（成功 / 失败 / 校验失败都会更新）。
+    private var storedLastCallMetrics: LlmCallMetrics?
 
     init(session: URLSession = OpenAICompatibleClient.makeDefaultSession()) {
         self.session = session
@@ -84,14 +88,95 @@ final class OpenAICompatibleClient: LlmService, @unchecked Sendable {
 
     // MARK: - LlmService
 
+    var lastCallMetrics: LlmCallMetrics? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedLastCallMetrics
+    }
+
+    private func recordMetrics(_ metrics: LlmCallMetrics) {
+        lock.lock()
+        storedLastCallMetrics = metrics
+        lock.unlock()
+    }
+
     func streamFastAction(settings: LlmSettings, messages: [ChatMessage]) -> AsyncThrowingStream<String, Error> {
-        AsyncThrowingStream { [session] continuation in
+        let events = streamFastActionCore(settings: settings, messages: messages, onMetrics: nil)
+        return Self.chunkStream(from: events)
+    }
+
+    func streamFastAction(
+        settings: LlmSettings,
+        messages: [ChatMessage],
+        onMetrics: (@Sendable (LlmCallMetrics) -> Void)?
+    ) -> AsyncThrowingStream<String, Error> {
+        let events = streamFastActionCore(settings: settings, messages: messages, onMetrics: onMetrics)
+        return Self.chunkStream(from: events)
+    }
+
+    func streamFastActionMeasured(
+        settings: LlmSettings,
+        messages: [ChatMessage]
+    ) -> AsyncThrowingStream<LlmStreamEvent, Error> {
+        streamFastActionCore(settings: settings, messages: messages, onMetrics: nil)
+    }
+
+    /// 把事件流适配为旧的纯文本 chunk 流（丢弃 `.completed`）。
+    private static func chunkStream(
+        from events: AsyncThrowingStream<LlmStreamEvent, Error>
+    ) -> AsyncThrowingStream<String, Error> {
+        AsyncThrowingStream { continuation in
+            let task = Task {
+                do {
+                    for try await event in events {
+                        if case .chunk(let piece) = event {
+                            continuation.yield(piece)
+                        }
+                    }
+                    continuation.finish()
+                } catch {
+                    continuation.finish(throwing: error)
+                }
+            }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    private func streamFastActionCore(
+        settings: LlmSettings,
+        messages: [ChatMessage],
+        onMetrics: (@Sendable (LlmCallMetrics) -> Void)?
+    ) -> AsyncThrowingStream<LlmStreamEvent, Error> {
+        let session = self.session
+        return AsyncThrowingStream { [weak self] continuation in
+            let requestStart = Date()
+            var baseMetrics = Self.makeMetrics(
+                mode: .fastAction,
+                settings: settings,
+                messages: messages,
+                maxTokens: Self.fastActionMaxTokens,
+                temperature: Self.fastTemperature,
+                requestStartAt: requestStart,
+                payloadBytes: 0
+            )
+
+            func failValidation(_ error: LlmError) {
+                let endedAt = Date()
+                baseMetrics.streamEndAt = endedAt
+                baseMetrics.firstLineAt = endedAt
+                baseMetrics.error = Self.lmErrorText(error)
+                baseMetrics.requestCount = 0
+                self?.recordMetrics(baseMetrics)
+                onMetrics?(baseMetrics)
+                continuation.finish(throwing: error)
+            }
+
             guard settings.isConfigured else {
-                continuation.finish(throwing: LlmError.notConfigured)
+                failValidation(.notConfigured)
                 return
             }
             guard let url = Self.resolveChatCompletionsURL(base: settings.baseURL) else {
-                continuation.finish(throwing: LlmError.invalidURL(settings.baseURL))
+                failValidation(.invalidURL(settings.baseURL))
                 return
             }
             let request: URLRequest
@@ -104,20 +189,32 @@ final class OpenAICompatibleClient: LlmService, @unchecked Sendable {
                     streaming: true,
                     maxTokens: Self.fastActionMaxTokens
                 )
+            } catch let error as LlmError {
+                failValidation(error)
+                return
             } catch {
-                continuation.finish(throwing: error)
+                failValidation(.decoding(error.localizedDescription))
                 return
             }
+            baseMetrics.payloadBytes = request.httpBody?.count ?? 0
 
             let id = UUID()
-            let delegate = ChatStreamDelegate(continuation: continuation)
+            let metricsSink: @Sendable (LlmCallMetrics) -> Void = { [weak self] metrics in
+                self?.recordMetrics(metrics)
+                onMetrics?(metrics)
+            }
+            let delegate = ChatStreamDelegate(
+                continuation: continuation,
+                initialMetrics: baseMetrics,
+                onMetrics: metricsSink
+            )
             let streamSession = URLSession(configuration: session.configuration, delegate: delegate, delegateQueue: nil)
             let task = streamSession.dataTask(with: request)
             delegate.attach(session: streamSession, task: task, onFinish: { [weak self] in
                 self?.clearActive(id: id)
             })
 
-            self.registerActive(id: id) {
+            self?.registerActive(id: id) {
                 task.cancel()
             }
             continuation.onTermination = { [weak self] _ in
@@ -129,49 +226,94 @@ final class OpenAICompatibleClient: LlmService, @unchecked Sendable {
     }
 
     func reflect(settings: LlmSettings, messages: [ChatMessage]) async throws -> ReflectionDecision {
-        guard settings.isConfigured else { throw LlmError.notConfigured }
-        guard let url = Self.resolveChatCompletionsURL(base: settings.baseURL) else {
-            throw LlmError.invalidURL(settings.baseURL)
-        }
-        let slowRequest = try Self.makeNonStreamRequest(
-            url: url,
+        try await reflectMeasured(settings: settings, messages: messages).0
+    }
+
+    func reflectMeasured(
+        settings: LlmSettings,
+        messages: [ChatMessage]
+    ) async throws -> (ReflectionDecision, LlmCallMetrics) {
+        let requestStart = Date()
+        var metrics = Self.makeMetrics(
+            mode: .slowReflect,
             settings: settings,
             messages: messages,
-            mode: .slowReflect,
-            maxTokens: Self.slowReflectMaxTokens
+            maxTokens: Self.slowReflectMaxTokens,
+            temperature: Self.slowTemperature,
+            requestStartAt: requestStart,
+            payloadBytes: 0
         )
-        let slowData = try await performNonStream(request: slowRequest)
-        let slowObj = try Self.parseNonStreamObject(slowData)
-        let slowMessage = try Self.extractNonStreamMessage(from: slowObj)
-        var content = slowMessage.content.trimmingCharacters(in: .whitespacesAndNewlines)
-
-        if content.isEmpty {
-            // 低思考耗尽了 max_tokens、content 落在 <think> 内：立即用关闭思考的补救请求
-            // 根据 reasoning_content 末尾摘要输出最终 JSON（对齐 macOS reflect_low_thinking）。
-            if Task.isCancelled { throw LlmError.cancelled }
-            let reasoningExcerpt = String(slowMessage.reasoning.suffix(2000))
-            var rescueMessages = messages
-            rescueMessages.append(ChatMessage(
-                role: .user,
-                text: "[Completed reasoning excerpt]\n\(reasoningExcerpt)\n\n" +
-                    "Output ONLY the final valid JSON object with exact keys: " +
-                    "task_completed, should_continue, next_action_plan."
-            ))
-            let rescueRequest = try Self.makeNonStreamRequest(
+        do {
+            guard settings.isConfigured else { throw LlmError.notConfigured }
+            guard let url = Self.resolveChatCompletionsURL(base: settings.baseURL) else {
+                throw LlmError.invalidURL(settings.baseURL)
+            }
+            let slowRequest = try Self.makeNonStreamRequest(
                 url: url,
                 settings: settings,
-                messages: rescueMessages,
-                mode: .reflectRescue,
-                maxTokens: Self.rescueMaxTokens
+                messages: messages,
+                mode: .slowReflect,
+                maxTokens: Self.slowReflectMaxTokens
             )
-            let rescueData = try await performNonStream(request: rescueRequest)
-            let rescueObj = try Self.parseNonStreamObject(rescueData)
-            content = try Self.extractNonStreamContent(from: rescueObj)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-        }
+            metrics.payloadBytes = slowRequest.httpBody?.count ?? 0
+            metrics.requestCount = 1
+            let slowData = try await performNonStream(request: slowRequest)
+            metrics.firstTokenAt = Date()
+            let slowObj = try Self.parseNonStreamObject(slowData)
+            let slowMessage = try Self.extractNonStreamMessage(from: slowObj)
+            let slowUsage = Self.parseUsage(from: slowObj)
+            var totalUsage = slowUsage ?? LlmUsage()
+            var content = slowMessage.content.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        guard !content.isEmpty else { throw LlmError.emptyResponse }
-        return ReflectionDecision.parse(content)
+            if content.isEmpty {
+                // 低思考耗尽了 max_tokens、content 落在 <think> 内：立即用关闭思考的补救请求
+                // 根据 reasoning_content 末尾摘要输出最终 JSON（对齐 macOS reflect_low_thinking）。
+                if Task.isCancelled { throw LlmError.cancelled }
+                metrics.rescueUsed = true
+                metrics.requestCount = 2
+                let reasoningExcerpt = String(slowMessage.reasoning.suffix(2000))
+                var rescueMessages = messages
+                rescueMessages.append(ChatMessage(
+                    role: .user,
+                    text: "[Completed reasoning excerpt]\n\(reasoningExcerpt)\n\n" +
+                        "Output ONLY the final valid JSON object with exact keys: " +
+                        "task_completed, should_continue, next_action_plan."
+                ))
+                let rescueRequest = try Self.makeNonStreamRequest(
+                    url: url,
+                    settings: settings,
+                    messages: rescueMessages,
+                    mode: .reflectRescue,
+                    maxTokens: Self.rescueMaxTokens
+                )
+                let rescueData = try await performNonStream(request: rescueRequest)
+                let rescueObj = try Self.parseNonStreamObject(rescueData)
+                if let rescueUsage = Self.parseUsage(from: rescueObj) {
+                    totalUsage = Self.mergeUsage(totalUsage, rescueUsage)
+                }
+                content = try Self.extractNonStreamContent(from: rescueObj)
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+
+            guard !content.isEmpty else { throw LlmError.emptyResponse }
+            let decision = ReflectionDecision.parse(content)
+            let endedAt = Date()
+            metrics.streamEndAt = endedAt
+            metrics.firstLineAt = endedAt
+            metrics.usagePromptTokens = totalUsage.promptTokens
+            metrics.usageCompletionTokens = totalUsage.completionTokens
+            metrics.usageTotalTokens = totalUsage.totalTokens
+            metrics.error = nil
+            recordMetrics(metrics)
+            return (decision, metrics)
+        } catch {
+            let endedAt = Date()
+            metrics.streamEndAt = endedAt
+            metrics.firstLineAt = endedAt
+            metrics.error = Self.lmErrorText(error)
+            recordMetrics(metrics)
+            throw error
+        }
     }
 
     /// 执行一次非流式请求：65s 读超时、登记/清理 activeCall、错误统一映射。
@@ -373,6 +515,27 @@ final class OpenAICompatibleClient: LlmService, @unchecked Sendable {
         raw.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
+    private static func makeMetrics(
+        mode: LlmCallMode,
+        settings: LlmSettings,
+        messages: [ChatMessage],
+        maxTokens: Int,
+        temperature: Double,
+        requestStartAt: Date,
+        payloadBytes: Int
+    ) -> LlmCallMetrics {
+        LlmCallMetrics(
+            mode: mode,
+            model: normalizeField(settings.model),
+            requestStartAt: requestStartAt,
+            payloadBytes: payloadBytes,
+            imageCount: messages.filter { $0.imageJPEGBase64 != nil }.count,
+            messageCount: messages.count,
+            maxTokens: maxTokens,
+            temperature: temperature
+        )
+    }
+
     // MARK: - Response parsing
 
     /// SSE 单行解析结果。
@@ -382,13 +545,24 @@ final class OpenAICompatibleClient: LlmService, @unchecked Sendable {
         case done
     }
 
+    /// SSE 单行详细解析结果：保留 `parseSSELine` 的既有语义，同时带出 `usage`（choices 为空的末尾 chunk）。
+    struct SSEDetailedParse: Equatable {
+        var result: SSELineResult
+        var usage: LlmUsage?
+    }
+
     /// 解析一行 SSE 文本：只看 `data:` 行；`[DONE]` 结束；`error` 字段抛 `.server`。
     static func parseSSELine(_ rawLine: String) throws -> SSELineResult {
+        try parseSSELineDetailed(rawLine).result
+    }
+
+    /// 解析一行 SSE 文本并提取 `usage`（仅新增字段，不改变 `parseSSELine` 行为）。
+    static func parseSSELineDetailed(_ rawLine: String) throws -> SSEDetailedParse {
         let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard line.hasPrefix("data:") else { return .ignored }
+        guard line.hasPrefix("data:") else { return SSEDetailedParse(result: .ignored, usage: nil) }
         let data = String(line.dropFirst("data:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
-        if data.isEmpty { return .ignored }
-        if data == "[DONE]" { return .done }
+        if data.isEmpty { return SSEDetailedParse(result: .ignored, usage: nil) }
+        if data == "[DONE]" { return SSEDetailedParse(result: .done, usage: nil) }
 
         guard let raw = try? JSONSerialization.jsonObject(with: Data(data.utf8)),
               let obj = raw as? [String: Any] else {
@@ -397,21 +571,57 @@ final class OpenAICompatibleClient: LlmService, @unchecked Sendable {
         if let errorValue = obj["error"], !(errorValue is NSNull) {
             throw LlmError.server(errorMessageString(errorValue))
         }
+        let usage = parseUsage(from: obj)
         guard let choices = obj["choices"] as? [Any],
               let first = choices.first as? [String: Any] else {
-            return .ignored
+            return SSEDetailedParse(result: .ignored, usage: usage)
         }
         if let delta = first["delta"] as? [String: Any] {
             // 仅取 delta.content；reasoning_content 等其他字段忽略。
             if let content = delta["content"] as? String, !content.isEmpty {
-                return .piece(content)
+                return SSEDetailedParse(result: .piece(content), usage: usage)
             }
-            return .ignored
+            return SSEDetailedParse(result: .ignored, usage: usage)
         }
         if let text = first["text"] as? String, !text.isEmpty {
-            return .piece(text)
+            return SSEDetailedParse(result: .piece(text), usage: usage)
         }
-        return .ignored
+        return SSEDetailedParse(result: .ignored, usage: usage)
+    }
+
+    /// 从响应对象解析 OpenAI 兼容 `usage`（stream chunk / 非流式响应体通用）。
+    static func parseUsage(from obj: [String: Any]) -> LlmUsage? {
+        guard let raw = obj["usage"] as? [String: Any] else { return nil }
+        func value(_ keys: [String]) -> Int? {
+            for key in keys {
+                if let number = raw[key] as? NSNumber { return number.intValue }
+                if let intValue = raw[key] as? Int { return intValue }
+                if let doubleValue = raw[key] as? Double { return Int(doubleValue) }
+            }
+            return nil
+        }
+        let prompt = value(["prompt_tokens", "input_tokens"])
+        let completion = value(["completion_tokens", "output_tokens"])
+        let total = value(["total_tokens"])
+        guard prompt != nil || completion != nil || total != nil else { return nil }
+        return LlmUsage(promptTokens: prompt, completionTokens: completion, totalTokens: total)
+    }
+
+    /// 合并两次请求的 usage（用于 reflect 补救请求），逐字段相加。
+    static func mergeUsage(_ lhs: LlmUsage, _ rhs: LlmUsage) -> LlmUsage {
+        func sum(_ a: Int?, _ b: Int?) -> Int? {
+            switch (a, b) {
+            case (nil, nil): return nil
+            case (let x?, nil): return x
+            case (nil, let y?): return y
+            case (let x?, let y?): return x + y
+            }
+        }
+        return LlmUsage(
+            promptTokens: sum(lhs.promptTokens, rhs.promptTokens),
+            completionTokens: sum(lhs.completionTokens, rhs.completionTokens),
+            totalTokens: sum(lhs.totalTokens, rhs.totalTokens)
+        )
     }
 
     /// 解析非流式响应体：`error` → `.server`；否则取 `choices[0].message.content` 与思考内容
@@ -499,13 +709,23 @@ final class OpenAICompatibleClient: LlmService, @unchecked Sendable {
         }
         return .network(error.localizedDescription)
     }
+
+    private static func lmErrorText(_ error: Error) -> String {
+        if let llm = error as? LlmError {
+            return llm.errorDescription ?? "\(llm)"
+        }
+        if error is CancellationError { return "请求已取消" }
+        return error.localizedDescription
+    }
 }
 
 // MARK: - Streaming delegate
 
-/// 逐块接收流式响应，按行缓冲解析 SSE；同时处理非 event-stream 回退与错误映射。
+/// 逐块接收流式响应，按行缓冲解析 SSE；同时处理非 event-stream 回退、usage 提取、指标时间戳与错误映射。
 private final class ChatStreamDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    private let continuation: AsyncThrowingStream<String, Error>.Continuation
+    private let continuation: AsyncThrowingStream<LlmStreamEvent, Error>.Continuation
+    private let initialMetrics: LlmCallMetrics
+    private let onMetrics: (@Sendable (LlmCallMetrics) -> Void)?
     private let lock = NSLock()
     private var session: URLSession?
     private var task: URLSessionDataTask?
@@ -515,9 +735,18 @@ private final class ChatStreamDelegate: NSObject, URLSessionDataDelegate, @unche
     private var lineBuffer: [UInt8] = []
     private var rawBody = Data()
     private var finished = false
+    private var firstTokenAt: Date?
+    private var firstLineAt: Date?
+    private var usage: LlmUsage?
 
-    init(continuation: AsyncThrowingStream<String, Error>.Continuation) {
+    init(
+        continuation: AsyncThrowingStream<LlmStreamEvent, Error>.Continuation,
+        initialMetrics: LlmCallMetrics,
+        onMetrics: (@Sendable (LlmCallMetrics) -> Void)?
+    ) {
         self.continuation = continuation
+        self.initialMetrics = initialMetrics
+        self.onMetrics = onMetrics
     }
 
     func attach(session: URLSession, task: URLSessionDataTask, onFinish: @escaping () -> Void) {
@@ -617,8 +846,12 @@ private final class ChatStreamDelegate: NSObject, URLSessionDataDelegate, @unche
                     throw LlmError.decoding("模型响应不是有效的 JSON")
                 }
                 let content = try OpenAICompatibleClient.extractNonStreamContent(from: obj)
+                if let parsedUsage = OpenAICompatibleClient.parseUsage(from: obj) {
+                    updateUsage(parsedUsage)
+                }
                 if !content.isEmpty {
-                    continuation.yield(content)
+                    recordFirstToken()
+                    continuation.yield(.chunk(content))
                 }
                 finishSuccess()
             } catch let error as LlmError {
@@ -665,15 +898,50 @@ private final class ChatStreamDelegate: NSObject, URLSessionDataDelegate, @unche
         return lines
     }
 
+    private func recordFirstToken() {
+        lock.lock()
+        if firstTokenAt == nil {
+            firstTokenAt = Date()
+        }
+        lock.unlock()
+    }
+
+    private func recordPiece(_ piece: String) {
+        let now = Date()
+        lock.lock()
+        if firstTokenAt == nil {
+            firstTokenAt = now
+        }
+        if firstLineAt == nil && piece.contains("\n") {
+            firstLineAt = now
+        }
+        lock.unlock()
+    }
+
+    private func updateUsage(_ newUsage: LlmUsage) {
+        lock.lock()
+        var merged = usage ?? LlmUsage()
+        if let value = newUsage.promptTokens { merged.promptTokens = value }
+        if let value = newUsage.completionTokens { merged.completionTokens = value }
+        if let value = newUsage.totalTokens { merged.totalTokens = value }
+        usage = merged
+        lock.unlock()
+    }
+
     /// 返回 true 表示流已终止（完成或出错），后续行不再处理。
     private func processLine(_ line: String) -> Bool {
         if isFinished() { return true }
         do {
-            switch try OpenAICompatibleClient.parseSSELine(line) {
+            let parsed = try OpenAICompatibleClient.parseSSELineDetailed(line)
+            if let parsedUsage = parsed.usage {
+                updateUsage(parsedUsage)
+            }
+            switch parsed.result {
             case .ignored:
                 return false
             case .piece(let piece):
-                continuation.yield(piece)
+                recordPiece(piece)
+                continuation.yield(.chunk(piece))
                 return false
             case .done:
                 finishSuccess()
@@ -686,6 +954,21 @@ private final class ChatStreamDelegate: NSObject, URLSessionDataDelegate, @unche
             finishFailure(.decoding(error.localizedDescription))
             return true
         }
+    }
+
+    private func finalizeMetrics(endedAt: Date, errorText: String?) -> LlmCallMetrics {
+        lock.lock()
+        var metrics = initialMetrics
+        metrics.firstTokenAt = firstTokenAt
+        metrics.firstLineAt = firstLineAt ?? endedAt
+        metrics.streamEndAt = endedAt
+        metrics.usagePromptTokens = usage?.promptTokens
+        metrics.usageCompletionTokens = usage?.completionTokens
+        metrics.usageTotalTokens = usage?.totalTokens
+        metrics.requestCount = 1
+        metrics.error = errorText
+        lock.unlock()
+        return metrics
     }
 
     private func finishSuccess() {
@@ -703,7 +986,11 @@ private final class ChatStreamDelegate: NSObject, URLSessionDataDelegate, @unche
         self.onFinish = nil
         lock.unlock()
 
+        let endedAt = Date()
+        let metrics = finalizeMetrics(endedAt: endedAt, errorText: nil)
         onFinish?()
+        onMetrics?(metrics)
+        continuation.yield(.completed(metrics))
         continuation.finish()
         task?.cancel()
         session?.finishTasksAndInvalidate()
@@ -724,7 +1011,13 @@ private final class ChatStreamDelegate: NSObject, URLSessionDataDelegate, @unche
         self.onFinish = nil
         lock.unlock()
 
+        let endedAt = Date()
+        let metrics = finalizeMetrics(
+            endedAt: endedAt,
+            errorText: error.errorDescription ?? "\(error)"
+        )
         onFinish?()
+        onMetrics?(metrics)
         continuation.finish(throwing: error)
         task?.cancel()
         session?.finishTasksAndInvalidate()

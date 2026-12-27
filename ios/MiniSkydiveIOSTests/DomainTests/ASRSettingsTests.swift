@@ -60,4 +60,24 @@ final class ASRSettingsTests: XCTestCase {
         XCTAssertEqual(ASRProvider.openAICompatible.displayName, "OpenAI 兼容")
         XCTAssertEqual(ASRProvider.allCases, [.system, .openAICompatible])
     }
+
+    // MARK: - 额外 contextualStrings 字段（兼容旧 JSON）
+
+    func testExtraContextualStringsDefaultsEmptyAndRoundTrips() throws {
+        let defaults = ASRSettings()
+        XCTAssertEqual(defaults.extraContextualStrings, [])
+
+        let legacy = """
+        {"enabled":true,"baseURL":"https://asr.test/v1","apiKey":"k","model":"whisper-1","language":"zh","autoStartTask":true,"earlyActionOnPartial":true}
+        """
+        let decodedLegacy = try JSONDecoder().decode(ASRSettings.self, from: Data(legacy.utf8))
+        XCTAssertEqual(decodedLegacy.extraContextualStrings, [], "旧 JSON 没有 extraContextualStrings 时默认为空数组")
+
+        let withExtra = ASRSettings(provider: .system, enabled: true, language: "zh-CN",
+                                    extraContextualStrings: ["粑粑柑", "扫呗"])
+        let data = try JSONEncoder().encode(withExtra)
+        let decoded = try JSONDecoder().decode(ASRSettings.self, from: data)
+        XCTAssertEqual(decoded, withExtra)
+        XCTAssertEqual(decoded.extraContextualStrings, ["粑粑柑", "扫呗"])
+    }
 }

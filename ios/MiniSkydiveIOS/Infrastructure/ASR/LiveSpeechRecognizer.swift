@@ -1,5 +1,6 @@
 import AVFoundation
 import Foundation
+import os
 import Speech
 
 /// 基于 `AVAudioEngine` + `SFSpeechRecognizer`（`SFSpeechAudioBufferRecognitionRequest`）的实时语音识别。
@@ -20,6 +21,45 @@ final class LiveSpeechRecognizer: LiveSpeechRecognizing {
     typealias MicrophonePermissionRequester = (@escaping (Bool) -> Void) -> Void
     typealias AudioEngineFactory = () -> AVAudioEngine
 
+    /// 内置 `contextualStrings`：高频 App 名、支付/下单敏感词、报告中的商品词与常见购物词。
+    /// 注意：`contextualStrings` 在设备端识别与服务器识别上的命中效果不同（设备端通常收益更明显，
+    /// 服务器端可能受模型与配额影响），需真机验证。
+    static let defaultContextualStrings: [String] = [
+        // 高频 App 名
+        "美团", "美团外卖", "美团买菜", "美图秀秀", "微信", "企业微信", "微信支付",
+        "支付宝", "备忘录", "设置", "系统设置", "相机", "相册", "淘宝", "天猫",
+        "京东", "拼多多", "小红书", "抖音", "哔哩哔哩", "高德地图", "百度地图",
+        "百度网盘", "腾讯会议", "钉钉", "飞书", "QQ", "微博", "知乎", "网易云音乐",
+        "饿了么", "浏览器", "Safari", "闹钟", "日历", "时钟", "计算器", "音乐",
+        "电话", "信息", "提醒事项", "健康", "App Store", "地图", "邮件", "文件",
+        // 支付 / 下单 / 结算
+        "支付", "付款", "极速支付", "立即支付", "确认支付", "去支付", "确认付款",
+        "转账", "下单", "提交订单", "结算", "去结算", "确认下单", "立即付款",
+        "支付密码", "免密支付", "确认支付并下单", "找人付", "立即购买",
+        "加入购物车", "提交", "确认",
+        // 商品词（报告中的 ASR 误识别案例）与常见购物词
+        "粑粑柑", "粑粑蛋", "宝宝柑", "粑粑单", "粑粑粑粑柑", "购物车", "商品",
+        "数量", "规格", "斤装", "包邮", "优惠券", "满减", "运费", "收货地址",
+        "默认地址", "新增地址", "查看物流", "退款", "售后"
+    ]
+
+    /// 合并内置与追加词表并去重（保持顺序、去空白）。
+    static func mergedContextualStrings(base: [String] = defaultContextualStrings,
+                                        extra: [String]) -> [String] {
+        var seen = Set<String>()
+        var result: [String] = []
+        for word in base + extra {
+            let trimmed = word.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            if seen.insert(trimmed).inserted {
+                result.append(trimmed)
+            }
+        }
+        return result
+    }
+
+    private static let logger = Logger(subsystem: "ai.miniskydive.ios", category: "asr")
+
     private let recognizerFactory: RecognizerFactory
     private let speechAuthorizationRequester: SpeechAuthorizationRequester
     private let microphonePermissionRequester: MicrophonePermissionRequester
@@ -28,12 +68,20 @@ final class LiveSpeechRecognizer: LiveSpeechRecognizing {
     private let finalizeGrace: TimeInterval
     /// 检测到人声后连续静音多久就收尾当前这句（像语音助手的断句停顿）。
     private let silenceTimeout: TimeInterval
+    private let baseContextualStrings: [String]
+    private let textLogPrivacy: SpeechTextLogPrivacy
+    private let diagnosticHandler: ((SpeechDiagnosticEvent) -> Void)?
+    private var extraContextualStrings: [String] = []
 
     private var recognizer: SFSpeechRecognizer?
     private var audioEngine: AVAudioEngine?
     private let requestBox = BufferRequestBox()
     private var currentTask: SFSpeechRecognitionTask?
     private var onEvent: (@MainActor (LiveSpeechEvent) -> Void)?
+    private var tracker: SpeechDiagnosticTracker
+    private var lastPartialConfidenceValue: Double?
+    private var lastFinalConfidenceValue: Double?
+    private(set) var lastDiagnosticEvent: SpeechDiagnosticEvent?
 
     private var isActive = false
     private var isStopping = false
@@ -66,6 +114,9 @@ final class LiveSpeechRecognizer: LiveSpeechRecognizing {
     init(maxUtteranceDuration: TimeInterval = 50,
          finalizeGrace: TimeInterval = 0.9,
          silenceTimeout: TimeInterval = 1.5,
+         contextualStrings: [String] = LiveSpeechRecognizer.defaultContextualStrings,
+         textLogPrivacy: SpeechTextLogPrivacy = .default,
+         diagnosticHandler: ((SpeechDiagnosticEvent) -> Void)? = nil,
          recognizerFactory: @escaping RecognizerFactory = { SFSpeechRecognizer(locale: $0) },
          speechAuthorizationRequester: @escaping SpeechAuthorizationRequester = { SFSpeechRecognizer.requestAuthorization($0) },
          microphonePermissionRequester: @escaping MicrophonePermissionRequester = { AVAudioApplication.requestRecordPermission(completionHandler: $0) },
@@ -73,10 +124,82 @@ final class LiveSpeechRecognizer: LiveSpeechRecognizing {
         self.maxUtteranceDuration = maxUtteranceDuration
         self.finalizeGrace = finalizeGrace
         self.silenceTimeout = silenceTimeout
+        self.baseContextualStrings = contextualStrings
+        self.textLogPrivacy = textLogPrivacy
+        self.diagnosticHandler = diagnosticHandler
         self.recognizerFactory = recognizerFactory
         self.speechAuthorizationRequester = speechAuthorizationRequester
         self.microphonePermissionRequester = microphonePermissionRequester
         self.audioEngineFactory = audioEngineFactory
+        self.tracker = SpeechDiagnosticTracker(
+            privacy: textLogPrivacy,
+            silenceTimeout: silenceTimeout,
+            finalizeGrace: finalizeGrace
+        )
+    }
+
+    // MARK: - Diagnostics / contextualStrings
+
+    /// 当前生效的识别偏置词（内置 + 追加）。
+    var contextualStrings: [String] {
+        Self.mergedContextualStrings(base: baseContextualStrings, extra: extraContextualStrings)
+    }
+
+    var lastPartialConfidence: Double? { lastPartialConfidenceValue }
+    var lastFinalConfidence: Double? { lastFinalConfidenceValue }
+
+    /// 追加识别偏置词，在下一次创建识别请求时生效。
+    func updateContextualStrings(_ extra: [String]) {
+        extraContextualStrings = extra
+    }
+
+    private func emitDiagnostic(_ event: SpeechDiagnosticEvent) {
+        lastDiagnosticEvent = event
+        Self.logger.info("\(event.logMetadata, privacy: .public) text=\"\(event.textSummary, privacy: .private)\"")
+        diagnosticHandler?(event)
+    }
+
+    /// 记录一次识别文本的诊断事件并更新 `lastPartialConfidence` / `lastFinalConfidence`。
+    /// 真实回调（`handleRecognition`）与单元测试共用此入口，保证日志钩子、隐私摘要与置信度暴露一致。
+    @discardableResult
+    func recordRecognitionDiagnostic(text: String,
+                                     isFinal: Bool,
+                                     segmentConfidences: [Double],
+                                     generation: Int? = nil,
+                                     at date: Date = Date()) -> SpeechDiagnosticEvent {
+        let gen = generation ?? utteranceGeneration
+        let event: SpeechDiagnosticEvent
+        if isFinal {
+            event = tracker.recordFinal(
+                text: text,
+                confidences: segmentConfidences,
+                at: date,
+                generation: gen,
+                trigger: "systemFinal"
+            )
+            lastFinalConfidenceValue = tracker.lastFinalConfidence?.average
+        } else {
+            event = tracker.recordPartial(
+                text: text,
+                confidences: segmentConfidences,
+                at: date,
+                generation: gen
+            )
+            lastPartialConfidenceValue = tracker.lastPartialConfidence?.average
+        }
+        emitDiagnostic(event)
+        return event
+    }
+
+    private func makeTracker(for recognizer: SFSpeechRecognizer) -> SpeechDiagnosticTracker {
+        let onDevice = recognizer.supportsOnDeviceRecognition
+        return SpeechDiagnosticTracker(
+            privacy: textLogPrivacy,
+            silenceTimeout: silenceTimeout,
+            finalizeGrace: finalizeGrace,
+            source: SpeechDiagnosticTracker.sourceName(requiresOnDeviceRecognition: onDevice),
+            requiresOnDeviceRecognition: onDevice
+        )
     }
 
     // MARK: - LiveSpeechRecognizing
@@ -125,6 +248,16 @@ final class LiveSpeechRecognizer: LiveSpeechRecognizing {
         utteranceEnding = false
         utteranceText = ""
         utteranceGeneration += 1
+        tracker = makeTracker(for: recognizer)
+        lastPartialConfidenceValue = nil
+        lastFinalConfidenceValue = nil
+        emitDiagnostic(tracker.marker(
+            kind: .sessionStarted,
+            at: Date(),
+            generation: utteranceGeneration,
+            trigger: "start",
+            detail: language
+        ))
 
         installTap(on: engine, format: format)
         engine.prepare()
@@ -150,7 +283,7 @@ final class LiveSpeechRecognizer: LiveSpeechRecognizing {
             endSession()
             return
         }
-        endCurrentUtterance(restartNext: false)
+        endCurrentUtterance(restartNext: false, trigger: "finish")
     }
 
     func cancel() {
@@ -170,8 +303,13 @@ final class LiveSpeechRecognizer: LiveSpeechRecognizing {
         finalizeTask?.cancel()
         finalizeTask = nil
 
-        let request = Self.makeRecognitionRequest(recognizer: recognizer)
+        let request = Self.makeRecognitionRequest(
+            recognizer: recognizer,
+            contextualStrings: contextualStrings
+        )
         _ = requestBox.swap(request)
+        tracker.beginUtterance(at: Date(), generation: generation)
+        lastPartialConfidenceValue = nil
 
         currentTask = recognizer.recognitionTask(with: request) { [weak self] result, error in
             Task { @MainActor [weak self] in
@@ -183,17 +321,27 @@ final class LiveSpeechRecognizer: LiveSpeechRecognizing {
         maxUtteranceTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(max(duration, 1) * 1_000_000_000))
             guard !Task.isCancelled else { return }
-            self?.endCurrentUtterance(restartNext: true)
+            self?.endCurrentUtterance(restartNext: true, trigger: "maxDuration")
         }
     }
 
     /// 主动结束当前这句话：`endAudio()` 让识别器尽快吐出 final；若宽限期内没有 final，则用已有文本兜底收尾。
-    private func endCurrentUtterance(restartNext: Bool) {
+    private func endCurrentUtterance(restartNext: Bool, trigger: String = "finish") {
         guard isActive, !isSessionEnded, utteranceOpen, !utteranceEnding else { return }
         utteranceEnding = true
         maxUtteranceTask?.cancel()
         maxUtteranceTask = nil
         requestBox.endCurrentRequest()
+
+        if trigger == "silenceTimeout" || trigger == "maxDuration" {
+            let kind: SpeechDiagnosticEvent.Kind = trigger == "silenceTimeout" ? .silenceTimeout : .maxDuration
+            emitDiagnostic(tracker.marker(
+                kind: kind,
+                at: Date(),
+                generation: utteranceGeneration,
+                trigger: trigger
+            ))
+        }
 
         let grace = finalizeGrace
         finalizeTask?.cancel()
@@ -201,14 +349,23 @@ final class LiveSpeechRecognizer: LiveSpeechRecognizing {
             try? await Task.sleep(nanoseconds: UInt64(max(grace, 0.05) * 1_000_000_000))
             guard !Task.isCancelled else { return }
             guard let self, self.isActive, !self.isSessionEnded else { return }
-            self.completeCurrentUtterance(finalText: self.utteranceText, restartNext: restartNext)
+            let finalTrigger = (trigger == "silenceTimeout" || trigger == "maxDuration") ? "finalizeGrace" : trigger
+            self.completeCurrentUtterance(
+                finalText: self.utteranceText,
+                restartNext: restartNext,
+                trigger: finalTrigger
+            )
         }
     }
 
-    private func completeCurrentUtterance(finalText: String, restartNext: Bool) {
+    private func completeCurrentUtterance(finalText: String,
+                                          restartNext: Bool,
+                                          trigger: String,
+                                          confidences: [Double] = []) {
         guard isActive, !isSessionEnded, utteranceOpen else { return }
         utteranceOpen = false
         utteranceEnding = false
+        let completedGeneration = utteranceGeneration
         utteranceGeneration += 1
         maxUtteranceTask?.cancel()
         maxUtteranceTask = nil
@@ -219,8 +376,17 @@ final class LiveSpeechRecognizer: LiveSpeechRecognizing {
         currentTask = nil
 
         let trimmed = finalText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalEvent = tracker.recordFinal(
+            text: trimmed,
+            confidences: confidences,
+            at: Date(),
+            generation: completedGeneration,
+            trigger: trigger
+        )
+        lastFinalConfidenceValue = tracker.lastFinalConfidence?.average
+        emitDiagnostic(finalEvent)
+        utteranceText = ""
         if !trimmed.isEmpty {
-            utteranceText = ""
             onEvent?(.final(trimmed))
         }
         // 回调里可能已经取消/停止了监听（例如“识别到后立即开始任务”触发了 cancel）
@@ -246,15 +412,28 @@ final class LiveSpeechRecognizer: LiveSpeechRecognizing {
         guard isActive, !isSessionEnded, generation == utteranceGeneration, utteranceOpen else { return }
 
         if let result {
-            let text = result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
+            let transcription = result.bestTranscription
+            let text = transcription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
+            let confidences = transcription.segments.map { Double($0.confidence) }
             if !text.isEmpty {
                 utteranceText = text
             }
             if result.isFinal {
-                completeCurrentUtterance(finalText: text.isEmpty ? utteranceText : text, restartNext: !isStopping)
+                completeCurrentUtterance(
+                    finalText: text.isEmpty ? utteranceText : text,
+                    restartNext: !isStopping,
+                    trigger: "systemFinal",
+                    confidences: confidences
+                )
                 return
             }
             if !isStopping && !utteranceEnding && !text.isEmpty {
+                recordRecognitionDiagnostic(
+                    text: text,
+                    isFinal: false,
+                    segmentConfidences: confidences,
+                    generation: generation
+                )
                 onEvent?(.partial(text))
             }
             return
@@ -272,18 +451,18 @@ final class LiveSpeechRecognizer: LiveSpeechRecognizing {
             || (ns.domain == NSURLErrorDomain && ns.code == NSURLErrorCancelled)
 
         if isStopping {
-            completeCurrentUtterance(finalText: utteranceText, restartNext: false)
+            completeCurrentUtterance(finalText: utteranceText, restartNext: false, trigger: "finish")
             return
         }
         if isNoSpeech {
             // 静音/无语音：保留已识别文本并开始听下一句
-            completeCurrentUtterance(finalText: utteranceText, restartNext: true)
+            completeCurrentUtterance(finalText: utteranceText, restartNext: true, trigger: "noSpeech")
             return
         }
         if isCancelled {
             // 非主动取消（例如系统重置了识别任务）：重启下一句
             if utteranceEnding {
-                completeCurrentUtterance(finalText: utteranceText, restartNext: true)
+                completeCurrentUtterance(finalText: utteranceText, restartNext: true, trigger: "cancelledDuringFinalize")
             } else {
                 utteranceOpen = false
                 utteranceGeneration += 1
@@ -309,6 +488,12 @@ final class LiveSpeechRecognizer: LiveSpeechRecognizing {
         guard !isSessionEnded else { return }
         isSessionEnded = true
         isActive = false
+        emitDiagnostic(tracker.marker(
+            kind: .ended,
+            at: Date(),
+            generation: utteranceGeneration,
+            trigger: "ended"
+        ))
         let handler = onEvent
         onEvent = nil
         teardown()
@@ -319,6 +504,13 @@ final class LiveSpeechRecognizer: LiveSpeechRecognizing {
         guard !isSessionEnded else { return }
         isSessionEnded = true
         isActive = false
+        emitDiagnostic(tracker.marker(
+            kind: .failed,
+            at: Date(),
+            generation: utteranceGeneration,
+            trigger: "failed",
+            detail: message
+        ))
         let handler = onEvent
         onEvent = nil
         teardown()
@@ -403,7 +595,7 @@ final class LiveSpeechRecognizer: LiveSpeechRecognizing {
         guard isActive, !isSessionEnded, !isStopping, utteranceOpen, !utteranceEnding else { return }
         guard let info = requestBox.silenceSinceLastSpeech(), info.detectedSpeech else { return }
         if info.silence >= silenceTimeout {
-            endCurrentUtterance(restartNext: true)
+            endCurrentUtterance(restartNext: true, trigger: "silenceTimeout")
         }
     }
 
@@ -528,7 +720,11 @@ final class LiveSpeechRecognizer: LiveSpeechRecognizing {
         }
     }
 
-    private static func makeRecognitionRequest(recognizer: SFSpeechRecognizer) -> SFSpeechAudioBufferRecognitionRequest {
+    /// 创建识别请求（internal 供单测验证 contextualStrings / 设备端配置是否进入请求）。
+    static func makeRecognitionRequest(
+        recognizer: SFSpeechRecognizer,
+        contextualStrings: [String] = LiveSpeechRecognizer.defaultContextualStrings
+    ) -> SFSpeechAudioBufferRecognitionRequest {
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
         request.taskHint = .dictation
@@ -536,6 +732,9 @@ final class LiveSpeechRecognizer: LiveSpeechRecognizing {
             request.addsPunctuation = true
         }
         request.requiresOnDeviceRecognition = recognizer.supportsOnDeviceRecognition
+        if !contextualStrings.isEmpty {
+            request.contextualStrings = contextualStrings
+        }
         return request
     }
 }

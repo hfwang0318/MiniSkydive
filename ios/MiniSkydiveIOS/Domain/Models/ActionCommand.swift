@@ -32,6 +32,11 @@ struct ActionCommand: Equatable, Sendable {
     var width: Double = 4.5
     var ttlMs: Int = 8000
     var isOverlay: Bool = false
+    /// 支付/下单动作二次确认闸门：只有闭环层（SkydiveBrain）基于用户明确确认的目标或
+    /// `confirmPaymentOnce()` 才会把它置为 true；模型输出解析永远不会设置该字段。
+    var paymentConfirmed: Bool = false
+    /// 当前任务是否带有支付/下单风险线索（用于 page_source 不可用时的保守降级判断）。
+    var paymentRiskContext: Bool = false
 
     init(verb: Verb, raw: String) {
         self.verb = verb

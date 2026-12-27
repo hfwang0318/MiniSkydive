@@ -81,6 +81,64 @@ final class InstantCommandMatcherTests: XCTestCase {
         XCTAssertEqual(InstantCommandMatcher.match("等待999秒")?.ms, 5000, "等待上限应钳制到 5000ms")
     }
 
+    // MARK: - 不完整 App 名不触发即时 open_app（报告 Top 2）
+
+    func testIncompleteAppNamesDoNotTriggerInstantOpenApp() {
+        let incomplete = [
+            "打开美", "打开备", "打开浏", "打开 美", "打开微", "打开淘",
+            "open a", "Open X", "open 微", "打开美 app", "请帮我打开美", "打开美吧"
+        ]
+        for utterance in incomplete {
+            XCTAssertNil(InstantCommandMatcher.match(utterance),
+                         "不完整 App 名不应走即时 open_app：\(utterance) → \(String(describing: InstantCommandMatcher.match(utterance)))")
+        }
+    }
+
+    func testCompleteAppNamesStillOpenApp() {
+        for (utterance, expected) in [
+            ("打开美团", "美团"),
+            ("打开备忘录", "备忘录"),
+            ("打开美图秀秀", "美图秀秀"),
+            ("打开微信", "微信"),
+            ("打开美图秀秀app", "美图秀秀"),
+            ("请帮我打开美团吧", "美团"),
+        ] {
+            let cmd = InstantCommandMatcher.match(utterance)
+            XCTAssertEqual(cmd?.verb, .open_app, "\(utterance) 应为 open_app，实际：\(String(describing: cmd))")
+            XCTAssertEqual(cmd?.text, expected, "\(utterance) 应提取完整应用名 \(expected)")
+        }
+    }
+
+    func testMeituXiuxiuIsNotPreemptedBySingleCharMei() {
+        // 单字“美”不是完整 App 名；整句“打开美图秀秀”必须返回完整目标，不被“美”抢先。
+        XCTAssertNil(InstantCommandMatcher.match("打开美"))
+        let cmd = InstantCommandMatcher.match("打开美图秀秀")
+        XCTAssertEqual(cmd?.verb, .open_app)
+        XCTAssertEqual(cmd?.text, "美图秀秀")
+        XCTAssertEqual(cmd?.raw, "open_app \"美图秀秀\"")
+    }
+
+    func testCompleteAppNameEntryPoint() {
+        XCTAssertFalse(InstantCommandMatcher.isCompleteAppName("美"))
+        XCTAssertFalse(InstantCommandMatcher.isCompleteAppName("浏"))
+        XCTAssertFalse(InstantCommandMatcher.isCompleteAppName("a"))
+        XCTAssertFalse(InstantCommandMatcher.isCompleteAppName("美 app"))
+        XCTAssertFalse(InstantCommandMatcher.isCompleteAppName(""))
+        XCTAssertFalse(InstantCommandMatcher.isCompleteAppName("设置并打开蓝牙"))
+        XCTAssertTrue(InstantCommandMatcher.isCompleteAppName("美团"))
+        XCTAssertTrue(InstantCommandMatcher.isCompleteAppName("美图秀秀"))
+        XCTAssertTrue(InstantCommandMatcher.isCompleteAppName("微信"))
+        XCTAssertTrue(InstantCommandMatcher.isCompleteAppName("备忘录"))
+        XCTAssertTrue(InstantCommandMatcher.isCompleteAppName("Notes"))
+    }
+
+    func testSingleCharEnglishAppNameIsRejected() {
+        XCTAssertNil(InstantCommandMatcher.match("open a"))
+        XCTAssertNil(InstantCommandMatcher.match("launch X"))
+        // 两字符英文名保留
+        XCTAssertEqual(InstantCommandMatcher.match("open Notes")?.text, "Notes")
+    }
+
     // MARK: - 不应误触发的复杂指令
 
     func testComplexInstructionsAreNotInstant() {

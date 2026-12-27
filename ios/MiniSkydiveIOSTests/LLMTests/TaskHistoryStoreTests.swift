@@ -197,4 +197,229 @@ final class TaskHistoryStoreTests: XCTestCase {
         let store = makeStore()
         XCTAssertTrue(store.load().isEmpty, "损坏的历史索引应回退为空，不影响启动")
     }
+
+    // MARK: - 新存储接口：准确存档/原图尺寸、角色与原图证据
+
+    func testStoreScreenshotInfoRecordsStoredAndOriginalDimensionsAndOriginalEvidence() {
+        let store = makeStore(maxScreenshotPixelSize: 400)
+        let taskID = UUID()
+        let source = makeJPEG(width: 1200, height: 2400)
+        let info = store.storeScreenshot(source, taskID: taskID, sequence: 7,
+                                         role: TaskScreenshotRole.verification, preserveOriginal: nil)
+        guard let info else { return XCTFail("应返回截图信息") }
+
+        XCTAssertEqual(info.role, "verification")
+        XCTAssertEqual(info.originalPixelWidth, 1200)
+        XCTAssertEqual(info.originalPixelHeight, 2400)
+        XCTAssertEqual(info.storedPixelWidth, 200, "1200x2400 缩到最长边 400 → 200x400")
+        XCTAssertEqual(info.storedPixelHeight, 400)
+
+        // 实际存档文件解码尺寸与元数据一致（≤900/400）
+        guard let storedData = store.screenshotData(for: info.reference),
+              let storedImage = UIImage(data: storedData) else {
+            return XCTFail("应能读回缩略图")
+        }
+        let storedWidth = Int(storedImage.size.width * storedImage.scale)
+        let storedHeight = Int(storedImage.size.height * storedImage.scale)
+        XCTAssertEqual(storedWidth, info.storedPixelWidth)
+        XCTAssertEqual(storedHeight, info.storedPixelHeight)
+        XCTAssertLessThanOrEqual(max(storedWidth, storedHeight), 400)
+
+        // 原图证据文件存在且保持原分辨率
+        let originalReference = try? XCTUnwrap(info.originalReference)
+        XCTAssertNotNil(originalReference)
+        XCTAssertTrue(originalReference?.hasPrefix("originals/\(taskID.uuidString)/") ?? false)
+        guard let originalData = info.originalReference.flatMap({ store.originalData(for: $0) }),
+              let originalImage = UIImage(data: originalData) else {
+            return XCTFail("应能读回原图证据")
+        }
+        XCTAssertEqual(Int(originalImage.size.width * originalImage.scale), 1200)
+        XCTAssertEqual(Int(originalImage.size.height * originalImage.scale), 2400)
+
+        // 元数据 helper 保持像素尺寸与角色准确
+        let history = info.makeHistoryScreenshot(sequence: 7, capturedAt: Date(timeIntervalSince1970: 100))
+        XCTAssertEqual(history.pixelWidth, 1200)
+        XCTAssertEqual(history.pixelHeight, 2400)
+        XCTAssertEqual(history.originalPixelWidth, 1200)
+        XCTAssertEqual(history.storedPixelWidth, 200)
+        XCTAssertEqual(history.storedPixelHeight, 400)
+        XCTAssertTrue(history.isVerification)
+        XCTAssertEqual(history.originalReference, info.originalReference)
+    }
+
+    func testDecisionScreenshotDoesNotPreserveOriginalByDefaultAndLegacyCallStillWorks() {
+        let store = makeStore(maxScreenshotPixelSize: 400)
+        let taskID = UUID()
+        let source = makeJPEG(width: 800, height: 1600)
+
+        let decision = store.storeScreenshot(source, taskID: taskID, sequence: 1,
+                                             role: TaskScreenshotRole.decision, preserveOriginal: nil)
+        XCTAssertNotNil(decision?.reference)
+        XCTAssertNil(decision?.originalReference, "默认策略决策帧不保存原图")
+        XCTAssertEqual(decision?.originalPixelWidth, 800)
+        XCTAssertEqual(decision?.storedPixelWidth, 200)
+        XCTAssertEqual(decision?.storedPixelHeight, 400)
+        XCTAssertNotNil(store.screenshotData(for: decision!.reference))
+
+        let explicitOriginal = store.storeScreenshot(source, taskID: taskID, sequence: 2,
+                                                     role: TaskScreenshotRole.decision, preserveOriginal: true)
+        XCTAssertNotNil(explicitOriginal?.originalReference, "显式要求时决策帧也保存原图")
+
+        // 旧接口调用兼容
+        let legacyRef = store.storeScreenshot(makeJPEG(width: 120, height: 240), taskID: taskID, sequence: 3)
+        XCTAssertNotNil(legacyRef)
+        guard let legacyData = legacyRef.flatMap({ store.screenshotData(for: $0) }),
+              let legacyImage = UIImage(data: legacyData) else {
+            return XCTFail("旧接口截图应可读回")
+        }
+        XCTAssertEqual(Int(legacyImage.size.width), 120)
+        XCTAssertEqual(Int(legacyImage.size.height), 240)
+    }
+
+    // MARK: - 保留策略
+
+    func testRetentionKeepsLatestSixDecisionFramesAndPreservesVerificationFrames() {
+        let store = makeStore()
+        let taskID = UUID()
+        var shots: [TaskHistoryScreenshot] = []
+        let captured = Date(timeIntervalSince1970: 1_700_000_000)
+
+        // 1 张较早的校验帧 + 8 张决策帧：校验帧不应因 6 张上限被淘汰
+        let verify = store.storeScreenshot(makeJPEG(width: 100, height: 200), taskID: taskID, sequence: 1,
+                                            role: TaskScreenshotRole.verification, preserveOriginal: true)!
+        shots.append(verify.makeHistoryScreenshot(sequence: 1, capturedAt: captured))
+        for seq in 2...9 {
+            let info = store.storeScreenshot(makeJPEG(width: 100, height: 200), taskID: taskID, sequence: seq,
+                                             role: TaskScreenshotRole.decision, preserveOriginal: nil)!
+            shots.append(info.makeHistoryScreenshot(sequence: seq, capturedAt: captured.addingTimeInterval(Double(seq))))
+        }
+        let record = TaskHistoryRecord(goal: "保留策略", screenshots: shots)
+        let trimmed = store.applyRetention(to: record)
+
+        XCTAssertEqual(trimmed.screenshots.map(\.sequence), [1, 4, 5, 6, 7, 8, 9],
+                       "校验帧保留；决策帧只保留最近 6 张（4…9）")
+        XCTAssertTrue(trimmed.screenshots.first?.isVerification ?? false)
+        XCTAssertEqual(trimmed.screenshots.filter { !$0.isVerification }.count, 6)
+
+        // 淘汰的决策帧文件应被删除，保留文件仍在
+        for evicted in shots where [2, 3].contains(evicted.sequence) {
+            XCTAssertNil(store.screenshotData(for: evicted.reference), "淘汰的 seq \(evicted.sequence) 文件应删除")
+        }
+        XCTAssertNotNil(store.screenshotData(for: verify.reference), "校验帧文件应保留")
+        XCTAssertNotNil(store.originalData(for: verify.originalReference ?? ""), "校验帧原图证据应保留")
+        XCTAssertNotNil(store.screenshotData(for: trimmed.screenshots.last!.reference))
+    }
+
+    func testRetentionEvictsOldestVerificationFramesAndCleansOriginals() {
+        let policy = TaskHistoryRetentionPolicy(maxDecisionScreenshots: 6,
+                                                maxVerificationScreenshots: 2,
+                                                maxOriginalsPerTask: 5)
+        let store = FileTaskHistoryStore(rootDirectory: tempDirectory,
+                                         maxRecords: 40,
+                                         maxScreenshotPixelSize: 900,
+                                         retentionPolicy: policy)
+        let taskID = UUID()
+        var shots: [TaskHistoryScreenshot] = []
+        for seq in 1...4 {
+            let info = store.storeScreenshot(makeJPEG(width: 100, height: 200), taskID: taskID, sequence: seq,
+                                             role: TaskScreenshotRole.verification, preserveOriginal: true)!
+            shots.append(info.makeHistoryScreenshot(sequence: seq, capturedAt: Date(timeIntervalSince1970: TimeInterval(seq))))
+        }
+        let record = TaskHistoryRecord(goal: "校验帧上限", screenshots: shots)
+        let trimmed = store.applyRetention(to: record)
+        XCTAssertEqual(trimmed.screenshots.map(\.sequence), [3, 4], "校验帧超过上限时淘汰最早的")
+        for evicted in shots where [1, 2].contains(evicted.sequence) {
+            XCTAssertNil(store.screenshotData(for: evicted.reference), "淘汰校验帧缩略图应删除")
+            XCTAssertNil(store.originalData(for: evicted.originalReference ?? ""), "淘汰校验帧原图应删除")
+        }
+        for kept in shots where [3, 4].contains(kept.sequence) {
+            XCTAssertNotNil(store.screenshotData(for: kept.reference))
+            XCTAssertNotNil(store.originalData(for: kept.originalReference ?? ""))
+        }
+    }
+
+    func testRetentionCapsOriginalsPerTaskAndClearsDroppedReferences() {
+        let policy = TaskHistoryRetentionPolicy(maxDecisionScreenshots: 6,
+                                                maxVerificationScreenshots: 12,
+                                                maxOriginalsPerTask: 1)
+        let store = FileTaskHistoryStore(rootDirectory: tempDirectory,
+                                         maxRecords: 40,
+                                         maxScreenshotPixelSize: 900,
+                                         retentionPolicy: policy)
+        let taskID = UUID()
+        var shots: [TaskHistoryScreenshot] = []
+        for seq in 1...2 {
+            let info = store.storeScreenshot(makeJPEG(width: 100, height: 200), taskID: taskID, sequence: seq,
+                                             role: TaskScreenshotRole.verification, preserveOriginal: true)!
+            shots.append(info.makeHistoryScreenshot(sequence: seq, capturedAt: Date(timeIntervalSince1970: TimeInterval(seq))))
+        }
+        let record = TaskHistoryRecord(goal: "原图上限", screenshots: shots)
+        let trimmed = store.applyRetention(to: record)
+        XCTAssertEqual(trimmed.screenshots.map(\.sequence), [1, 2])
+        // maxOriginalsPerTask 在写入时已删除最旧原图；裁剪结果也清空超出上限条目的引用
+        XCTAssertNil(trimmed.screenshots[0].originalReference, "较早条目的原图引用应被清空")
+        XCTAssertNotNil(trimmed.screenshots[1].originalReference)
+        XCTAssertNil(store.originalData(for: shots[0].originalReference ?? ""))
+        XCTAssertNotNil(store.originalData(for: shots[1].originalReference ?? ""))
+        XCTAssertNotNil(store.screenshotData(for: shots[0].reference), "仅裁掉原图时缩略图仍保留")
+    }
+
+    func testRunningOriginalsLimitDeletesOldestOnStore() {
+        let policy = TaskHistoryRetentionPolicy(maxOriginalsPerTask: 2)
+        let store = FileTaskHistoryStore(rootDirectory: tempDirectory,
+                                         maxRecords: 40,
+                                         maxScreenshotPixelSize: 900,
+                                         retentionPolicy: policy)
+        let taskID = UUID()
+        var infos: [StoredScreenshotInfo] = []
+        for seq in 1...4 {
+            let info = store.storeScreenshot(makeJPEG(width: 100, height: 200), taskID: taskID, sequence: seq,
+                                             role: TaskScreenshotRole.verification, preserveOriginal: true)!
+            infos.append(info)
+        }
+        // 读取最后一次写入触发 ioQueue 同步，确保异步写入/删除完成
+        XCTAssertNotNil(store.screenshotData(for: infos[3].reference))
+        XCTAssertNil(store.originalData(for: infos[0].originalReference ?? ""), "超过每任务原图上限的最旧原图应删除")
+        XCTAssertNil(store.originalData(for: infos[1].originalReference ?? ""))
+        XCTAssertNotNil(store.originalData(for: infos[2].originalReference ?? ""))
+        XCTAssertNotNil(store.originalData(for: infos[3].originalReference ?? ""))
+        XCTAssertNotNil(store.screenshotData(for: infos[0].reference), "缩略图不受原图上限影响")
+    }
+
+    func testDeleteClearAndMaxRecordsCleanupOriginalsDirectory() {
+        let store = makeStore(maxRecords: 1)
+        var recordA = sampleRecord(goal: "A", startedAt: 1_700_000_000)
+        let infoA = store.storeScreenshot(makeJPEG(width: 100, height: 200), taskID: recordA.id, sequence: 1,
+                                          role: TaskScreenshotRole.verification, preserveOriginal: true)!
+        recordA.screenshots = [infoA.makeHistoryScreenshot(sequence: 1, capturedAt: Date())]
+        store.save(recordA)
+        XCTAssertNotNil(store.originalData(for: infoA.originalReference ?? ""))
+
+        // 超出 maxRecords：最旧记录的原图一并清理
+        var recordB = sampleRecord(goal: "B", startedAt: 1_700_000_100)
+        let infoB = store.storeScreenshot(makeJPEG(width: 100, height: 200), taskID: recordB.id, sequence: 1,
+                                          role: TaskScreenshotRole.verification, preserveOriginal: true)!
+        recordB.screenshots = [infoB.makeHistoryScreenshot(sequence: 1, capturedAt: Date())]
+        store.save(recordB)
+        XCTAssertEqual(store.load().map(\.goal), ["B"])
+        XCTAssertNil(store.screenshotData(for: infoA.reference))
+        XCTAssertNil(store.originalData(for: infoA.originalReference ?? ""), "超 maxRecords 淘汰记录的原图应清理")
+        XCTAssertNotNil(store.originalData(for: infoB.originalReference ?? ""))
+
+        // 删除单条记录清理原图
+        store.delete(id: recordB.id)
+        XCTAssertNil(store.screenshotData(for: infoB.reference))
+        XCTAssertNil(store.originalData(for: infoB.originalReference ?? ""), "删除记录应清理原图")
+
+        // 清空清理所有
+        var recordC = sampleRecord(goal: "C", startedAt: 1_700_000_200)
+        let infoC = store.storeScreenshot(makeJPEG(width: 100, height: 200), taskID: recordC.id, sequence: 1,
+                                          role: TaskScreenshotRole.verification, preserveOriginal: true)!
+        recordC.screenshots = [infoC.makeHistoryScreenshot(sequence: 1, capturedAt: Date())]
+        store.save(recordC)
+        XCTAssertNotNil(store.originalData(for: infoC.originalReference ?? ""))
+        store.clear()
+        XCTAssertNil(store.screenshotData(for: infoC.reference))
+        XCTAssertNil(store.originalData(for: infoC.originalReference ?? ""), "清空历史应清理原图")
+    }
 }

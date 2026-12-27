@@ -43,7 +43,17 @@ final class ICTRLServiceLauncher: ICTRLServiceLaunching {
     let configuration: Configuration
     private let sleeper: Sleeper
     private let now: Now
-    private var ensureInFlight = false
+
+    /// 进行中的拉起会话（single-flight）：并发调用共享同一次拉起与结果；
+    /// 单个调用方取消只让它立即拿到 `.notAttempted`，最后一个未取消的等待者离开时才中止共享拉起。
+    private final class LaunchSession {
+        let lock = NSLock()
+        var outcome: ICTRLLaunchOutcome?
+        var task: Task<Void, Never>?
+        var activeWaiters: Set<UUID> = []
+        var cancelledWaiters: Set<UUID> = []
+    }
+    private var activeSession: LaunchSession?
 
     private(set) var isLaunching: Bool = false {
         didSet {
@@ -84,16 +94,104 @@ final class ICTRLServiceLauncher: ICTRLServiceLaunching {
         guard autoLaunch else {
             return .notAttempted(initial)
         }
-        guard !ensureInFlight else {
-            return .notAttempted(initial)
+
+        // 已有拉起在途：加入并共享同一次结果（不重复打开 ictrl://start，也不再误报未就绪）。
+        if let session = joinableSession() {
+            return await waitForSession(session, fallback: initial)
         }
+
         guard opener.canOpen(url: configuration.launchURL) else {
             return .failed(initial, .notInstalled)
         }
 
-        ensureInFlight = true
-        defer { ensureInFlight = false }
+        let session = LaunchSession()
+        session.task = Task { @MainActor [weak self] in
+            guard let self else { return }
+            let outcome = await self.performLaunch(baseURL: baseURL, initial: initial)
+            self.finishSession(session, outcome: outcome)
+        }
+        activeSession = session
+        return await waitForSession(session, fallback: initial)
+    }
 
+    /// 可加入的共享拉起会话（仍有未取消等待者且尚未出结果）；已废弃的会话不再复用。
+    private func joinableSession() -> LaunchSession? {
+        guard let session = activeSession else { return nil }
+        session.lock.lock()
+        let hasLiveWaiter = !session.activeWaiters.subtracting(session.cancelledWaiters).isEmpty
+        let inFlight = session.outcome == nil
+        if !inFlight || !hasLiveWaiter {
+            // 没有活跃等待者（例如最后一个等待者已取消）：取消旧任务，准备新建会话。
+            if inFlight { session.task?.cancel() }
+            activeSession = nil
+        }
+        session.lock.unlock()
+        return activeSession
+    }
+
+    /// 等待共享拉起会话的结果；调用方取消时立即返回 `.notAttempted`，不影响其它等待者；
+    /// 仅当所有等待者都取消时同步取消共享拉起任务（避免已取消的调用方触发更多启动/等待状态）。
+    private func waitForSession(_ session: LaunchSession, fallback: ICTRLConnectionStatus) async -> ICTRLLaunchOutcome {
+        let waiterID = UUID()
+        session.lock.lock()
+        session.activeWaiters.insert(waiterID)
+        session.lock.unlock()
+
+        return await withTaskCancellationHandler(operation: {
+            defer { removeWaiter(waiterID, in: session) }
+            while true {
+                session.lock.lock()
+                if let outcome = session.outcome {
+                    session.lock.unlock()
+                    return outcome
+                }
+                let cancelled = session.cancelledWaiters.contains(waiterID)
+                session.lock.unlock()
+                if cancelled || Task.isCancelled {
+                    Self.cancelWaiter(waiterID, in: session)
+                    return .notAttempted(fallback)
+                }
+                try? await Task.sleep(nanoseconds: 5_000_000)
+            }
+        }, onCancel: {
+            Self.cancelWaiter(waiterID, in: session)
+        })
+    }
+
+    nonisolated private static func cancelWaiter(_ waiterID: UUID, in session: LaunchSession) {
+        session.lock.lock()
+        defer { session.lock.unlock() }
+        session.cancelledWaiters.insert(waiterID)
+        let liveWaiters = session.activeWaiters.subtracting(session.cancelledWaiters)
+        if liveWaiters.isEmpty, session.outcome == nil {
+            session.task?.cancel()
+        }
+    }
+
+    private func removeWaiter(_ waiterID: UUID, in session: LaunchSession) {
+        session.lock.lock()
+        session.activeWaiters.remove(waiterID)
+        session.cancelledWaiters.remove(waiterID)
+        let liveWaiters = session.activeWaiters.subtracting(session.cancelledWaiters)
+        if liveWaiters.isEmpty, session.outcome == nil {
+            session.task?.cancel()
+        }
+        session.lock.unlock()
+    }
+
+    private func finishSession(_ session: LaunchSession, outcome: ICTRLLaunchOutcome) {
+        session.lock.lock()
+        session.outcome = outcome
+        session.lock.unlock()
+        if activeSession === session {
+            activeSession = nil
+        }
+    }
+
+    private func performLaunch(baseURL: String, initial: ICTRLConnectionStatus) async -> ICTRLLaunchOutcome {
+        if Task.isCancelled {
+            return .notAttempted(initial)
+        }
         let opened = await opener.open(url: configuration.launchURL)
         if Task.isCancelled {
             return .notAttempted(initial)

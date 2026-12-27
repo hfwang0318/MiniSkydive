@@ -153,7 +153,7 @@ final class SkydiveBrainTests: XCTestCase {
     // MARK: - 7. 最大步数
 
     func testMaxStepsStopsWithFailure() async {
-        let llm = MockLlm(fastResponses: ["click 10 10\n", "click 20 20\n", "click 30 30\n"])
+        let llm = MockLlm(fastResponses: ["click 100 100\n", "click 300 400\n", "click 600 700\n"])
         let (brain, _, executor, _) = makeBrain(llm: llm, settings: testSettings(maxSteps: 2))
         let events = await collectEvents(brain.startTask(goal: "无限点击"))
 
@@ -260,7 +260,7 @@ final class SkydiveBrainTests: XCTestCase {
         let (brain, _, executor, _) = makeBrain(llm: llm, settings: testSettings(maxSteps: 20))
         let events = await collectEvents(brain.startTask(goal: "打开设置"))
 
-        XCTAssertEqual(executor.executedCount, 2, "同一坐标连续点击第 3 次触发 escalate，只应执行 2 次")
+        XCTAssertEqual(executor.executedCount, 1, "同一坐标重复点击第 2 次即拦截并升级，只应执行 1 次")
         XCTAssertEqual(llm.reflectCallCount, 1, "应进入慢校验")
         XCTAssertTrue(events.captions.contains("停止重复点击"))
         XCTAssertEqual(events.last, .phase(.completed(summary: "停止重复点击")))
