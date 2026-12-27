@@ -1,5 +1,16 @@
 import Foundation
 
+/// 语音未说完时（partial）快模型试探一次安全准备动作的结果。
+/// 只执行一条安全、可逆的指令；没有动作/不安全指令时 `acted == false` 且不写记忆。
+struct PartialSpeculativeOutcome: Sendable {
+    var acted: Bool = false
+    var command: ActionCommand? = nil
+    var raw: String = ""
+    var detail: String = ""
+    var spokenText: String? = nil
+    var errorMessage: String? = nil
+}
+
 @MainActor
 final class SkydiveBrain {
     private let screenshotSource: ScreenshotSource
@@ -35,6 +46,8 @@ final class SkydiveBrain {
 
     var isRunning: Bool { running }
     var currentGeneration: Int { generation }
+    /// 是否启用快路径（含 partial 抢先执行的安全试探）；生产默认开启，测试夹具可按需关闭。
+    var fastPathEnabled: Bool { instantCommandsEnabled }
 
     /// 开始新任务（若正在运行会先停止并记录取消）。按序产出事件，终态（completed/failed/stopped）之后流结束。
     func startTask(goal: String) -> AsyncStream<BrainEvent> {
@@ -540,7 +553,9 @@ final class SkydiveBrain {
                     let reflectPrompt = "[MODE: SLOW_REFLECT]\n" +
                         "User goal: \(goal)\n" +
                         "Last action: `\(lastExecutedCmd?.raw ?? "none")`.\n" +
-                        "Inspect the latest iPhone screenshot (\(verifyAnnotated.pixelWidth)x\(verifyAnnotated.pixelHeight) px) and return JSON ONLY: " +
+                        "Use low-intensity thinking to inspect the latest iPhone screenshot " +
+                        "(\(verifyAnnotated.pixelWidth)x\(verifyAnnotated.pixelHeight) px), verify whether the goal truly succeeded, " +
+                        "and plan the next ordered milestones if not. Return JSON ONLY: " +
                         "{\"task_completed\": true/false, \"should_continue\": true/false, \"next_action_plan\": \"...\"}"
                     memory.appendUser(reflectPrompt, frame: verifyAnnotated)
                     let reflectMessages = memory.buildOpenAIMessages()
@@ -664,6 +679,11 @@ final class SkydiveBrain {
             let kind: StepLogEntry.Kind = outcome.status == .executed ? .result : .warning
             emit(.step(StepLogEntry(step: 0, kind: kind, text: outcome.detail)), gen: gen)
             guard outcome.status == .executed else {
+                emit(.step(StepLogEntry(
+                    step: 0,
+                    kind: .warning,
+                    text: "即时快路径未完成：\(outcome.detail)（回落到模型流程）"
+                )), gen: gen)
                 memory.appendUser(
                     "[INSTANT ACTION NOT AVAILABLE] `\(cmd.raw)` → \(outcome.detail). " +
                     "Continue the user's goal with the normal flow: \(goal)"
@@ -710,6 +730,126 @@ final class SkydiveBrain {
         default:
             return "已完成：\(cmd.raw)"
         }
+    }
+
+    // MARK: - Partial speech speculative step (macOS early_partial alignment)
+
+    /// 用户还在说话（partial）时，用快模型（关闭思考）做一个可逆的准备动作试探：
+    /// - 只允许一条安全动作（say / open_app / open_url / click / double_click / scroll / wait）；
+    /// - 模型输出 noop、空、或被延迟到最终句的指令（type / press / drag / right_click / done）时不执行也不写记忆；
+    /// - 真执行成功后才把 partial 回合写入记忆，供最终句的完整任务复用（对齐 macOS ephemeral probe 提交语义）；
+    /// - 不进入慢校验、不发出任务事件，由 AppModel 决定如何展示与衔接最终句。
+    func speculativePartialStep(goal: String) async -> PartialSpeculativeOutcome {
+        guard instantCommandsEnabled, !running else { return PartialSpeculativeOutcome() }
+        let settings = settingsProvider()
+        guard settings.isConfigured else { return PartialSpeculativeOutcome() }
+        if Task.isCancelled { return PartialSpeculativeOutcome() }
+
+        let snap: ScreenSnapshot
+        do {
+            snap = try await screenshotSource.captureScreenshot()
+        } catch {
+            return PartialSpeculativeOutcome(errorMessage: error.localizedDescription)
+        }
+        if Task.isCancelled { return PartialSpeculativeOutcome() }
+
+        let prompt = buildPartialSpeculativePrompt(goal: goal, snap: snap)
+        var messages = memory.buildOpenAIMessages()
+        messages.append(ChatMessage(
+            role: .user,
+            text: prompt,
+            imageJPEGBase64: snap.jpegData.base64EncodedString()
+        ))
+
+        var rawOutput = ""
+        var lineParser = LineActionParser()
+        var commands: [ActionCommand] = []
+        do {
+            let llmStream = llm.streamFastAction(settings: settings, messages: messages)
+            for try await chunk in llmStream {
+                if Task.isCancelled { return PartialSpeculativeOutcome() }
+                rawOutput += chunk
+                commands.append(contentsOf: lineParser.feed(chunk))
+            }
+            if Task.isCancelled { return PartialSpeculativeOutcome() }
+            commands.append(contentsOf: lineParser.flush())
+        } catch {
+            if Task.isCancelled || error is CancellationError { return PartialSpeculativeOutcome() }
+            return PartialSpeculativeOutcome(raw: rawOutput, errorMessage: error.localizedDescription)
+        }
+        if Task.isCancelled { return PartialSpeculativeOutcome() }
+
+        // 只取第一条安全指令；不安全/未知/无效指令一律延迟到最终句的完整任务处理。
+        let safeVerbs: Set<ActionCommand.Verb> = [
+            .say, .open_app, .open_url, .click, .double_click, .scroll, .wait
+        ]
+        guard let chosen = commands.first(where: { !$0.isOverlay && safeVerbs.contains($0.verb) }) else {
+            return PartialSpeculativeOutcome(raw: rawOutput)
+        }
+        let rawAction = rawOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let committedRaw = rawAction.isEmpty ? chosen.raw : rawAction
+
+        if chosen.verb == .say {
+            let text = chosen.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return PartialSpeculativeOutcome(raw: rawOutput) }
+            memory.appendUser(prompt, frame: snap)
+            memory.appendAssistant(committedRaw)
+            return PartialSpeculativeOutcome(
+                acted: true,
+                command: chosen,
+                raw: committedRaw,
+                detail: "say",
+                spokenText: text
+            )
+        }
+
+        do {
+            let outcome = try await executor.execute(chosen, snapshot: snap)
+            // 动作一旦真正执行成功，就无法撤销：即使此时最终句已到达、任务被取消，
+            // 也要把这次 partial 动作写入记忆，避免最终句重复执行同一步。
+            guard outcome.status == .executed else {
+                return PartialSpeculativeOutcome(
+                    acted: false,
+                    command: chosen,
+                    raw: chosen.raw,
+                    detail: outcome.detail
+                )
+            }
+            memory.appendUser(prompt, frame: snap)
+            memory.appendAssistant(committedRaw)
+            if !Task.isCancelled, chosen.verb != .wait {
+                // 对齐 macOS post_action_settle_ms：给 App 启动/页面切换一点时间落定。
+                _ = await sleepCancellable(250)
+            }
+            return PartialSpeculativeOutcome(
+                acted: true,
+                command: chosen,
+                raw: committedRaw,
+                detail: outcome.detail
+            )
+        } catch {
+            if error is CancellationError { return PartialSpeculativeOutcome() }
+            return PartialSpeculativeOutcome(
+                acted: false,
+                command: chosen,
+                raw: chosen.raw,
+                detail: error.localizedDescription,
+                errorMessage: error.localizedDescription
+            )
+        }
+    }
+
+    private func buildPartialSpeculativePrompt(goal: String, snap: ScreenSnapshot) -> String {
+        "[MODE: FAST_ACTION]\n" +
+            "Trigger: partial_speech (live streaming audio — user is still speaking)\n" +
+            "Partial utterance so far: \(goal)\n" +
+            "Screen resolution: \(snap.pixelWidth)x\(snap.pixelHeight) px.\n" +
+            "Evaluate the live partial speech together with the current screen and ongoing conversation. " +
+            "If an immediate response is warranted right now, emit ONLY ONE safe action " +
+            "(`say \"...\"` for a timely reply, or a reversible prep action like `open_app`, `open_url`, `scroll`, `click`, `double_click`, `wait`). " +
+            "Emit `noop` if the utterance is still incomplete, nothing needs action yet, or the intent is destructive/irreversible " +
+            "(typing, sending, deleting, paying, changing security settings). " +
+            "Never emit `done`, `type`, `press`, `drag`, or `right_click` on partial speech."
     }
 
     private func sleepCancellable(_ ms: Int) async -> Bool {

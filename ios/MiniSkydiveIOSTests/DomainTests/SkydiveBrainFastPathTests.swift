@@ -258,4 +258,142 @@ final class SkydiveBrainFastPathTests: XCTestCase {
         XCTAssertTrue(events.steps.contains { $0.kind == .warning && $0.text.contains("未匹配到可信应用") })
         XCTAssertEqual(events.last, .phase(.completed(summary: "交给模型处理了")))
     }
+
+    // MARK: - partial 抢先执行：快模型安全试探（对齐 macOS early_partial）
+
+    func testSpeculativePartialExecutesSafeActionAndCommitsMemory() async {
+        let llm = MockLlm(fastResponses: ["open_url \"App-Prefs:root\"\n"])
+        let executor = ScriptedExecutor { cmd in
+            ActionOutcome(status: .executed, detail: "open_url \(cmd.text)")
+        }
+        let memory = ConversationMemory()
+        let (brain, source, _) = makeBrain(
+            llm: llm,
+            executor: executor,
+            instantCommandsEnabled: true,
+            memory: memory
+        )
+
+        let outcome = await brain.speculativePartialStep(goal: "打开设置里的蓝牙")
+        let scripted = executor as! ScriptedExecutor
+        XCTAssertTrue(outcome.acted)
+        XCTAssertEqual(outcome.command?.verb, .open_url)
+        XCTAssertEqual(scripted.executed.count, 1)
+        XCTAssertEqual(scripted.executed.first?.text, "App-Prefs:root")
+        XCTAssertEqual(llm.fastCallCount, 1, "partial 试探走快模型档")
+        XCTAssertEqual(llm.reflectCallCount, 0, "partial 试探不进入慢规划")
+        XCTAssertGreaterThanOrEqual(source.captureCount, 1)
+        XCTAssertFalse(brain.isRunning, "试探不占用任务运行态")
+
+        let prompt = llm.fastMessages[0].last?.text ?? ""
+        XCTAssertTrue(prompt.contains("[MODE: FAST_ACTION]"))
+        XCTAssertTrue(prompt.contains("Trigger: partial_speech"))
+        XCTAssertTrue(prompt.contains("打开设置里的蓝牙"))
+        XCTAssertNotNil(llm.fastMessages[0].last?.imageJPEGBase64)
+
+        let turns = memory.buildOpenAIMessages()
+        XCTAssertTrue(turns.contains { $0.role == .user && $0.text.contains("Trigger: partial_speech") && $0.imageJPEGBase64 != nil },
+                      "执行成功后才把 partial 回合写入记忆")
+        XCTAssertTrue(turns.contains { $0.role == .assistant && $0.text.contains("open_url \"App-Prefs:root\"") })
+    }
+
+    func testSpeculativePartialSayActsWithoutExecutorAndCommitsMemory() async {
+        let llm = MockLlm(fastResponses: ["say \"好的，正在处理\"\n"])
+        let executor = ScriptedExecutor { _ in ActionOutcome(status: .executed, detail: "unexpected") }
+        let memory = ConversationMemory()
+        let (brain, _, _) = makeBrain(
+            llm: llm,
+            executor: executor,
+            instantCommandsEnabled: true,
+            memory: memory
+        )
+
+        let outcome = await brain.speculativePartialStep(goal: "帮我打开设置")
+        XCTAssertTrue(outcome.acted)
+        XCTAssertEqual(outcome.spokenText, "好的，正在处理")
+        XCTAssertEqual(outcome.command?.verb, .say)
+        let scripted = executor as! ScriptedExecutor
+        XCTAssertTrue(scripted.attempts.isEmpty, "say 不需要执行器")
+        XCTAssertEqual(memory.turnCount, 2)
+    }
+
+    func testSpeculativePartialDefersUnsafeDoneNoopAndEmptyWithoutMemory() async {
+        let cases: [(String, String)] = [
+            ("type \"hello\"\n", "type"),
+            ("press home\n", "press"),
+            ("right_click 100 200\n", "right_click"),
+            ("drag 1 2 3 4\n", "drag"),
+            ("done \"done\"\n", "done"),
+            ("noop\n", "noop"),
+            ("", "空输出")
+        ]
+        for (response, label) in cases {
+            let llm = MockLlm(fastResponses: [response])
+            let executor = ScriptedExecutor { _ in ActionOutcome(status: .executed, detail: "unexpected") }
+            let memory = ConversationMemory()
+            let (brain, _, _) = makeBrain(
+                llm: llm,
+                executor: executor,
+                instantCommandsEnabled: true,
+                memory: memory
+            )
+            let outcome = await brain.speculativePartialStep(goal: "帮我把这个页面按回桌面看看")
+            let scripted = executor as! ScriptedExecutor
+            XCTAssertFalse(outcome.acted, "\(label) 不应算 partial 安全动作")
+            XCTAssertTrue(scripted.attempts.isEmpty, "\(label) 不应执行")
+            XCTAssertEqual(memory.turnCount, 0, "\(label) 不应污染记忆")
+            XCTAssertEqual(llm.reflectCallCount, 0, "\(label) 不应进入慢规划")
+        }
+    }
+
+    func testSpeculativePartialRejectedOrFailedActionDoesNotCommitMemory() async {
+        let rejectedLlm = MockLlm(fastResponses: ["click 10 20\n"])
+        let rejectedExecutor = ScriptedExecutor { _ in
+            ActionOutcome(status: .ignored, detail: "动作被忽略")
+        }
+        let rejectedMemory = ConversationMemory()
+        let (rejectedBrain, _, _) = makeBrain(
+            llm: rejectedLlm,
+            executor: rejectedExecutor,
+            instantCommandsEnabled: true,
+            memory: rejectedMemory
+        )
+        let rejected = await rejectedBrain.speculativePartialStep(goal: "帮我把这个列表滚动一下")
+        XCTAssertFalse(rejected.acted)
+        XCTAssertEqual(rejected.command?.verb, .click)
+        XCTAssertEqual(rejectedMemory.turnCount, 0, "被忽略的动作不算执行成功，不写记忆")
+
+        let failedLlm = MockLlm(fastResponses: ["open_app \"微信\"\n"])
+        let failedExecutor = ScriptedExecutor { _ in
+            throw AutomationError.rpcError(code: "app_not_resolved", message: "找不到应用：微信")
+        }
+        let failedMemory = ConversationMemory()
+        let (failedBrain, _, _) = makeBrain(
+            llm: failedLlm,
+            executor: failedExecutor,
+            instantCommandsEnabled: true,
+            memory: failedMemory
+        )
+        let failed = await failedBrain.speculativePartialStep(goal: "帮我打开微信看看")
+        XCTAssertFalse(failed.acted)
+        XCTAssertEqual(failed.errorMessage, "找不到应用：微信")
+        XCTAssertEqual(failedMemory.turnCount, 0, "执行失败不写记忆")
+    }
+
+    func testSpeculativePartialDoesNothingWhenFastPathDisabled() async {
+        let llm = MockLlm(fastResponses: ["open_app \"微信\"\n"])
+        let executor = ScriptedExecutor { _ in ActionOutcome(status: .executed, detail: "unexpected") }
+        let memory = ConversationMemory()
+        let (brain, source, _) = makeBrain(
+            llm: llm,
+            executor: executor,
+            instantCommandsEnabled: false,
+            memory: memory
+        )
+        let outcome = await brain.speculativePartialStep(goal: "帮我把屏幕上的东西往回滑")
+        XCTAssertFalse(outcome.acted)
+        XCTAssertEqual(llm.fastCallCount, 0)
+        XCTAssertEqual(source.captureCount, 0)
+        XCTAssertEqual(memory.turnCount, 0)
+    }
 }

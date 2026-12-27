@@ -275,6 +275,18 @@ struct SettingsScreen: View {
                 .frame(minHeight: 44)
                 .opacity(draft.asr.enabled ? 1 : 0.55)
 
+                HStack(spacing: 8) {
+                    Text("说到一半提前执行")
+                        .font(SkydiveTheme.Typography.subheadline)
+                        .foregroundStyle(SkydiveTheme.Text.primary)
+                    Spacer(minLength: 0)
+                    Toggle("说到一半提前执行", isOn: asrEarlyActionBinding)
+                        .labelsHidden()
+                        .tint(SkydiveTheme.Accent.coral)
+                }
+                .frame(minHeight: 44)
+                .opacity(draft.asr.enabled ? 1 : 0.55)
+
                 statusHint(
                     ok: true,
                     okText: "使用 iOS 自带语音识别，开启后自动实时监听（无需按麦克风、无需 Base URL / API Key）；首次使用时系统会申请语音识别与麦克风权限。",
@@ -413,6 +425,16 @@ struct SettingsScreen: View {
             get: { draft.asr.autoStartTask },
             set: { newValue in
                 draft.asr.autoStartTask = newValue
+                commit()
+            }
+        )
+    }
+
+    private var asrEarlyActionBinding: Binding<Bool> {
+        Binding(
+            get: { draft.asr.earlyActionOnPartial },
+            set: { newValue in
+                draft.asr.earlyActionOnPartial = newValue
                 commit()
             }
         )

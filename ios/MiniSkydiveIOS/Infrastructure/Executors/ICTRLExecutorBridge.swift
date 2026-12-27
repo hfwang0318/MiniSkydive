@@ -257,8 +257,10 @@ final class ICTRLExecutorBridge: ScreenshotSource, AutomationExecutor, @unchecke
             let head = name.components(separatedBy: delimiters).first ?? name
             return Self.normalizeAppName(head)
         }
+        let targetAliases = Self.appNameAliases(for: target)
         func isExact(_ app: [String: Any]) -> Bool {
-            Self.normalizeAppName(appName(app)) == target || primaryName(app) == target
+            targetAliases.contains(Self.normalizeAppName(appName(app)))
+                || targetAliases.contains(primaryName(app))
         }
         func isVerified(_ app: [String: Any]) -> Bool {
             if let installed = app["installed_here"] as? Bool, installed { return true }
@@ -333,6 +335,33 @@ final class ICTRLExecutorBridge: ScreenshotSource, AutomationExecutor, @unchecke
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let removed = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "。．.!！?？·"))
         return String(trimmed.unicodeScalars.filter { !removed.contains($0) })
+    }
+
+    /// 同一 App 的中英文/常见别名（均为 normalizeAppName 后的形式）。
+    /// 真机实测 iCTRL 离线目录里“微信”的候选依次是“企业微信”和英文名 “WeChat”；
+    /// 若只按中文名精确匹配会误选企业微信（com.tencent.ww）并启动失败，这里做别名等价匹配。
+    private static let appNameEquivalentGroups: [[String]] = [
+        ["微信", "wechat", "weixin"],
+        ["企业微信", "wecom", "workwechat"],
+        ["支付宝", "alipay"],
+        ["小红书", "xiaohongshu", "rednote"],
+        ["哔哩哔哩", "bilibili"],
+        ["抖音", "douyin"],
+        ["淘宝", "taobao"],
+        ["微博", "weibo"],
+        ["飞书", "lark", "feishu"],
+        ["高德地图", "amap"],
+        ["百度网盘", "baidunetdisk"],
+        ["腾讯会议", "voovmeeting", "tencentmeeting"]
+    ]
+
+    /// 返回查询名及其所有等价别名（已归一化）；不在别名表中时只返回自身。
+    static func appNameAliases(for normalizedQuery: String) -> Set<String> {
+        guard !normalizedQuery.isEmpty else { return [] }
+        for group in appNameEquivalentGroups where group.contains(normalizedQuery) {
+            return Set(group)
+        }
+        return [normalizedQuery]
     }
 
     /// 命中 iOS 自带 App 时返回 bundle id 与展示名；未知名称返回 nil。

@@ -92,6 +92,42 @@ final class ICTRLExecutorBridgeOpenAppTests: XCTestCase {
         XCTAssertEqual(mock.methods, ["resolve_app", "launch_app"])
     }
 
+    func testResolveWeChatWhenCatalogUsesEnglishName() async throws {
+        // 真机实测：iCTRL 对“微信”的离线候选依次是 企业微信(com.tencent.ww) 与 WeChat(com.tencent.xin)。
+        mock.handler = { method, _ in
+            if method == "resolve_app" {
+                return [
+                    "apps": [
+                        ["name": "企业微信", "bundle_id": "com.tencent.ww", "source": "built-in"],
+                        ["name": "WeChat", "bundle_id": "com.tencent.xin", "source": "built-in"]
+                    ]
+                ]
+            }
+            return [:]
+        }
+        let outcome = try await bridge.execute(openApp("微信"), snapshot: snapshot())
+        XCTAssertEqual(outcome.status, .executed)
+        XCTAssertEqual(launchBundleID(), "com.tencent.xin", "“微信”应通过别名匹配英文名 WeChat，而不是误选企业微信")
+        XCTAssertEqual(mock.methods, ["resolve_app", "launch_app"])
+    }
+
+    func testResolveWeComWhenCatalogUsesEnglishName() async throws {
+        mock.handler = { method, _ in
+            if method == "resolve_app" {
+                return [
+                    "apps": [
+                        ["name": "WeChat", "bundle_id": "com.tencent.xin", "source": "built-in"],
+                        ["name": "WeCom", "bundle_id": "com.tencent.ww", "source": "built-in"]
+                    ]
+                ]
+            }
+            return [:]
+        }
+        let outcome = try await bridge.execute(openApp("企业微信"), snapshot: snapshot())
+        XCTAssertEqual(outcome.status, .executed)
+        XCTAssertEqual(launchBundleID(), "com.tencent.ww")
+    }
+
     func testResolveAcceptsOfflineCatalogPrefixShorthand() async throws {
         mock.handler = { method, _ in
             if method == "resolve_app" {

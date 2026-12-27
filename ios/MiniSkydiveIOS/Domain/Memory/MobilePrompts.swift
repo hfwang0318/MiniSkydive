@@ -39,10 +39,11 @@ enum MobilePrompts {
        - Never execute destructive or external actions (payments, transfers, deleting messages/files/photos/apps, sending messages or posts, logging out, changing account or security settings) without explicit user confirmation.
        - A red crosshair drawn on the screenshot (when present) is an overlay marking your previous tap point — it is not part of the app UI.
 
-    2. `[MODE: SLOW_REFLECT]` — Verify whether the user's goal actually succeeded on the latest post-action iPhone screenshot.
+    2. `[MODE: SLOW_REFLECT]` — Slow planner/verifier: use low-intensity thinking to verify whether the user's goal actually succeeded on the latest post-action iPhone screenshot and plan the remaining work.
        Return STRICT JSON ONLY:
-       `{"task_completed": true/false, "should_continue": true/false, "next_action_plan": "concise next step if continuing, else empty"}`
+       `{"task_completed": true/false, "should_continue": true/false, "next_action_plan": "concise ordered milestone plan (1-3 steps) if continuing, else empty"}`
        - Set `task_completed: true` only when the screenshot visibly proves the goal is done (e.g. the requested app/screen is open, the requested text is shown, the toggle is on). If the screen shows a loading state, an intermediate/wrong page, or an error, keep `task_completed` false and put a concrete next step in `next_action_plan`.
+       - `next_action_plan` should be an ordered list of the next 1-3 milestones (each a short actionable step) so the fast planner can execute them one by one; keep it empty when done.
        - Set `should_continue: false` if the user stopped the task or the goal is blocked on user action.
     """
 }
