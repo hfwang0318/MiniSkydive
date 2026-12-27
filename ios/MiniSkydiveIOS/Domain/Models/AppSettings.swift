@@ -61,6 +61,9 @@ struct ASRSettings: Codable, Equatable, Sendable {
     var language: String = "zh"
     /// 实时监听识别到一句话后立即把它作为任务目标开始执行（仅 iOS 自带实时监听有效；手动暂停监听时不触发）。
     var autoStartTask: Bool = true
+    /// 语音还没说完（partial）就抢先执行安全动作，对齐 macOS 的 partial early action：
+    /// 明确的开 App / URL / 回桌面等走零模型即时快路径；其余安全准备动作交给快模型输出一条可逆指令。
+    var earlyActionOnPartial: Bool = true
 
     var isConfigured: Bool {
         switch provider {
@@ -78,7 +81,8 @@ struct ASRSettings: Codable, Equatable, Sendable {
          apiKey: String = "",
          model: String = "whisper-1",
          language: String = "zh",
-         autoStartTask: Bool = true) {
+         autoStartTask: Bool = true,
+         earlyActionOnPartial: Bool = true) {
         self.provider = provider
         self.enabled = enabled
         self.baseURL = baseURL
@@ -86,9 +90,12 @@ struct ASRSettings: Codable, Equatable, Sendable {
         self.model = model
         self.language = language
         self.autoStartTask = autoStartTask
+        self.earlyActionOnPartial = earlyActionOnPartial
     }
 
-    enum CodingKeys: String, CodingKey { case provider, enabled, baseURL, apiKey, model, language, autoStartTask }
+    enum CodingKeys: String, CodingKey {
+        case provider, enabled, baseURL, apiKey, model, language, autoStartTask, earlyActionOnPartial
+    }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -101,6 +108,8 @@ struct ASRSettings: Codable, Equatable, Sendable {
         model = try c.decodeIfPresent(String.self, forKey: .model) ?? defaults.model
         language = try c.decodeIfPresent(String.self, forKey: .language) ?? defaults.language
         autoStartTask = try c.decodeIfPresent(Bool.self, forKey: .autoStartTask) ?? defaults.autoStartTask
+        earlyActionOnPartial = try c.decodeIfPresent(Bool.self, forKey: .earlyActionOnPartial)
+            ?? defaults.earlyActionOnPartial
     }
 }
 

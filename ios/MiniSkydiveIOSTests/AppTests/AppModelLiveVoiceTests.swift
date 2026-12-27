@@ -597,4 +597,67 @@ final class AppModelLiveVoiceTests: XCTestCase {
 
         harness.keeper.stop()
     }
+
+    // MARK: - 真机冷启动自动监听重试
+
+    func testAutoListenRetriesOnceAfterTransientAudioStartFailure() async {
+        let harness = AppTestHarness(settings: liveSettings(enabled: true))
+        let live = harness.liveSpeech
+        let model = harness.model
+        live.queuedStartErrors = [
+            ASRError.unavailable("无法启动麦克风：未能完成操作。(com.apple.coreaudio.avfaudio 错误 2003329396。)")
+        ]
+
+        model.ensureAutoLiveListening()
+        let started = await waitUntil(timeout: 3) {
+            model.isLiveListening && model.isRecordingVoice
+        }
+        XCTAssertTrue(started, "冷启动首次音频启动失败后应延迟重试一次并成功")
+        XCTAssertEqual(live.startCallCount, 2)
+        XCTAssertNil(model.statusMessage, "重试期间不应先弹错误横幅")
+        XCTAssertFalse(model.isTranscribing)
+        XCTAssertTrue(model.caption.contains("正在聆听"))
+
+        harness.keeper.stop()
+    }
+
+    func testAutoListenShowsErrorAfterRetryAlsoFailsAndPausesAutoRetry() async {
+        let harness = AppTestHarness(settings: liveSettings(enabled: true))
+        let live = harness.liveSpeech
+        let model = harness.model
+        let transient = ASRError.unavailable("无法启动麦克风：模拟音频失败")
+        live.queuedStartErrors = [transient, transient]
+
+        model.ensureAutoLiveListening()
+        let failed = await waitUntil(timeout: 3) {
+            model.statusMessage?.contains("无法开始语音输入") ?? false
+        }
+        XCTAssertTrue(failed, "重试仍失败后应显示错误")
+        XCTAssertEqual(live.startCallCount, 2, "只自动重试一次")
+        XCTAssertFalse(model.isLiveListening)
+
+        model.ensureAutoLiveListening()
+        try? await Task.sleep(nanoseconds: 120_000_000)
+        XCTAssertEqual(live.startCallCount, 2, "重试失败后应暂停自动重试，等待用户点麦克风")
+
+        harness.keeper.stop()
+    }
+
+    func testAutoListenDoesNotRetryPermissionDenied() async {
+        let harness = AppTestHarness(settings: liveSettings(enabled: true))
+        let live = harness.liveSpeech
+        let model = harness.model
+        live.startError = ASRError.permissionDenied
+
+        model.ensureAutoLiveListening()
+        let failed = await waitUntil(timeout: 2) {
+            model.statusMessage?.contains("无法开始语音输入") ?? false
+        }
+        XCTAssertTrue(failed)
+        try? await Task.sleep(nanoseconds: 650_000_000)
+        XCTAssertEqual(live.startCallCount, 1, "权限被拒不应自动重试")
+        XCTAssertFalse(model.isLiveListening)
+
+        harness.keeper.stop()
+    }
 }

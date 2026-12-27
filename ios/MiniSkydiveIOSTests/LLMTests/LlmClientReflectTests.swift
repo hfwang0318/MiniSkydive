@@ -72,8 +72,14 @@ final class LlmClientReflectTests: XCTestCase {
         let json = try XCTUnwrap(try JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
         XCTAssertEqual(json["model"] as? String, "gpt-reflect")
         XCTAssertEqual(json["stream"] as? Bool, false)
-        XCTAssertEqual((json["temperature"] as? NSNumber)?.doubleValue ?? -1, 0.1, accuracy: 0.0001)
-        XCTAssertEqual((json["max_tokens"] as? NSNumber)?.intValue, 256)
+        XCTAssertEqual((json["temperature"] as? NSNumber)?.doubleValue ?? -1, 0.2, accuracy: 0.0001)
+        XCTAssertEqual((json["max_tokens"] as? NSNumber)?.intValue, 6144, "对齐 macOS reflect_max_tokens")
+        XCTAssertEqual((json["response_format"] as? [String: Any])?["type"] as? String, "json_object")
+        XCTAssertEqual(json["reasoning_effort"] as? String, "low", "非 DeepSeek 端点同时带顶层 reasoning_effort")
+        let kwargs = try XCTUnwrap(json["chat_template_kwargs"] as? [String: Any])
+        XCTAssertEqual(kwargs["enable_thinking"] as? Bool, true, "慢规划应开启低强度思考")
+        XCTAssertEqual(kwargs["reasoning_effort"] as? String, "low")
+        XCTAssertNil(kwargs["thinking_mode"], "非 DeepSeek 模型不带 thinking_mode")
 
         let encoded = try XCTUnwrap(json["messages"] as? [[String: Any]])
         XCTAssertEqual(encoded.count, 2)
@@ -95,6 +101,87 @@ final class LlmClientReflectTests: XCTestCase {
         XCTAssertFalse(decision.taskCompleted)
         XCTAssertTrue(decision.shouldContinue)
         XCTAssertEqual(decision.nextActionPlan, "再点击一次")
+    }
+
+    // MARK: - Slow planner mode & reasoning rescue (macOS alignment)
+
+    func testReflectDeepSeekUsesThinkingModeWithoutTopLevelEffort() async throws {
+        let body = try chatResponseBody(content: "{\"task_completed\": false, \"should_continue\": true, \"next_action_plan\": \"下一步\"}")
+        W3URLProtocol.configure { _ in
+            W3StubResponse(statusCode: 200, headers: ["Content-Type": "application/json"], chunks: [body])
+        }
+        _ = try await client.reflect(
+            settings: makeSettings(model: "deepseek-v3.2"),
+            messages: [ChatMessage(role: .user, text: "reflect")]
+        )
+        let request = try XCTUnwrap(W3URLProtocol.capturedRequests.first)
+        let reqBody = try XCTUnwrap(request.body)
+        let json = try XCTUnwrap(try JSONSerialization.jsonObject(with: reqBody) as? [String: Any])
+        let kwargs = try XCTUnwrap(json["chat_template_kwargs"] as? [String: Any])
+        XCTAssertEqual(kwargs["enable_thinking"] as? Bool, true)
+        XCTAssertEqual(kwargs["reasoning_effort"] as? String, "low")
+        XCTAssertEqual(kwargs["thinking_mode"] as? String, "thinking")
+        XCTAssertNil(json["reasoning_effort"], "DeepSeek 通过 thinking_mode 切换，不重复传顶层字段")
+    }
+
+    func testReflectOpenAIHostOmitsTemplateKwargs() async throws {
+        let body = try chatResponseBody(content: "{\"task_completed\": true, \"should_continue\": false, \"next_action_plan\": \"\"}")
+        W3URLProtocol.configure { _ in
+            W3StubResponse(statusCode: 200, headers: ["Content-Type": "application/json"], chunks: [body])
+        }
+        _ = try await client.reflect(
+            settings: makeSettings(baseURL: "https://api.openai.com/v1", model: "gpt-4o-mini"),
+            messages: [ChatMessage(role: .user, text: "reflect")]
+        )
+        let request = try XCTUnwrap(W3URLProtocol.capturedRequests.first)
+        let reqBody = try XCTUnwrap(request.body)
+        let json = try XCTUnwrap(try JSONSerialization.jsonObject(with: reqBody) as? [String: Any])
+        XCTAssertNil(json["chat_template_kwargs"])
+        XCTAssertNil(json["reasoning_effort"])
+        XCTAssertEqual((json["response_format"] as? [String: Any])?["type"] as? String, "json_object")
+        XCTAssertEqual((json["max_tokens"] as? NSNumber)?.intValue, 6144)
+    }
+
+    func testReflectEmptyContentRescuesFromReasoningWithThinkingDisabled() async throws {
+        let longReasoning = String(repeating: "分析步骤 ", count: 30) + "最终结论：任务已完成"
+        let first = try JSONSerialization.data(withJSONObject: [
+            "choices": [[
+                "index": 0,
+                "message": ["role": "assistant", "content": "", "reasoning_content": longReasoning],
+                "finish_reason": "length"
+            ]]
+        ])
+        let second = try chatResponseBody(content: "{\"task_completed\": true, \"should_continue\": false, \"next_action_plan\": \"\"}")
+        var callIndex = 0
+        W3URLProtocol.configure { _ in
+            let index = callIndex
+            callIndex += 1
+            return W3StubResponse(
+                statusCode: 200,
+                headers: ["Content-Type": "application/json"],
+                chunks: [index == 0 ? first : second]
+            )
+        }
+        let decision = try await client.reflect(
+            settings: makeSettings(model: "deepseek-v3.2"),
+            messages: [ChatMessage(role: .system, text: "sys"), ChatMessage(role: .user, text: "reflect")]
+        )
+        XCTAssertTrue(decision.taskCompleted)
+        XCTAssertEqual(W3URLProtocol.capturedRequests.count, 2, "content 为空时应补发一次关闭思考的 JSON 补救请求")
+
+        let rescueReq = W3URLProtocol.capturedRequests[1]
+        let bodyData = try XCTUnwrap(rescueReq.body)
+        let json = try XCTUnwrap(try JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+        XCTAssertEqual(json["stream"] as? Bool, false)
+        XCTAssertEqual((json["max_tokens"] as? NSNumber)?.intValue, 512)
+        XCTAssertEqual((json["response_format"] as? [String: Any])?["type"] as? String, "json_object")
+        let kwargs = try XCTUnwrap(json["chat_template_kwargs"] as? [String: Any])
+        XCTAssertEqual(kwargs["enable_thinking"] as? Bool, false, "补救请求应关闭思考")
+        let messages = try XCTUnwrap(json["messages"] as? [[String: Any]])
+        let lastContent = try XCTUnwrap(messages.last?["content"] as? String)
+        XCTAssertTrue(lastContent.contains("[Completed reasoning excerpt]"))
+        XCTAssertTrue(lastContent.contains("最终结论：任务已完成"))
+        XCTAssertTrue(lastContent.contains("task_completed, should_continue, next_action_plan"))
     }
 
     // MARK: - Errors

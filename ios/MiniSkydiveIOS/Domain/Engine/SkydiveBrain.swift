@@ -1,11 +1,24 @@
 import Foundation
 
+/// 语音未说完时（partial）快模型试探一次安全准备动作的结果。
+/// 只执行一条安全、可逆的指令；没有动作/不安全指令时 `acted == false` 且不写记忆。
+struct PartialSpeculativeOutcome: Sendable {
+    var acted: Bool = false
+    var command: ActionCommand? = nil
+    var raw: String = ""
+    var detail: String = ""
+    var spokenText: String? = nil
+    var errorMessage: String? = nil
+}
+
 @MainActor
 final class SkydiveBrain {
     private let screenshotSource: ScreenshotSource
     private let executor: AutomationExecutor
     private let llm: LlmService
     private let settingsProvider: () -> LlmSettings
+    /// 是否启用零模型「即时快路径」（打开 App / URL、回桌面、锁屏、等待等单步简单指令）。
+    private let instantCommandsEnabled: Bool
     let memory: ConversationMemory
 
     private var activeTask: Task<Void, Never>?
@@ -21,16 +34,20 @@ final class SkydiveBrain {
          executor: AutomationExecutor,
          llm: LlmService,
          settingsProvider: @escaping () -> LlmSettings,
-         memory: ConversationMemory = ConversationMemory()) {
+         memory: ConversationMemory = ConversationMemory(),
+         instantCommandsEnabled: Bool = false) {
         self.screenshotSource = screenshotSource
         self.executor = executor
         self.llm = llm
         self.settingsProvider = settingsProvider
         self.memory = memory
+        self.instantCommandsEnabled = instantCommandsEnabled
     }
 
     var isRunning: Bool { running }
     var currentGeneration: Int { generation }
+    /// 是否启用快路径（含 partial 抢先执行的安全试探）；生产默认开启，测试夹具可按需关闭。
+    var fastPathEnabled: Bool { instantCommandsEnabled }
 
     /// 开始新任务（若正在运行会先停止并记录取消）。按序产出事件，终态（completed/failed/stopped）之后流结束。
     func startTask(goal: String) -> AsyncStream<BrainEvent> {
@@ -129,8 +146,16 @@ final class SkydiveBrain {
         var lastExecutedCmd: ActionCommand?
         var duplicateActionStreak = 0
         var invalidTurnStreak = 0
+        var consecutiveExecutionFailures = 0
         var reflectionHint = ""
         var warnedOverlayRaw: Set<String> = []
+
+        // 零模型即时快路径：简单单步指令直接执行，不调用快速模型也不进入慢校验；
+        // 执行失败（例如应用名解析不到）时再回落到正常模型闭环。
+        if instantCommandsEnabled, let instantCmd = InstantCommandMatcher.match(goal) {
+            let handled = await executeInstantCommand(instantCmd, goal: goal, gen: myGen)
+            if handled { return }
+        }
 
         do {
             stepLoop: while totalSteps < maxSteps {
@@ -217,7 +242,10 @@ final class SkydiveBrain {
 
                 var didUiMutationInTurn = false
                 var didWaitInTurn = false
+                /// 本轮成功的 UI 变更是否只包含“启动类”动作（打开 App / URL / 回桌面），用于免慢校验快速收尾
+                var didSimpleLaunchInTurn = false
                 var ignoredCommandsInTurn: [String] = []
+                var failedCommandsInTurn: [(raw: String, message: String)] = []
                 let sawDoneCmd = parsedCommands.last(where: { $0.verb == .done })
                 let sawNoopCmd = parsedCommands.contains(where: { $0.verb == .noop })
                 var sawEscalate = parsedCommands.contains(where: { $0.verb == .escalate })
@@ -242,10 +270,17 @@ final class SkydiveBrain {
 
                     case .wait:
                         // 经执行桥映射到 iCTRL wait RPC；不算 UI 变更、不 break
-                        await executeLogged(cmd, snapshot: rawSnap, step: totalSteps, gen: myGen)
-                        if Task.isCancelled || myGen != generation { return }
-                        didWaitInTurn = true
-                        lastExecutedCmd = cmd
+                        switch await executeLogged(cmd, snapshot: rawSnap, step: totalSteps, gen: myGen) {
+                        case .cancelled:
+                            return
+                        case .executed:
+                            didWaitInTurn = true
+                            lastExecutedCmd = cmd
+                        case .rejected:
+                            ignoredCommandsInTurn.append(cmd.raw)
+                        case .failed(let message):
+                            failedCommandsInTurn.append((cmd.raw, message))
+                        }
 
                     case .click, .double_click, .right_click:
                         if cmd.isOverlay {
@@ -265,47 +300,59 @@ final class SkydiveBrain {
                             duplicateActionStreak = 0
                         }
                         let stepNo = totalSteps
-                        let outcome = await executeLogged(cmd, snapshot: rawSnap, step: stepNo, gen: myGen)
-                        if Task.isCancelled || myGen != generation { return }
-                        if let outcome, outcome.status != .executed {
+                        switch await executeLogged(cmd, snapshot: rawSnap, step: stepNo, gen: myGen) {
+                        case .cancelled:
+                            return
+                        case .rejected:
                             // 执行桥判定不支持/忽略：不算有效动作，交给回合收尾判定处理
                             ignoredCommandsInTurn.append(cmd.raw)
                             break
-                        }
-                        lastExecutedCmd = cmd
-                        didUiMutationInTurn = true
-                        totalSteps += 1
-                        burstSteps += 1
+                        case .failed(let message):
+                            failedCommandsInTurn.append((cmd.raw, message))
+                            break
+                        case .executed:
+                            lastExecutedCmd = cmd
+                            didUiMutationInTurn = true
+                            didSimpleLaunchInTurn = false
+                            totalSteps += 1
+                            burstSteps += 1
 
-                        // 允许紧跟的 type（先点输入框再输入）在同轮 300ms 后继续执行
-                        let nextVerb = idx + 1 < parsedCommands.count ? parsedCommands[idx + 1].verb : nil
-                        if nextVerb == .type {
-                            if !(await sleepCancellable(300)) { return }
-                        } else {
-                            if !(await sleepCancellable(320)) { return }
-                            break executionLoop
+                            // 允许紧跟的 type（先点输入框再输入）在同轮 300ms 后继续执行
+                            let nextVerb = idx + 1 < parsedCommands.count ? parsedCommands[idx + 1].verb : nil
+                            if nextVerb == .type {
+                                if !(await sleepCancellable(300)) { return }
+                            } else {
+                                if !(await sleepCancellable(320)) { return }
+                                break executionLoop
+                            }
                         }
 
                     case .type:
                         let stepNo = totalSteps
-                        let outcome = await executeLogged(cmd, snapshot: rawSnap, step: stepNo, gen: myGen)
-                        if Task.isCancelled || myGen != generation { return }
-                        if let outcome, outcome.status != .executed {
+                        switch await executeLogged(cmd, snapshot: rawSnap, step: stepNo, gen: myGen) {
+                        case .cancelled:
+                            return
+                        case .rejected:
                             ignoredCommandsInTurn.append(cmd.raw)
                             break
-                        }
-                        lastExecutedCmd = cmd
-                        didUiMutationInTurn = true
-                        totalSteps += 1
-                        burstSteps += 1
+                        case .failed(let message):
+                            failedCommandsInTurn.append((cmd.raw, message))
+                            break
+                        case .executed:
+                            lastExecutedCmd = cmd
+                            didUiMutationInTurn = true
+                            didSimpleLaunchInTurn = false
+                            totalSteps += 1
+                            burstSteps += 1
 
-                        let nextCmd = idx + 1 < parsedCommands.count ? parsedCommands[idx + 1] : nil
-                        if let nextCmd, nextCmd.verb == .press,
-                           nextCmd.keys.contains(where: { $0 == "enter" || $0 == "return" || $0 == "search" }) {
-                            if !(await sleepCancellable(160)) { return }
-                        } else {
-                            if !(await sleepCancellable(240)) { return }
-                            break executionLoop
+                            let nextCmd = idx + 1 < parsedCommands.count ? parsedCommands[idx + 1] : nil
+                            if let nextCmd, nextCmd.verb == .press,
+                               nextCmd.keys.contains(where: { $0 == "enter" || $0 == "return" || $0 == "search" }) {
+                                if !(await sleepCancellable(160)) { return }
+                            } else {
+                                if !(await sleepCancellable(240)) { return }
+                                break executionLoop
+                            }
                         }
 
                     case .open_app, .open_url:
@@ -323,18 +370,29 @@ final class SkydiveBrain {
                             duplicateActionStreak = 0
                         }
                         let stepNo = totalSteps
-                        let outcome = await executeLogged(cmd, snapshot: rawSnap, step: stepNo, gen: myGen)
-                        if Task.isCancelled || myGen != generation { return }
-                        if let outcome, outcome.status != .executed {
+                        switch await executeLogged(cmd, snapshot: rawSnap, step: stepNo, gen: myGen) {
+                        case .cancelled:
+                            return
+                        case .rejected:
                             ignoredCommandsInTurn.append(cmd.raw)
                             break
+                        case .failed(let message):
+                            // 例如 resolve_app 找不到应用 / launch_app 失败：不算已执行，
+                            // 也不能写入 lastExecutedCmd（否则下一轮会被当成“重复启动”误升级慢校验）。
+                            failedCommandsInTurn.append((cmd.raw, message))
+                            break
+                        case .executed:
+                            lastExecutedCmd = cmd
+                            didUiMutationInTurn = true
+                            didSimpleLaunchInTurn = true
+                            totalSteps += 1
+                            burstSteps += 1
+                            // 同轮已给出 done 时会直接完成，无需等待应用启动后的下一张截图
+                            if sawDoneCmd == nil {
+                                if !(await sleepCancellable(1300)) { return }
+                            }
+                            break executionLoop
                         }
-                        lastExecutedCmd = cmd
-                        didUiMutationInTurn = true
-                        totalSteps += 1
-                        burstSteps += 1
-                        if !(await sleepCancellable(1300)) { return }
-                        break executionLoop
 
                     case .drag, .scroll, .press, .stroke, .circle, .ellipse, .move:
                         if cmd.isOverlay {
@@ -351,18 +409,26 @@ final class SkydiveBrain {
                             duplicateActionStreak = 0
                         }
                         let stepNo = totalSteps
-                        let outcome = await executeLogged(cmd, snapshot: rawSnap, step: stepNo, gen: myGen)
-                        if Task.isCancelled || myGen != generation { return }
-                        if let outcome, outcome.status != .executed {
+                        switch await executeLogged(cmd, snapshot: rawSnap, step: stepNo, gen: myGen) {
+                        case .cancelled:
+                            return
+                        case .rejected:
                             ignoredCommandsInTurn.append(cmd.raw)
                             break
+                        case .failed(let message):
+                            failedCommandsInTurn.append((cmd.raw, message))
+                            break
+                        case .executed:
+                            lastExecutedCmd = cmd
+                            didUiMutationInTurn = true
+                            let isHomePress = cmd.verb == .press
+                                && cmd.keys.contains(where: { $0.lowercased() == "home" })
+                            didSimpleLaunchInTurn = isHomePress
+                            totalSteps += 1
+                            burstSteps += 1
+                            if !(await sleepCancellable(420)) { return }
+                            break executionLoop
                         }
-                        lastExecutedCmd = cmd
-                        didUiMutationInTurn = true
-                        totalSteps += 1
-                        burstSteps += 1
-                        if !(await sleepCancellable(420)) { return }
-                        break executionLoop
                     }
                     idx += 1
                 }
@@ -370,6 +436,7 @@ final class SkydiveBrain {
                 if Task.isCancelled || myGen != generation { return }
                 if didUiMutationInTurn || didWaitInTurn {
                     invalidTurnStreak = 0
+                    consecutiveExecutionFailures = 0
                 }
 
                 // 收尾判定（对齐 Android runClosedLoop）
@@ -383,7 +450,52 @@ final class SkydiveBrain {
                     return
                 }
 
+                // 简单的“打开 App / 打开 URL / 回桌面”已由执行桥确认成功，且模型同轮给出了 done：
+                // 直接完成，不再做慢校验（避免每次打开 App 都多一轮非流式慢思考）。
+                if let doneCmd = sawDoneCmd, didSimpleLaunchInTurn,
+                   failedCommandsInTurn.isEmpty, ignoredCommandsInTurn.isEmpty {
+                    let doneMsg = doneCmd.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let summary = doneMsg.isEmpty ? "已完成：\(goal)" : doneMsg
+                    if spokenTextsInTurn.isEmpty {
+                        emit(.caption(summary), gen: myGen)
+                    }
+                    emit(.phase(.completed(summary: summary)), gen: myGen)
+                    finishStream(gen: myGen)
+                    return
+                }
+
                 if !didUiMutationInTurn && !sawEscalate {
+                    // 执行失败（抛错 / 非 executed 之外的真实异常）：不算 UI 变更，也不进入慢校验；
+                    // 把失败原因写回记忆让模型换一种方式，连续多次失败则清晰报错结束。
+                    if !failedCommandsInTurn.isEmpty {
+                        consecutiveExecutionFailures += 1
+                        let detail = String(
+                            failedCommandsInTurn
+                                .map { "\($0.raw) → \($0.message)" }
+                                .joined(separator: "; ")
+                                .prefix(160)
+                        )
+                        if consecutiveExecutionFailures >= Self.maxInvalidTurns {
+                            let msg = "连续 \(consecutiveExecutionFailures) 次动作执行失败（\(detail)），任务已停止"
+                            emit(.step(StepLogEntry(step: totalSteps, kind: .error, text: msg)), gen: myGen)
+                            emit(.caption(msg), gen: myGen)
+                            emit(.phase(.failed(message: msg)), gen: myGen)
+                            finishStream(gen: myGen)
+                            return
+                        }
+                        emit(.step(StepLogEntry(
+                            step: totalSteps,
+                            kind: .warning,
+                            text: "动作执行失败（\(consecutiveExecutionFailures)/\(Self.maxInvalidTurns)），已告知模型换一种方式：\(detail)"
+                        )), gen: myGen)
+                        memory.appendUser(
+                            "[ACTION FAILED] Your previous command failed and was NOT executed: \(detail). " +
+                            "Do not repeat the identical command if it is unavailable; choose a different approach " +
+                            "(for example another app name, open_url with a URL scheme, or press home) to continue the task."
+                        )
+                        totalSteps += 1
+                        continue stepLoop
+                    }
                     if didWaitInTurn {
                         // 仅 wait：模型只是等待页面/动画，不是任务完成；计数后重新截图继续
                         totalSteps += 1
@@ -441,7 +553,9 @@ final class SkydiveBrain {
                     let reflectPrompt = "[MODE: SLOW_REFLECT]\n" +
                         "User goal: \(goal)\n" +
                         "Last action: `\(lastExecutedCmd?.raw ?? "none")`.\n" +
-                        "Inspect the latest iPhone screenshot (\(verifyAnnotated.pixelWidth)x\(verifyAnnotated.pixelHeight) px) and return JSON ONLY: " +
+                        "Use low-intensity thinking to inspect the latest iPhone screenshot " +
+                        "(\(verifyAnnotated.pixelWidth)x\(verifyAnnotated.pixelHeight) px), verify whether the goal truly succeeded, " +
+                        "and plan the next ordered milestones if not. Return JSON ONLY: " +
                         "{\"task_completed\": true/false, \"should_continue\": true/false, \"next_action_plan\": \"...\"}"
                     memory.appendUser(reflectPrompt, frame: verifyAnnotated)
                     let reflectMessages = memory.buildOpenAIMessages()
@@ -525,22 +639,217 @@ final class SkydiveBrain {
         }
     }
 
-    /// 执行并记录步骤；返回执行器结果（`.unsupported` / `.ignored` 由调用方按“未生效”处理），抛错时返回 nil。
-    @discardableResult
-    private func executeLogged(_ cmd: ActionCommand, snapshot: ScreenSnapshot?, step: Int, gen: Int) async -> ActionOutcome? {
+    /// 一次动作执行的结果：区分“真的执行成功”“被忽略/不支持”“抛错失败”“被取消”，
+    /// 避免把抛错（如找不到应用）误当成已执行成功。
+    private enum ExecutionResult {
+        case executed(ActionOutcome)
+        case rejected(ActionOutcome)
+        case failed(String)
+        case cancelled
+    }
+
+    /// 执行并记录步骤；`.unsupported` / `.ignored` 归为 `.rejected`，抛错归为 `.failed`。
+    private func executeLogged(_ cmd: ActionCommand, snapshot: ScreenSnapshot?, step: Int, gen: Int) async -> ExecutionResult {
         emit(.step(StepLogEntry(step: step, kind: .action, text: cmd.raw)), gen: gen)
         do {
             let outcome = try await executor.execute(cmd, snapshot: snapshot)
-            if Task.isCancelled || gen != generation { return nil }
+            if Task.isCancelled || gen != generation { return .cancelled }
             let kind: StepLogEntry.Kind = outcome.status == .executed ? .result : .warning
             emit(.step(StepLogEntry(step: step, kind: kind, text: outcome.detail)), gen: gen)
-            return outcome
+            return outcome.status == .executed ? .executed(outcome) : .rejected(outcome)
         } catch {
-            if Task.isCancelled || gen != generation { return nil }
+            if Task.isCancelled || gen != generation { return .cancelled }
             let msg = error.localizedDescription
             emit(.step(StepLogEntry(step: step, kind: .error, text: "执行失败：\(cmd.raw) → \(msg)")), gen: gen)
-            return nil
+            return .failed(msg)
         }
+    }
+
+    // MARK: - Instant (zero-LLM) fast path
+
+    /// 立即执行一条即时指令。返回 true 表示任务已收尾（完成或被取消），返回 false 表示需要回落到正常模型闭环。
+    private func executeInstantCommand(_ cmd: ActionCommand, goal: String, gen: Int) async -> Bool {
+        if Task.isCancelled || gen != generation { return true }
+        emit(.phase(.working(detail: String(goal.prefix(32)))), gen: gen)
+        emit(.step(StepLogEntry(step: 0, kind: .info, text: "即时快路径：\(cmd.raw)（无需调用模型）")), gen: gen)
+        emit(.step(StepLogEntry(step: 0, kind: .action, text: cmd.raw)), gen: gen)
+        do {
+            let outcome = try await executor.execute(cmd, snapshot: nil)
+            if Task.isCancelled || gen != generation { return true }
+            let kind: StepLogEntry.Kind = outcome.status == .executed ? .result : .warning
+            emit(.step(StepLogEntry(step: 0, kind: kind, text: outcome.detail)), gen: gen)
+            guard outcome.status == .executed else {
+                emit(.step(StepLogEntry(
+                    step: 0,
+                    kind: .warning,
+                    text: "即时快路径未完成：\(outcome.detail)（回落到模型流程）"
+                )), gen: gen)
+                memory.appendUser(
+                    "[INSTANT ACTION NOT AVAILABLE] `\(cmd.raw)` → \(outcome.detail). " +
+                    "Continue the user's goal with the normal flow: \(goal)"
+                )
+                return false
+            }
+            let summary = Self.instantSummary(for: cmd)
+            emit(.caption(summary), gen: gen)
+            emit(.phase(.completed(summary: summary)), gen: gen)
+            finishStream(gen: gen)
+            return true
+        } catch {
+            if Task.isCancelled || gen != generation { return true }
+            if error is CancellationError { return true }
+            let msg = error.localizedDescription
+            emit(.step(StepLogEntry(
+                step: 0,
+                kind: .warning,
+                text: "即时执行失败：\(cmd.raw) → \(msg)，改用模型流程"
+            )), gen: gen)
+            memory.appendUser(
+                "[INSTANT ACTION FAILED] `\(cmd.raw)` failed: \(msg). " +
+                "Continue the user's goal: \(goal)"
+            )
+            return false
+        }
+    }
+
+    private static func instantSummary(for cmd: ActionCommand) -> String {
+        switch cmd.verb {
+        case .open_app:
+            return "已打开\(cmd.text)"
+        case .open_url:
+            if cmd.text == "App-Prefs:root" { return "已打开设置" }
+            return "已打开网页"
+        case .press:
+            switch cmd.keys.first?.lowercased() ?? "" {
+            case "home": return "已回到桌面"
+            case "lock": return "已锁屏"
+            default: return "已完成"
+            }
+        case .wait:
+            return "已等待 \(cmd.ms) 毫秒"
+        default:
+            return "已完成：\(cmd.raw)"
+        }
+    }
+
+    // MARK: - Partial speech speculative step (macOS early_partial alignment)
+
+    /// 用户还在说话（partial）时，用快模型（关闭思考）做一个可逆的准备动作试探：
+    /// - 只允许一条安全动作（say / open_app / open_url / click / double_click / scroll / wait）；
+    /// - 模型输出 noop、空、或被延迟到最终句的指令（type / press / drag / right_click / done）时不执行也不写记忆；
+    /// - 真执行成功后才把 partial 回合写入记忆，供最终句的完整任务复用（对齐 macOS ephemeral probe 提交语义）；
+    /// - 不进入慢校验、不发出任务事件，由 AppModel 决定如何展示与衔接最终句。
+    func speculativePartialStep(goal: String) async -> PartialSpeculativeOutcome {
+        guard instantCommandsEnabled, !running else { return PartialSpeculativeOutcome() }
+        let settings = settingsProvider()
+        guard settings.isConfigured else { return PartialSpeculativeOutcome() }
+        if Task.isCancelled { return PartialSpeculativeOutcome() }
+
+        let snap: ScreenSnapshot
+        do {
+            snap = try await screenshotSource.captureScreenshot()
+        } catch {
+            return PartialSpeculativeOutcome(errorMessage: error.localizedDescription)
+        }
+        if Task.isCancelled { return PartialSpeculativeOutcome() }
+
+        let prompt = buildPartialSpeculativePrompt(goal: goal, snap: snap)
+        var messages = memory.buildOpenAIMessages()
+        messages.append(ChatMessage(
+            role: .user,
+            text: prompt,
+            imageJPEGBase64: snap.jpegData.base64EncodedString()
+        ))
+
+        var rawOutput = ""
+        var lineParser = LineActionParser()
+        var commands: [ActionCommand] = []
+        do {
+            let llmStream = llm.streamFastAction(settings: settings, messages: messages)
+            for try await chunk in llmStream {
+                if Task.isCancelled { return PartialSpeculativeOutcome() }
+                rawOutput += chunk
+                commands.append(contentsOf: lineParser.feed(chunk))
+            }
+            if Task.isCancelled { return PartialSpeculativeOutcome() }
+            commands.append(contentsOf: lineParser.flush())
+        } catch {
+            if Task.isCancelled || error is CancellationError { return PartialSpeculativeOutcome() }
+            return PartialSpeculativeOutcome(raw: rawOutput, errorMessage: error.localizedDescription)
+        }
+        if Task.isCancelled { return PartialSpeculativeOutcome() }
+
+        // 只取第一条安全指令；不安全/未知/无效指令一律延迟到最终句的完整任务处理。
+        let safeVerbs: Set<ActionCommand.Verb> = [
+            .say, .open_app, .open_url, .click, .double_click, .scroll, .wait
+        ]
+        guard let chosen = commands.first(where: { !$0.isOverlay && safeVerbs.contains($0.verb) }) else {
+            return PartialSpeculativeOutcome(raw: rawOutput)
+        }
+        let rawAction = rawOutput.trimmingCharacters(in: .whitespacesAndNewlines)
+        let committedRaw = rawAction.isEmpty ? chosen.raw : rawAction
+
+        if chosen.verb == .say {
+            let text = chosen.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { return PartialSpeculativeOutcome(raw: rawOutput) }
+            memory.appendUser(prompt, frame: snap)
+            memory.appendAssistant(committedRaw)
+            return PartialSpeculativeOutcome(
+                acted: true,
+                command: chosen,
+                raw: committedRaw,
+                detail: "say",
+                spokenText: text
+            )
+        }
+
+        do {
+            let outcome = try await executor.execute(chosen, snapshot: snap)
+            // 动作一旦真正执行成功，就无法撤销：即使此时最终句已到达、任务被取消，
+            // 也要把这次 partial 动作写入记忆，避免最终句重复执行同一步。
+            guard outcome.status == .executed else {
+                return PartialSpeculativeOutcome(
+                    acted: false,
+                    command: chosen,
+                    raw: chosen.raw,
+                    detail: outcome.detail
+                )
+            }
+            memory.appendUser(prompt, frame: snap)
+            memory.appendAssistant(committedRaw)
+            if !Task.isCancelled, chosen.verb != .wait {
+                // 对齐 macOS post_action_settle_ms：给 App 启动/页面切换一点时间落定。
+                _ = await sleepCancellable(250)
+            }
+            return PartialSpeculativeOutcome(
+                acted: true,
+                command: chosen,
+                raw: committedRaw,
+                detail: outcome.detail
+            )
+        } catch {
+            if error is CancellationError { return PartialSpeculativeOutcome() }
+            return PartialSpeculativeOutcome(
+                acted: false,
+                command: chosen,
+                raw: chosen.raw,
+                detail: error.localizedDescription,
+                errorMessage: error.localizedDescription
+            )
+        }
+    }
+
+    private func buildPartialSpeculativePrompt(goal: String, snap: ScreenSnapshot) -> String {
+        "[MODE: FAST_ACTION]\n" +
+            "Trigger: partial_speech (live streaming audio — user is still speaking)\n" +
+            "Partial utterance so far: \(goal)\n" +
+            "Screen resolution: \(snap.pixelWidth)x\(snap.pixelHeight) px.\n" +
+            "Evaluate the live partial speech together with the current screen and ongoing conversation. " +
+            "If an immediate response is warranted right now, emit ONLY ONE safe action " +
+            "(`say \"...\"` for a timely reply, or a reversible prep action like `open_app`, `open_url`, `scroll`, `click`, `double_click`, `wait`). " +
+            "Emit `noop` if the utterance is still incomplete, nothing needs action yet, or the intent is destructive/irreversible " +
+            "(typing, sending, deleting, paying, changing security settings). " +
+            "Never emit `done`, `type`, `press`, `drag`, or `right_click` on partial speech."
     }
 
     private func sleepCancellable(_ ms: Int) async -> Bool {

@@ -110,7 +110,14 @@ final class LlmClientStreamTests: XCTestCase {
         XCTAssertEqual(json["model"] as? String, "gpt-test")
         XCTAssertEqual(json["stream"] as? Bool, true)
         XCTAssertEqual((json["temperature"] as? NSNumber)?.doubleValue ?? -1, 0.1, accuracy: 0.0001)
-        XCTAssertEqual((json["max_tokens"] as? NSNumber)?.intValue, 512)
+        XCTAssertEqual((json["max_tokens"] as? NSNumber)?.intValue, 768, "对齐 macOS action_max_tokens")
+        XCTAssertNil(json["response_format"], "快执行不要求 JSON 输出")
+        let streamOptions = try XCTUnwrap(json["stream_options"] as? [String: Any])
+        XCTAssertEqual(streamOptions["include_usage"] as? Bool, true)
+        let kwargs = try XCTUnwrap(json["chat_template_kwargs"] as? [String: Any],
+                                   "支持模板参数的端点应关闭快执行思考")
+        XCTAssertEqual(kwargs["enable_thinking"] as? Bool, false)
+        XCTAssertNil(kwargs["thinking_mode"], "非 DeepSeek 模型不带 thinking_mode")
 
         let encodedMessages = try XCTUnwrap(json["messages"] as? [[String: Any]])
         XCTAssertEqual(encodedMessages.count, 4)
@@ -131,6 +138,53 @@ final class LlmClientStreamTests: XCTestCase {
         XCTAssertEqual(encodedMessages[2]["content"] as? String, "好的")
         XCTAssertEqual(encodedMessages[3]["role"] as? String, "user")
         XCTAssertEqual(encodedMessages[3]["content"] as? String, "继续")
+    }
+
+    // MARK: - Fast mode dialect switches (macOS alignment)
+
+    func testFastActionDeepSeekDisablesThinkingWithChatMode() async throws {
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"noop\"}}]}\n\ndata: [DONE]\n\n"
+        W3URLProtocol.configure { _ in
+            W3StubResponse(
+                statusCode: 200,
+                headers: ["Content-Type": "text/event-stream"],
+                chunks: [Data(sse.utf8)]
+            )
+        }
+        _ = await w3Collect(
+            client.streamFastAction(
+                settings: makeSettings(model: "deepseek-v3.2"),
+                messages: [ChatMessage(role: .user, text: "hi")]
+            )
+        )
+        let request = try XCTUnwrap(W3URLProtocol.capturedRequests.first)
+        let body = try XCTUnwrap(request.body)
+        let json = try XCTUnwrap(try JSONSerialization.jsonObject(with: body) as? [String: Any])
+        let kwargs = try XCTUnwrap(json["chat_template_kwargs"] as? [String: Any])
+        XCTAssertEqual(kwargs["enable_thinking"] as? Bool, false)
+        XCTAssertEqual(kwargs["thinking_mode"] as? String, "chat")
+    }
+
+    func testFastActionOpenAIHostOmitsTemplateKwargs() async throws {
+        let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"noop\"}}]}\n\ndata: [DONE]\n\n"
+        W3URLProtocol.configure { _ in
+            W3StubResponse(
+                statusCode: 200,
+                headers: ["Content-Type": "text/event-stream"],
+                chunks: [Data(sse.utf8)]
+            )
+        }
+        _ = await w3Collect(
+            client.streamFastAction(
+                settings: makeSettings(baseURL: "https://api.openai.com/v1", model: "gpt-4o-mini"),
+                messages: [ChatMessage(role: .user, text: "hi")]
+            )
+        )
+        let request = try XCTUnwrap(W3URLProtocol.capturedRequests.first)
+        let body = try XCTUnwrap(request.body)
+        let json = try XCTUnwrap(try JSONSerialization.jsonObject(with: body) as? [String: Any])
+        XCTAssertNil(json["chat_template_kwargs"], "OpenAI 官方端点不支持 chat_template_kwargs")
+        XCTAssertEqual((json["max_tokens"] as? NSNumber)?.intValue, 768)
     }
 
     // MARK: - Authorization header

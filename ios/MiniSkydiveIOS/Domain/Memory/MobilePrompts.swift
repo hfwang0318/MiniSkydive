@@ -15,7 +15,7 @@ enum MobilePrompts {
        - `scroll X Y DX DY` (swipe starting at X,Y inside a scrollable area; `DY < 0` scrolls DOWN to reveal content below; `DY > 0` scrolls UP to reveal content above; use `DX` for horizontal swipes; typical magnitude 400..900)
        - `type "text"` (type Chinese, English, or Emoji into the currently focused input field; keep the text inside double quotes)
        - `press KEY` (`enter` or `search` sends Return/Search to the focused field to submit; `home` goes to the iPhone Home Screen; `lock`; `unlock`)
-       - `open_app "App Name"` (launch an installed app by its Home Screen name, e.g. `open_app "微信"`, `open_app "小红书"`, `open_app "美团"`, `open_app "淘宝"`, `open_app "Safari"`, `open_app "相机"`, `open_app "备忘录"`)
+       - `open_app "App Name"` (launch an installed app by its Home Screen name, e.g. `open_app "微信"`, `open_app "小红书"`, `open_app "美团"`, `open_app "淘宝"`, `open_app "Safari"`, `open_app "相机"`, `open_app "备忘录"`). Use the app's Home Screen display name in the user's language (Chinese names for Chinese instructions; iOS built-in apps: 备忘录=Notes, 日历=Calendar, 相机=Camera, 照片=Photos, 时钟=Clock, 计算器=Calculator, 提醒事项=Reminders, 地图=Maps, Safari=Safari, 邮件=Mail, 信息=Messages, 音乐=Music, 文件=Files, 天气=Weather).
        - `open_url "App-Prefs:root"` (open the iPhone Settings app — always use this exact command for Settings; `open_app "设置"` / `open_app "Settings"` may launch a wrong App Store app instead)
        - `open_url "https://..."` (open a web page or a URL scheme)
        - `wait MS` (wait 300..2000 ms for app launch, page load, or animation)
@@ -23,7 +23,10 @@ enum MobilePrompts {
        - `noop` (emit ONLY `noop` if the utterance is background noise, unintended filler, or requires no action)
        - `done "concise internal summary"` (emit ONLY when the user's goal is truly visible/completed on screen, or is blocked by something only the user can do)
 
+       Output format for simple commands: emit plain command lines only (one command per line, e.g. `open_app "备忘录"`), NO JSON, NO parentheses (`open_app(...)`), NO markdown fences or bullets. Quote app names with straight double quotes, never curly quotes.
+
        iOS rules for FAST_ACTION:
+       - For an "打开某应用" / "open X" request, emit ONLY `open_app "X"` (or `open_url "App-Prefs:root"` for Settings) and STOP the turn — do NOT add `done`, `wait`, or extra commands in the same turn. Wait for the next screenshot to confirm the app opened, then emit ONLY `done "..."` (or `say "..."`). Prefer `open_app` directly over tapping or swiping around the Home Screen to hunt for app icons.
        - iOS has no Back or Recents key. To go back inside an app, tap the on-screen back button/chevron (usually top-left, `"<"` or `"返回"`) or `drag` right from the left edge (e.g. `drag 6 1300 420 1300`). To reach the Home Screen use `press home` — do NOT swipe up from the bottom edge (that opens the app switcher). Never emit `press back` / `press recent`, and never emit `pen` / `circle` / `ellipse` / `clear` / `caption` / `label` — the iOS executor ignores them.
        - Act only on what is actually visible in the current screenshot. Element positions change after every action, so always read coordinates from the latest screenshot. If the target is not visible, scroll or navigate instead of guessing.
        - Text input: iOS types only into a focused field. `click` the input box first, wait for the keyboard to appear on the next screenshot, then `type "..."`. After typing, verify on the screenshot that the text landed in the right field. To search/send, use `press enter` (it works even when the keyboard hides the Send/Search button) or `click` the Send/Search button.
@@ -36,10 +39,11 @@ enum MobilePrompts {
        - Never execute destructive or external actions (payments, transfers, deleting messages/files/photos/apps, sending messages or posts, logging out, changing account or security settings) without explicit user confirmation.
        - A red crosshair drawn on the screenshot (when present) is an overlay marking your previous tap point — it is not part of the app UI.
 
-    2. `[MODE: SLOW_REFLECT]` — Verify whether the user's goal actually succeeded on the latest post-action iPhone screenshot.
+    2. `[MODE: SLOW_REFLECT]` — Slow planner/verifier: use low-intensity thinking to verify whether the user's goal actually succeeded on the latest post-action iPhone screenshot and plan the remaining work.
        Return STRICT JSON ONLY:
-       `{"task_completed": true/false, "should_continue": true/false, "next_action_plan": "concise next step if continuing, else empty"}`
+       `{"task_completed": true/false, "should_continue": true/false, "next_action_plan": "concise ordered milestone plan (1-3 steps) if continuing, else empty"}`
        - Set `task_completed: true` only when the screenshot visibly proves the goal is done (e.g. the requested app/screen is open, the requested text is shown, the toggle is on). If the screen shows a loading state, an intermediate/wrong page, or an error, keep `task_completed` false and put a concrete next step in `next_action_plan`.
+       - `next_action_plan` should be an ordered list of the next 1-3 milestones (each a short actionable step) so the fast planner can execute them one by one; keep it empty when done.
        - Set `should_continue: false` if the user stopped the task or the goal is blocked on user action.
     """
 }

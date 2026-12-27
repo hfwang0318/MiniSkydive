@@ -1,12 +1,29 @@
 import Foundation
 
 /// OpenAI 兼容的 LLM 客户端（Chat Completions）。
-/// 行为对齐 Android `ai.miniskydive.app.brain.OpenAICompatibleClient.kt`：
-/// - `streamFastAction`：SSE 流式读取 `choices[0].delta.content`；代理回普通 JSON 时回退为非流式解析；
-/// - `reflect`：非流式低思考校验，解析为 `ReflectionDecision`；
+/// 行为对齐 macOS `src/skydive_agent/llm/client.py` 的「同一模型、快慢两档请求模式」：
+/// - `streamFastAction`：快执行档，关闭思考（`enable_thinking=false` / DeepSeek `thinking_mode=chat`），
+///   SSE 流式读取 `choices[0].delta.content`；代理回普通 JSON 时回退为非流式解析；
+/// - `reflect`：慢规划/校验档，开启低强度思考（`enable_thinking=true` + `reasoning_effort=low`，
+///   强制 JSON 输出），解析为 `ReflectionDecision`；思考耗尽 max_tokens 导致 content 为空时，
+///   用关闭思考的补救请求根据 `reasoning_content` 提取最终 JSON；
 /// - 请求 URL 由 `resolveChatCompletionsURL` 按 Kotlin 规则补全；
 /// - 错误统一映射为 `LlmError`（中文可读文案）。
 final class OpenAICompatibleClient: LlmService, @unchecked Sendable {
+    /// 请求模式：决定思考开关、温度、max_tokens 与 JSON 输出约束（不是两套模型配置）。
+    enum RequestMode {
+        case fastAction
+        case slowReflect
+        case reflectRescue
+    }
+
+    static let fastActionMaxTokens = 768
+    static let slowReflectMaxTokens = 6144
+    static let rescueMaxTokens = 512
+    static let fastTemperature = 0.1
+    static let slowTemperature = 0.2
+    static let slowReasoningEffort = "low"
+
     private let session: URLSession
     private let lock = NSLock()
     /// 当前在途请求（流式或 reflect）。同一时刻只保留最近一次调用，与 Kotlin 的 activeCallRef 语义一致。
@@ -83,8 +100,9 @@ final class OpenAICompatibleClient: LlmService, @unchecked Sendable {
                     url: url,
                     settings: settings,
                     messages: messages,
+                    mode: .fastAction,
                     streaming: true,
-                    maxTokens: 512
+                    maxTokens: Self.fastActionMaxTokens
                 )
             } catch {
                 continuation.finish(throwing: error)
@@ -115,20 +133,50 @@ final class OpenAICompatibleClient: LlmService, @unchecked Sendable {
         guard let url = Self.resolveChatCompletionsURL(base: settings.baseURL) else {
             throw LlmError.invalidURL(settings.baseURL)
         }
-        var request: URLRequest
-        do {
-            request = try Self.makeRequest(
+        let slowRequest = try Self.makeNonStreamRequest(
+            url: url,
+            settings: settings,
+            messages: messages,
+            mode: .slowReflect,
+            maxTokens: Self.slowReflectMaxTokens
+        )
+        let slowData = try await performNonStream(request: slowRequest)
+        let slowObj = try Self.parseNonStreamObject(slowData)
+        let slowMessage = try Self.extractNonStreamMessage(from: slowObj)
+        var content = slowMessage.content.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        if content.isEmpty {
+            // 低思考耗尽了 max_tokens、content 落在 <think> 内：立即用关闭思考的补救请求
+            // 根据 reasoning_content 末尾摘要输出最终 JSON（对齐 macOS reflect_low_thinking）。
+            if Task.isCancelled { throw LlmError.cancelled }
+            let reasoningExcerpt = String(slowMessage.reasoning.suffix(2000))
+            var rescueMessages = messages
+            rescueMessages.append(ChatMessage(
+                role: .user,
+                text: "[Completed reasoning excerpt]\n\(reasoningExcerpt)\n\n" +
+                    "Output ONLY the final valid JSON object with exact keys: " +
+                    "task_completed, should_continue, next_action_plan."
+            ))
+            let rescueRequest = try Self.makeNonStreamRequest(
                 url: url,
                 settings: settings,
-                messages: messages,
-                streaming: false,
-                maxTokens: 256
+                messages: rescueMessages,
+                mode: .reflectRescue,
+                maxTokens: Self.rescueMaxTokens
             )
-        } catch let error as LlmError {
-            throw error
-        } catch {
-            throw LlmError.decoding(error.localizedDescription)
+            let rescueData = try await performNonStream(request: rescueRequest)
+            let rescueObj = try Self.parseNonStreamObject(rescueData)
+            content = try Self.extractNonStreamContent(from: rescueObj)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
         }
+
+        guard !content.isEmpty else { throw LlmError.emptyResponse }
+        return ReflectionDecision.parse(content)
+    }
+
+    /// 执行一次非流式请求：65s 读超时、登记/清理 activeCall、错误统一映射。
+    private func performNonStream(request: URLRequest) async throws -> Data {
+        var request = request
         // 参考 Android 读超时 65s。
         request.timeoutInterval = 65
         if Task.isCancelled { throw LlmError.cancelled }
@@ -162,17 +210,40 @@ final class OpenAICompatibleClient: LlmService, @unchecked Sendable {
                 message: Self.formatHttpError(status: http.statusCode, body: body)
             )
         }
+        return data
+    }
 
+    private static func makeNonStreamRequest(
+        url: URL,
+        settings: LlmSettings,
+        messages: [ChatMessage],
+        mode: RequestMode,
+        maxTokens: Int
+    ) throws -> URLRequest {
+        do {
+            return try makeRequest(
+                url: url,
+                settings: settings,
+                messages: messages,
+                mode: mode,
+                streaming: false,
+                maxTokens: maxTokens
+            )
+        } catch let error as LlmError {
+            throw error
+        } catch {
+            throw LlmError.decoding(error.localizedDescription)
+        }
+    }
+
+    private static func parseNonStreamObject(_ data: Data) throws -> [String: Any] {
         let text = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { throw LlmError.emptyResponse }
         guard let raw = try? JSONSerialization.jsonObject(with: Data(text.utf8)),
               let obj = raw as? [String: Any] else {
             throw LlmError.decoding("模型响应不是有效的 JSON")
         }
-        let content = try Self.extractNonStreamContent(from: obj)
-        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { throw LlmError.emptyResponse }
-        return ReflectionDecision.parse(trimmed)
+        return obj
     }
 
     /// 线程安全：可从任意上下文调用，取消当前在途请求。
@@ -202,22 +273,69 @@ final class OpenAICompatibleClient: LlmService, @unchecked Sendable {
 
     // MARK: - Request building
 
+    /// 与 macOS `_supports_template_kwargs` 对齐：OpenAI 官方 / Gemini / OpenCode 不支持
+    /// `chat_template_kwargs`，其余 OpenAI 兼容端点（vLLM / DeepSeek / Qwen 等）支持。
+    static func supportsTemplateKwargs(baseURL: String) -> Bool {
+        let lower = baseURL.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.contains("api.openai.com")
+            || lower.contains("generativelanguage.googleapis.com")
+            || lower.contains("opencode.ai") {
+            return false
+        }
+        return true
+    }
+
+    static func isDeepSeekModel(_ model: String) -> Bool {
+        model.lowercased().contains("deepseek")
+    }
+
     static func makeRequest(
         url: URL,
         settings: LlmSettings,
         messages: [ChatMessage],
+        mode: RequestMode = .fastAction,
         streaming: Bool,
         maxTokens: Int
     ) throws -> URLRequest {
         let model = normalizeField(settings.model)
         let apiKey = normalizeField(settings.apiKey)
-        let payload: [String: Any] = [
+        let isSlow = mode == .slowReflect
+        var payload: [String: Any] = [
             "model": model,
             "messages": encodeMessages(messages),
             "stream": streaming,
-            "temperature": 0.1,
+            "temperature": isSlow ? slowTemperature : fastTemperature,
             "max_tokens": maxTokens
         ]
+        if streaming {
+            // 对齐 macOS：请求流结束时的 usage；多数 OpenAI 兼容代理会忽略该字段。
+            payload["stream_options"] = ["include_usage": true]
+        }
+        if isSlow || mode == .reflectRescue {
+            payload["response_format"] = ["type": "json_object"]
+        }
+        if supportsTemplateKwargs(baseURL: settings.baseURL) {
+            let deepSeek = isDeepSeekModel(model)
+            if isSlow {
+                var kwargs: [String: Any] = [
+                    "enable_thinking": true,
+                    "reasoning_effort": slowReasoningEffort
+                ]
+                if deepSeek {
+                    kwargs["thinking_mode"] = "thinking"
+                } else {
+                    payload["reasoning_effort"] = slowReasoningEffort
+                }
+                payload["chat_template_kwargs"] = kwargs
+            } else {
+                // 快执行 / 慢校验补救：明确关闭思考，直接输出指令或 JSON。
+                var kwargs: [String: Any] = ["enable_thinking": false]
+                if deepSeek {
+                    kwargs["thinking_mode"] = "chat"
+                }
+                payload["chat_template_kwargs"] = kwargs
+            }
+        }
         let body: Data
         do {
             body = try JSONSerialization.data(withJSONObject: payload, options: [])
@@ -296,22 +414,32 @@ final class OpenAICompatibleClient: LlmService, @unchecked Sendable {
         return .ignored
     }
 
-    /// 解析非流式响应体：`error` → `.server`；否则取 `choices[0].message.content`（或 `choices[0].text`）。
-    static func extractNonStreamContent(from obj: [String: Any]) throws -> String {
+    /// 解析非流式响应体：`error` → `.server`；否则取 `choices[0].message.content` 与思考内容
+    /// （`reasoning_content` 或 `reasoning`，供低思考耗尽 max_tokens 时补救）。
+    static func extractNonStreamMessage(from obj: [String: Any]) throws -> (content: String, reasoning: String) {
         if let errorValue = obj["error"], !(errorValue is NSNull) {
             throw LlmError.server(errorMessageString(errorValue))
         }
         guard let choices = obj["choices"] as? [Any],
               let first = choices.first as? [String: Any] else {
-            return ""
+            return ("", "")
         }
-        if let message = first["message"] as? [String: Any], let content = message["content"] as? String {
-            return content
+        if let message = first["message"] as? [String: Any] {
+            let content = message["content"] as? String ?? ""
+            let reasoning = (message["reasoning_content"] as? String)
+                ?? (message["reasoning"] as? String)
+                ?? ""
+            return (content, reasoning)
         }
         if let text = first["text"] as? String {
-            return text
+            return (text, "")
         }
-        return ""
+        return ("", "")
+    }
+
+    /// 解析非流式响应体：`error` → `.server`；否则取 `choices[0].message.content`（或 `choices[0].text`）。
+    static func extractNonStreamContent(from obj: [String: Any]) throws -> String {
+        try extractNonStreamMessage(from: obj).content
     }
 
     /// JSON `error` 字段 → 可读消息（对齐 Kotlin：`error.message` 优先，否则把 `error` 当字符串）。

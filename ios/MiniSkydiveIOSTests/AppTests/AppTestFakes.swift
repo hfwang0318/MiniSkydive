@@ -206,6 +206,7 @@ final class FakeLlm: LlmService, @unchecked Sendable {
     private var _fastCallCount = 0
     private var _reflectCallCount = 0
     private var _cancelCount = 0
+    private var _fastMessages: [[ChatMessage]] = []
     private var activeContinuations: [UUID: AsyncThrowingStream<String, Error>.Continuation] = [:]
 
     init(fastResponses: [String] = [],
@@ -222,6 +223,7 @@ final class FakeLlm: LlmService, @unchecked Sendable {
         lock.lock()
         let index = _fastCallCount
         _fastCallCount += 1
+        _fastMessages.append(messages)
         let error = fastError
         let blocking = blockingFast
         let response = index < fastResponses.count ? fastResponses[index] : (fastResponses.last ?? "")
@@ -286,6 +288,10 @@ final class FakeLlm: LlmService, @unchecked Sendable {
 
     var cancelCount: Int {
         lock.lock(); defer { lock.unlock() }; return _cancelCount
+    }
+
+    var fastMessages: [[ChatMessage]] {
+        lock.lock(); defer { lock.unlock() }; return _fastMessages
     }
 }
 
@@ -436,6 +442,8 @@ final class FakeASRService: ASRService, @unchecked Sendable {
 final class FakeLiveSpeechRecognizer: LiveSpeechRecognizing {
     private(set) var isListening: Bool = false
     var startError: Error?
+    /// 按顺序消耗的前 N 次启动错误（用于模拟冷启动首次失败、下一次成功）。
+    var queuedStartErrors: [Error] = []
     var startGate: AsyncGate?
     private(set) var startCallCount = 0
     private(set) var finishCallCount = 0
@@ -448,6 +456,9 @@ final class FakeLiveSpeechRecognizer: LiveSpeechRecognizing {
         lastLanguage = language
         if let startGate {
             await startGate.wait()
+        }
+        if !queuedStartErrors.isEmpty {
+            throw queuedStartErrors.removeFirst()
         }
         if let startError { throw startError }
         self.onEvent = onEvent
@@ -618,7 +629,8 @@ struct AppTestHarness {
          voiceRecorder: FakeVoiceRecorder? = nil,
          liveActivity: FakeLiveActivityController? = nil,
          driver: FakeAudioDriver = FakeAudioDriver(),
-         keeperRetryDelays: [TimeInterval] = []) {
+         keeperRetryDelays: [TimeInterval] = [],
+         instantCommandsEnabled: Bool = false) {
         let store = InMemorySettingsStore(settings: settings)
         let client = FakeICTRLClient()
         let liveSpeech = liveSpeech ?? FakeLiveSpeechRecognizer()
@@ -637,7 +649,8 @@ struct AppTestHarness {
             voiceRecorder: voiceRecorder,
             screenshotSource: source,
             executor: executor,
-            settingsProvider: nil
+            settingsProvider: nil,
+            instantCommandsEnabled: instantCommandsEnabled
         )
         let model = AppModel(container: container)
         self.store = store

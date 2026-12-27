@@ -60,7 +60,8 @@ final class AppContainer {
          voiceRecorder: VoiceRecording? = nil,
          screenshotSource: ScreenshotSource? = nil,
          executor: AutomationExecutor? = nil,
-         settingsProvider: (() -> LlmSettings)? = nil) {
+         settingsProvider: (() -> LlmSettings)? = nil,
+         instantCommandsEnabled: Bool = true) {
         let box = SettingsBox(settingsStore.load())
         self.settingsBox = box
         self.settingsStore = settingsStore
@@ -95,7 +96,8 @@ final class AppContainer {
             screenshotSource: resolvedScreenshot,
             executor: resolvedExecutor,
             llm: llm,
-            settingsProvider: provider
+            settingsProvider: provider,
+            instantCommandsEnabled: instantCommandsEnabled
         )
     }
 

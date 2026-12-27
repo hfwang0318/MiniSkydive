@@ -45,6 +45,25 @@ final class AppModel {
     @ObservationIgnored private var liveBaseInput = ""
     /// 本轮实时监听中已经确认的文本（多句用空格拼接）。
     @ObservationIgnored private var liveCommittedText = ""
+    /// 当前任务来源（手动 / 最终句 / partial 即时抢先执行）。
+    @ObservationIgnored private var currentTaskOrigin: TaskOrigin = .manual
+    /// 本句 partial 已触发零模型即时抢先执行的签名、目标与完成时间，用于去重最终句。
+    @ObservationIgnored private var livePartialPreemptSignature: String?
+    @ObservationIgnored private var livePartialPreemptGoal: String?
+    @ObservationIgnored private var livePartialPreemptCompletedAt: Date?
+    @ObservationIgnored private var livePartialPreemptSummary: String?
+    /// partial 即时抢先执行在本次任务里是否失败并回落到了模型流程（失败后最终句应允许重新开始任务）。
+    @ObservationIgnored private var livePartialPreemptInstantFailed = false
+    /// 本句 partial 快模型安全试探的节流状态（对齐 macOS early_action 阈值）。
+    @ObservationIgnored private var livePartialEarlyAttempts = 0
+    @ObservationIgnored private var livePartialLastAttemptLength = 0
+    @ObservationIgnored private var livePartialSpecTask: Task<Void, Never>?
+    @ObservationIgnored private var livePartialSpecToken = UUID()
+    @ObservationIgnored private var livePartialSpecInFlight = false
+    @ObservationIgnored private var livePartialSpecPendingCandidate: String?
+    @ObservationIgnored private var livePartialSpecPendingRaw: String?
+    /// 快模型试探进行中收到最终句：等它最多 0.6s 落地后再启动完整任务。
+    @ObservationIgnored private var pendingLiveFinalGoal: String?
     /// 用户手动暂停或启动失败后暂停自动监听，避免反复弹窗/报错；点麦克风或重新保存设置后恢复。
     @ObservationIgnored private var liveAutoPaused = false
     /// App 是否处于后台：iOS 不允许在后台新开麦克风会话（已在监听的可以继续），
@@ -57,6 +76,25 @@ final class AppModel {
     @ObservationIgnored private var liveActivityHoldTask: Task<Void, Never>?
     /// 终态展示保持时长（秒）；测试可缩短。
     static var liveActivityTerminalHold: TimeInterval = 1.2
+
+    /// 当前任务由哪条入口启动：用于区分「partial 即时抢先执行」与普通任务。
+    private enum TaskOrigin {
+        case manual
+        case liveFinal
+        case partialInstant
+    }
+
+    /// 对齐 macOS early_action 阈值：首次至少 5 字，后续增量至少 4 字，每句最多 3 次安全试探。
+    private static let earlyPartialFirstMinChars = 5
+    private static let earlyPartialNextMinChars = 3
+    private static let earlyPartialIncrementChars = 4
+    private static let earlyPartialMaxAttempts = 3
+    /// 最终句到达时等待正在进行的 partial 快模型试探落地的上限（对齐 macOS 0.6s）。
+    private static let partialSpecFinalWaitNanos: UInt64 = 600_000_000
+    /// partial 即时抢先执行完成后，多快到达的相同最终句算作同一句（不重复启动）。
+    private static let partialPreemptFinalMatchWindow: TimeInterval = 8
+    /// 自动监听首次启动失败（冷启动/切换 App 瞬间音频会话未就绪）后延迟重试一次。
+    private static let autoLiveStartRetryDelayNanos: UInt64 = 500_000_000
 
     // MARK: - 界面状态
 
@@ -457,16 +495,27 @@ final class AppModel {
     /// 开始任务：校验输入与模型配置 → 清空上一轮 → 确保保活 → 启动 brain 并消费事件流。
     func startTask() {
         let goal = taskInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        startTask(goal: goal, origin: .manual)
+    }
+
+    private func startTask(goal: String, origin: TaskOrigin) {
+        let isPartialInstant = origin == .partialInstant
         guard !goal.isEmpty else {
-            setStatusMessage("请输入任务内容", style: .warning)
+            if !isPartialInstant {
+                setStatusMessage("请输入任务内容", style: .warning)
+            }
             return
         }
         guard settings.llm.isConfigured else {
-            setStatusMessage("请先在设置中配置模型 Base URL 与 Model", style: .error)
+            if !isPartialInstant {
+                setStatusMessage("请先在设置中配置模型 Base URL 与 Model", style: .error)
+            }
             return
         }
         if isTranscribing || isStartingRecording {
-            setStatusMessage("正在识别语音，请稍候再开始任务", style: .warning)
+            if !isPartialInstant {
+                setStatusMessage("正在识别语音，请稍候再开始任务", style: .warning)
+            }
             return
         }
         // 实时监听中开始任务：保持识别继续运行（不关麦克风会话、也不新开）：
@@ -475,8 +524,16 @@ final class AppModel {
         if isLiveListening, isRecordingVoice, isLiveVoiceMode, settings.asr.enabled, !liveAutoPaused {
             liveBaseInput = ""
             liveCommittedText = ""
+        } else if isPartialInstant {
+            // partial 抢先执行只在持续监听的空闲态触发。
+            return
         } else {
             cancelRecordingIfNeeded()
+        }
+        if !isPartialInstant {
+            // 新任务会取代正在进行的 partial 快模型试探与上一句的抢先执行记录。
+            cancelPartialSpeculation()
+            resetLivePartialUtteranceState(clearPreempt: true)
         }
         clearLiveActivityTerminalHold()
 
@@ -491,6 +548,10 @@ final class AppModel {
         currentGoal = goal
         phase = .working(detail: String(goal.prefix(32)))
         isRunning = true
+        currentTaskOrigin = origin
+        if isPartialInstant {
+            livePartialPreemptInstantFailed = false
+        }
         taskInput = ""
         appendStep(StepLogEntry(step: 0, kind: .user, text: goal))
 
@@ -532,6 +593,8 @@ final class AppModel {
     /// 停止当前任务。立即在字幕显示「正在停止…」，随后由 `.stopped` 事件收尾为「已停止」。
     func stopTask() {
         let wasRunning = isRunning
+        cancelPartialSpeculation()
+        pendingLiveFinalGoal = nil
         brain.stop()
         if wasRunning {
             caption = "正在停止…"
@@ -547,6 +610,8 @@ final class AppModel {
     /// 清空会话：停止任务并清空记忆与界面上的步骤 / 字幕 / 截图 / 提示。
     func clearSession() {
         cancelRecordingIfNeeded()
+        cancelPartialSpeculation()
+        resetLivePartialUtteranceState(clearPreempt: true)
         eventTask?.cancel()
         eventTask = nil
         currentRunID = UUID()
@@ -634,7 +699,7 @@ final class AppModel {
     }
 
     /// 开始实时监听（持续监听，每句结束自动续听）。`auto == true` 表示由自动监听触发。
-    func startLiveListening(auto: Bool) async {
+    func startLiveListening(auto: Bool, autoRetryCount: Int = 0) async {
         guard !isRecordingVoice, !isStartingRecording, !isTranscribing, !isRunning else { return }
         guard settings.asr.enabled else {
             if !auto { setStatusMessage("请先在设置中启用语音识别（ASR）", style: .warning) }
@@ -655,6 +720,8 @@ final class AppModel {
         }
         let sessionID = UUID()
         liveSessionID = sessionID
+        cancelPartialSpeculation()
+        resetLivePartialUtteranceState(clearPreempt: true)
         liveBaseInput = taskInput.trimmingCharacters(in: .whitespacesAndNewlines)
         liveCommittedText = ""
         let language = settings.asr.language
@@ -670,6 +737,26 @@ final class AppModel {
             isRecordingVoice = false
             liveBaseInput = ""
             liveCommittedText = ""
+            // 真机冷启动/从别的 App 切回瞬间，音频会话可能尚未就绪（CoreAudio 例如 2003329396）；
+            // 自动监听时延迟 0.5s 重试一次，不急着弹错误并永久暂停。权限被拒等非瞬态错误不重试。
+            if auto, autoRetryCount == 0, !Self.isNonRetryableLiveStartError(error) {
+                restoreKeepAliveAfterRecording()
+                syncLiveActivity()
+                Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: Self.autoLiveStartRetryDelayNanos)
+                    guard let self, self.liveSessionID == sessionID else { return }
+                    guard self.settings.asr.enabled,
+                          self.isLiveVoiceMode,
+                          !self.liveAutoPaused,
+                          !self.isAppBackgrounded,
+                          !self.isRunning,
+                          !self.isRecordingVoice,
+                          !self.isStartingRecording,
+                          !self.isTranscribing else { return }
+                    await self.startLiveListening(auto: true, autoRetryCount: 1)
+                }
+                return
+            }
             // 权限被拒/不可用等启动失败：暂停自动重试，避免反复弹窗；用户点麦克风或重存设置后再试
             liveAutoPaused = true
             let message = "无法开始语音输入：\(Self.describeVoiceError(error))"
@@ -698,6 +785,9 @@ final class AppModel {
         guard isLiveListening, isRecordingVoice, !isTranscribing else { return }
         liveAutoPaused = true
         isTranscribing = true
+        // 用户手动暂停监听：放弃还没落地的 partial 试探，最终句只填入输入框。
+        cancelPartialSpeculation()
+        pendingLiveFinalGoal = nil
         caption = "正在结束语音输入…"
         syncLiveActivity()
         liveSpeech.finish()
@@ -713,21 +803,34 @@ final class AppModel {
             if isRunning { return }
             // 用户继续说话了：立即结束「已完成」保持，灵动岛切回聆听并显示实时文本
             if liveActivityHoldUntil != nil { clearLiveActivityTerminalHold() }
-            taskInput = Self.joinVoiceParts([liveBaseInput, liveCommittedText, text])
+            let candidate = Self.joinVoiceParts([liveBaseInput, liveCommittedText, text])
+            taskInput = candidate
             caption = "正在聆听：\(text)"
+            // 对齐 macOS：partial ASR 到达时就可抢先执行明确/安全的准备动作，不等最终句。
+            maybePreemptOnPartial(candidate: candidate, rawPartial: text)
         case .final(let text):
             guard isLiveListening else { return }
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             if isRunning {
+                // partial 即时抢先执行已覆盖同一句：不当作新指令重启，等它自己完成。
+                if !trimmed.isEmpty, consumePartialPreemptForFinalIfMatches(trimmed) {
+                    return
+                }
                 // barge-in：任务执行中识别到新的一句 → 中止当前动作并开始新任务（或只填入输入框）
                 handleLiveInstructionWhileRunning(text)
                 return
             }
             if liveActivityHoldUntil != nil { clearLiveActivityTerminalHold() }
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed.isEmpty {
                 taskInput = Self.joinVoiceParts([liveBaseInput, liveCommittedText])
                 return
             }
+            // partial 即时抢先执行已完成同一句：最终句只做去重，不重复启动/启动第二次。
+            if consumePartialPreemptForFinalIfMatches(trimmed) {
+                return
+            }
+            // 新的一句：重置 partial 抢先执行/快模型试探计数（in-flight 试探单独等待落地）。
+            resetLivePartialUtteranceState(clearPreempt: true)
             liveCommittedText = Self.joinVoiceParts([liveCommittedText, trimmed])
             taskInput = Self.joinVoiceParts([liveBaseInput, liveCommittedText])
             caption = "已识别：\(trimmed)"
@@ -737,18 +840,255 @@ final class AppModel {
             if settings.asr.autoStartTask && !isTranscribing {
                 let goal = taskInput.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !goal.isEmpty {
-                    startTask()
+                    if livePartialSpecInFlight {
+                        // 正在进行的 partial 安全试探最多再等 0.6s 落地，再交给完整任务续上。
+                        pendingLiveFinalGoal = goal
+                        schedulePartialSpeculationTimeout()
+                    } else {
+                        startTask(goal: goal, origin: .liveFinal)
+                    }
                 }
             }
         case .failed(let message):
             guard isLiveListening || isStartingRecording else { return }
             liveAutoPaused = true
+            cancelPartialSpeculation()
             resetLiveListeningState(revertPartial: false)
             setStatusMessage("语音识别失败：\(message)", style: .error)
         case .ended:
             guard isLiveListening || isStartingRecording else { return }
+            cancelPartialSpeculation()
             resetLiveListeningState(revertPartial: false)
         }
+    }
+
+    // MARK: - Partial 抢先执行（对齐 macOS early_action_on_partial）
+
+    /// partial 文本到达时尝试抢先执行：
+    /// 1) 明确的单步指令（打开 App / URL、回桌面、锁屏、等待）走零模型即时快路径，不等最终句；
+    /// 2) 其余文本达到字数阈值后，用快模型（关闭思考）输出一条安全、可逆的准备动作或 noop。
+    private func maybePreemptOnPartial(candidate: String, rawPartial: String) {
+        guard settings.asr.autoStartTask,
+              settings.asr.earlyActionOnPartial,
+              !isTranscribing,
+              !isStartingRecording,
+              settings.llm.isConfigured,
+              brain.fastPathEnabled else { return }
+        let goal = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !goal.isEmpty else { return }
+
+        // 1) 零模型即时快路径（同一句只触发一次）
+        if livePartialPreemptSignature == nil, let cmd = InstantCommandMatcher.match(goal) {
+            livePartialPreemptSignature = cmd.raw.lowercased()
+            livePartialPreemptGoal = goal
+            livePartialPreemptCompletedAt = nil
+            livePartialPreemptSummary = nil
+            cancelPartialSpeculation()
+            resetLivePartialUtteranceState(clearPreempt: false)
+            startTask(goal: goal, origin: .partialInstant)
+            return
+        }
+        // 本句已抢先执行过（或正在执行）：等待最终句衔接，不再叠加其它猜测动作。
+        guard livePartialPreemptSignature == nil else { return }
+
+        // 2) 快模型安全试探（一条安全动作 / noop）
+        maybeStartPartialSpeculation(candidate: goal, rawPartial: rawPartial)
+    }
+
+    private func maybeStartPartialSpeculation(candidate: String, rawPartial: String) {
+        let compact = rawPartial.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimSet = CharacterSet(charactersIn: "。，！？,.!?…~～、 ")
+        let cleaned = compact.trimmingCharacters(in: trimSet)
+        guard !cleaned.isEmpty else { return }
+        guard !Self.isIncompletePartialPrefix(compact) else { return }
+        guard livePartialEarlyAttempts < Self.earlyPartialMaxAttempts else { return }
+        let minChars = livePartialEarlyAttempts == 0
+            ? Self.earlyPartialFirstMinChars
+            : Self.earlyPartialNextMinChars
+        guard cleaned.count >= minChars else { return }
+        if livePartialEarlyAttempts > 0 {
+            guard cleaned.count - livePartialLastAttemptLength >= Self.earlyPartialIncrementChars else { return }
+        }
+        if livePartialSpecInFlight {
+            // 对齐 macOS：上一次试探还在跑时不阻塞中间结果，等它结束后处理最新 partial。
+            livePartialSpecPendingCandidate = candidate
+            livePartialSpecPendingRaw = rawPartial
+            return
+        }
+
+        livePartialEarlyAttempts += 1
+        livePartialLastAttemptLength = cleaned.count
+        let token = UUID()
+        livePartialSpecToken = token
+        livePartialSpecInFlight = true
+        livePartialSpecTask = Task { [weak self] in
+            guard let self else { return }
+            let outcome = await self.brain.speculativePartialStep(goal: candidate)
+            guard !Task.isCancelled else { return }
+            self.finishPartialSpeculation(token: token, outcome: outcome)
+        }
+    }
+
+    private func finishPartialSpeculation(token: UUID, outcome: PartialSpeculativeOutcome) {
+        guard token == livePartialSpecToken else { return }
+        livePartialSpecInFlight = false
+        livePartialSpecTask = nil
+
+        if outcome.acted, let command = outcome.command {
+            applySpeculativeOutcome(outcome, command: command)
+        } else if let command = outcome.command, let message = outcome.errorMessage, !message.isEmpty {
+            let stepNo = steps.last?.step ?? 0
+            appendStep(StepLogEntry(
+                step: stepNo,
+                kind: .warning,
+                text: "partial 预执行失败：\(command.raw) → \(message)"
+            ))
+        }
+
+        let pendingFinal = pendingLiveFinalGoal
+        pendingLiveFinalGoal = nil
+        let pendingCandidate = livePartialSpecPendingCandidate
+        let pendingRaw = livePartialSpecPendingRaw
+        livePartialSpecPendingCandidate = nil
+        livePartialSpecPendingRaw = nil
+
+        if let pendingFinal {
+            guard isLiveListening, !isRunning, !isTranscribing else { return }
+            let goal = pendingFinal.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !goal.isEmpty {
+                startTask(goal: goal, origin: .liveFinal)
+            }
+            return
+        }
+        if let pendingCandidate, isLiveListening, !isRunning, !isTranscribing {
+            maybePreemptOnPartial(candidate: pendingCandidate, rawPartial: pendingRaw ?? "")
+        }
+    }
+
+    /// 最终句到达且 partial 安全试探仍在跑：最多等 0.6s；超时则放弃试探、直接启动完整任务。
+    private func schedulePartialSpeculationTimeout() {
+        let token = livePartialSpecToken
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: Self.partialSpecFinalWaitNanos)
+            guard let self,
+                  self.livePartialSpecToken == token,
+                  self.livePartialSpecInFlight else { return }
+            self.livePartialSpecToken = UUID()
+            self.livePartialSpecTask?.cancel()
+            self.livePartialSpecTask = nil
+            self.livePartialSpecInFlight = false
+            self.livePartialSpecPendingCandidate = nil
+            self.livePartialSpecPendingRaw = nil
+            let goal = self.pendingLiveFinalGoal
+            self.pendingLiveFinalGoal = nil
+            guard let goal,
+                  !goal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  self.isLiveListening,
+                  !self.isRunning,
+                  !self.isTranscribing else { return }
+            self.startTask(goal: goal, origin: .liveFinal)
+        }
+    }
+
+    private func applySpeculativeOutcome(_ outcome: PartialSpeculativeOutcome, command: ActionCommand) {
+        let stepNo = steps.last?.step ?? 0
+        appendStep(StepLogEntry(
+            step: stepNo,
+            kind: .info,
+            text: "语音未结束时抢先执行（partial 预执行）"
+        ))
+        if command.verb == .say, let spoken = outcome.spokenText, !spoken.isEmpty {
+            appendStep(StepLogEntry(step: stepNo, kind: .model, text: command.raw))
+            caption = spoken
+        } else {
+            appendStep(StepLogEntry(step: stepNo, kind: .action, text: command.raw))
+            appendStep(StepLogEntry(step: stepNo, kind: .result, text: outcome.detail))
+        }
+    }
+
+    /// 若最终句与已抢先执行的 partial 指令是同一意图（允许句末语气词差异），消费掉最终句不重复启动。
+    private func consumePartialPreemptForFinalIfMatches(_ trimmed: String) -> Bool {
+        guard let goal = livePartialPreemptGoal,
+              livePartialPreemptSignature != nil else { return false }
+        guard Self.isSameEarlyIntent(goal, trimmed) else { return false }
+        let runningPreempt = isRunning && currentTaskOrigin == .partialInstant
+        let completedRecently: Bool
+        if let completedAt = livePartialPreemptCompletedAt {
+            completedRecently = Date().timeIntervalSince(completedAt)
+                <= Self.partialPreemptFinalMatchWindow
+        } else {
+            completedRecently = false
+        }
+        guard runningPreempt || completedRecently else { return false }
+
+        let summary = livePartialPreemptSummary
+        resetLivePartialUtteranceState(clearPreempt: true)
+        taskInput = ""
+        liveCommittedText = ""
+        if let summary, !summary.isEmpty {
+            caption = summary
+        }
+        return true
+    }
+
+    private func cancelPartialSpeculation() {
+        livePartialSpecToken = UUID()
+        livePartialSpecTask?.cancel()
+        livePartialSpecTask = nil
+        livePartialSpecInFlight = false
+        livePartialSpecPendingCandidate = nil
+        livePartialSpecPendingRaw = nil
+    }
+
+    private func resetLivePartialUtteranceState(clearPreempt: Bool) {
+        livePartialEarlyAttempts = 0
+        livePartialLastAttemptLength = 0
+        livePartialSpecPendingCandidate = nil
+        livePartialSpecPendingRaw = nil
+        pendingLiveFinalGoal = nil
+        if clearPreempt {
+            livePartialPreemptSignature = nil
+            livePartialPreemptGoal = nil
+            livePartialPreemptCompletedAt = nil
+            livePartialPreemptSummary = nil
+            livePartialPreemptInstantFailed = false
+        }
+    }
+
+    private static func normalizeEarlyIntent(_ text: String) -> String {
+        var value = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let drop = CharacterSet.punctuationCharacters
+            .union(.whitespacesAndNewlines)
+            .union(.symbols)
+        value = value.components(separatedBy: drop).joined()
+        let particles = ["please", "吧", "啊", "呢", "呀", "哦", "呗", "吗"]
+        var changed = true
+        while changed {
+            changed = false
+            for particle in particles where value.hasSuffix(particle) && value.count > particle.count {
+                value.removeLast(particle.count)
+                changed = true
+            }
+        }
+        return value
+    }
+
+    private static func isSameEarlyIntent(_ lhs: String, _ rhs: String) -> Bool {
+        let a = normalizeEarlyIntent(lhs)
+        let b = normalizeEarlyIntent(rhs)
+        return !a.isEmpty && a == b
+    }
+
+    private static func isIncompletePartialPrefix(_ text: String) -> Bool {
+        let drop = CharacterSet(charactersIn: " 。，！？,.!?…~～、")
+        let compact = text.components(separatedBy: drop).joined()
+        let prefixes: Set<String> = [
+            "你好", "你好帮", "你好帮我", "你好帮我把", "你好请", "你好请帮我",
+            "帮我", "帮我把", "帮我看", "帮我看看", "请帮我", "请帮我把", "请问",
+            "我说的是", "我说", "我想", "那个", "就是", "请", "麻烦",
+            "打开", "打开一下", "启动", "切换到", "搜索", "查一下", "点击", "把", "然后"
+        ]
+        return prefixes.contains(compact)
     }
 
     /// 取消实时监听（不等待收尾结果）。
@@ -764,6 +1104,8 @@ final class AppModel {
 
     private func resetLiveListeningState(revertPartial: Bool) {
         liveSessionID = UUID()
+        cancelPartialSpeculation()
+        resetLivePartialUtteranceState(clearPreempt: true)
         if revertPartial {
             taskInput = Self.joinVoiceParts([liveBaseInput, liveCommittedText])
         }
@@ -886,6 +1228,17 @@ final class AppModel {
         }
     }
 
+    /// 权限被拒、明确取消等错误重试没有意义；其余（音频会话/引擎瞬时未就绪）自动监听允许重试一次。
+    private static func isNonRetryableLiveStartError(_ error: Error) -> Bool {
+        guard let asrError = error as? ASRError else { return false }
+        switch asrError {
+        case .permissionDenied, .microphoneDenied, .cancelled:
+            return true
+        case .notConfigured, .invalidURL, .http, .emptyResponse, .network, .decoding, .unavailable:
+            return false
+        }
+    }
+
     private static func describeVoiceError(_ error: Error) -> String {
         if let localized = (error as? LocalizedError)?.errorDescription, !localized.isEmpty {
             return localized
@@ -1005,13 +1358,23 @@ final class AppModel {
                 if !brain.isRunning { isRunning = false }
             case .working, .reflecting:
                 isRunning = true
-            case .completed:
+            case .completed(let summary):
                 isRunning = false
+                if currentTaskOrigin == .partialInstant, livePartialPreemptGoal != nil {
+                    if livePartialPreemptInstantFailed {
+                        // 即时执行失败后由模型兜底完成：最终句应允许重新开始完整任务。
+                        clearPartialInstantPreemptIfNeeded()
+                    } else {
+                        livePartialPreemptCompletedAt = Date()
+                        livePartialPreemptSummary = summary
+                    }
+                }
                 beginLiveActivityTerminalHold()
                 finishKeepAliveIfNeeded()
                 ensureAutoLiveListening()
             case .failed(let message):
                 isRunning = false
+                clearPartialInstantPreemptIfNeeded()
                 if !message.isEmpty {
                     setStatusMessage(message, style: .error)
                 }
@@ -1020,6 +1383,7 @@ final class AppModel {
                 ensureAutoLiveListening()
             case .stopped:
                 isRunning = false
+                clearPartialInstantPreemptIfNeeded()
                 if caption.isEmpty || caption == "正在停止…" {
                     caption = "已停止"
                 }
@@ -1029,6 +1393,11 @@ final class AppModel {
             }
 
         case .step(let entry):
+            if currentTaskOrigin == .partialInstant,
+               entry.kind == .warning,
+               entry.text.contains("即时执行失败") || entry.text.contains("即时快路径未完成") {
+                livePartialPreemptInstantFailed = true
+            }
             appendStep(entry)
 
         case .caption(let text):
@@ -1043,6 +1412,16 @@ final class AppModel {
             latestScreenshot = snapshot
         }
         syncLiveActivity()
+    }
+
+    /// partial 即时抢先执行失败/被停止：清掉去重标记，让后续最终句可以走完整模型流程重试。
+    private func clearPartialInstantPreemptIfNeeded() {
+        guard currentTaskOrigin == .partialInstant else { return }
+        livePartialPreemptSignature = nil
+        livePartialPreemptGoal = nil
+        livePartialPreemptCompletedAt = nil
+        livePartialPreemptSummary = nil
+        livePartialPreemptInstantFailed = false
     }
 
     private func handleStreamEnded(runID: UUID) {
