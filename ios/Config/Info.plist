@@ -26,6 +26,19 @@
 	<array>
 		<string>audio</string>
 	</array>
+	<key>NSSupportsLiveActivities</key>
+	<true/>
+	<key>CFBundleURLTypes</key>
+	<array>
+		<dict>
+			<key>CFBundleURLName</key>
+			<string>ai.miniskydive.ios</string>
+			<key>CFBundleURLSchemes</key>
+			<array>
+				<string>miniskydive</string>
+			</array>
+		</dict>
+	</array>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>用于语音输入任务指令</string>
 	<key>NSSpeechRecognitionUsageDescription</key>

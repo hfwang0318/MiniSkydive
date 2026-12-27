@@ -225,7 +225,7 @@ final class AppModelLiveVoiceTests: XCTestCase {
         harness.keeper.stop()
     }
 
-    func testStartTaskStopsLiveListeningAndResumesAfterTaskEnds() async {
+    func testStartTaskSuspendsLiveListeningAndResumesAfterTaskEnds() async {
         let llm = FakeLlm(fastResponses: ["done \"好了\"\n"])
         let harness = AppTestHarness(settings: liveSettings(enabled: true), llm: llm)
         let live = harness.liveSpeech
@@ -239,14 +239,26 @@ final class AppModelLiveVoiceTests: XCTestCase {
 
         model.startTask()
 
-        XCTAssertEqual(live.cancelCallCount, 1, "开始任务前应暂停实时监听，把麦克风让出来")
+        XCTAssertEqual(live.suspendCallCount, 1, "开始任务时应暂停识别但保留麦克风会话")
+        XCTAssertEqual(live.cancelCallCount, 0, "不应彻底关闭麦克风会话（否则后台无法恢复）")
+        XCTAssertTrue(model.isLiveSuspended)
         XCTAssertFalse(model.isLiveListening)
+        XCTAssertFalse(model.isRecordingVoice)
+        XCTAssertNil(model.statusMessage, "暂停识别不应弹错误")
+
         let finished = await waitUntil(timeout: 4) { !model.isRunning }
         XCTAssertTrue(finished, "任务应正常结束")
         XCTAssertEqual(model.phase, .completed(summary: "好了"))
 
-        let resumed = await waitUntil { model.isLiveListening && live.startCallCount == 2 }
-        XCTAssertTrue(resumed, "任务结束后应自动恢复实时监听")
+        let resumed = await waitUntil { model.isLiveListening && live.resumeCallCount == 1 }
+        XCTAssertTrue(resumed, "任务结束后应立即恢复实时监听（复用原会话，不重新开启麦克风）")
+        XCTAssertFalse(model.isLiveSuspended)
+        XCTAssertEqual(live.startCallCount, 1, "恢复应走 resume，而不是重新 start")
+        XCTAssertTrue(model.caption.contains("正在聆听"), "实际：\(model.caption)")
+
+        // 恢复后事件仍走原会话回调，继续听下一句
+        live.emit(.partial("再看时间"))
+        XCTAssertEqual(model.taskInput, "再看时间")
 
         harness.keeper.stop()
     }
@@ -310,7 +322,9 @@ final class AppModelLiveVoiceTests: XCTestCase {
 
         live.emit(.final("打开设置"))
 
-        XCTAssertEqual(live.cancelCallCount, 1, "识别完成后应停止监听以开始任务")
+        XCTAssertEqual(live.suspendCallCount, 1, "识别完成后应暂停识别（保留麦克风会话）以开始任务")
+        XCTAssertEqual(live.cancelCallCount, 0)
+        XCTAssertTrue(model.isLiveSuspended)
         XCTAssertEqual(model.taskInput, "", "任务开始后输入框应清空")
         let ran = await waitUntil(timeout: 4) {
             llm.fastCallCount == 1 && model.steps.contains { $0.kind == .user && $0.text == "打开设置" }
@@ -318,8 +332,9 @@ final class AppModelLiveVoiceTests: XCTestCase {
         XCTAssertTrue(ran, "应把识别到的文本作为任务目标立即开始任务")
         let finished = await waitUntil(timeout: 4) { !model.isRunning && model.phase == .completed(summary: "好了") }
         XCTAssertTrue(finished, "实际阶段：\(String(describing: model.phase))")
-        let resumed = await waitUntil { model.isLiveListening && live.startCallCount == 2 }
+        let resumed = await waitUntil { model.isLiveListening && live.resumeCallCount == 1 }
         XCTAssertTrue(resumed, "任务结束后应继续监听下一句")
+        XCTAssertEqual(live.startCallCount, 1, "恢复识别复用原会话，不重新开启麦克风")
 
         harness.keeper.stop()
     }
@@ -412,16 +427,22 @@ final class AppModelLiveVoiceTests: XCTestCase {
         XCTAssertTrue(ran, "后台监听识别到指令后也应立即开始任务")
         let finished = await waitUntil(timeout: 4) { !model.isRunning && model.phase == .completed(summary: "好了") }
         XCTAssertTrue(finished, "实际阶段：\(String(describing: model.phase))")
-        // iOS 不允许在后台新开麦克风会话：后台任务结束时不应尝试重启监听，也不应弹启动失败错误
-        try? await Task.sleep(nanoseconds: 100_000_000)
-        XCTAssertFalse(model.isLiveListening, "后台任务结束后不应在后台重新开启麦克风")
-        XCTAssertEqual(live.startCallCount, 1)
-        XCTAssertNil(model.statusMessage, "后台不重启监听不应出现启动失败错误")
+        // 任务期间只是暂停识别（suspend）、音频会话保持活跃：任务结束回到聆听时只需 resume，
+        // 不需要在后台新开麦克风会话（iOS 不允许，会报 CoreAudio 2003329396），也不应弹错误。
+        let resumedInBackground = await waitUntil { model.isLiveListening && live.resumeCallCount == 1 }
+        XCTAssertTrue(resumedInBackground, "后台任务结束后应立即恢复聆听（resume 原会话）")
+        XCTAssertFalse(model.isLiveSuspended)
+        XCTAssertEqual(live.suspendCallCount, 1)
+        XCTAssertEqual(live.cancelCallCount, 0, "任务期间不应关闭麦克风会话")
+        XCTAssertEqual(live.startCallCount, 1, "后台不应尝试新开麦克风（startLiveListening）")
+        XCTAssertNil(model.statusMessage, "后台恢复聆听不应出现启动失败错误")
 
-        // 回到前台后自动恢复监听
+        // 回到前台后继续监听，不重复启动
         model.onScenePhaseChange(.active)
-        let resumed = await waitUntil { model.isLiveListening && live.startCallCount == 2 }
-        XCTAssertTrue(resumed, "回到前台后应自动恢复监听")
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        XCTAssertTrue(model.isLiveListening)
+        XCTAssertEqual(live.startCallCount, 1)
+        XCTAssertEqual(live.resumeCallCount, 1)
 
         harness.keeper.stop()
     }

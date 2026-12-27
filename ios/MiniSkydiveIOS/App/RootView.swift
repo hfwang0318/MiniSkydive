@@ -23,5 +23,9 @@ struct RootView: View {
             await model.refreshStatus()
             model.ensureAutoLiveListening()
         }
+        // 点按灵动岛 / 锁屏实时状态（miniskydive://status）回到 App 时刷新连接状态。
+        .onOpenURL { _ in
+            Task { await model.refreshStatus() }
+        }
     }
 }

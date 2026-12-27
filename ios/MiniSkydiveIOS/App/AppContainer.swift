@@ -39,6 +39,8 @@ final class AppContainer {
     /// 实时语音输入（持续监听，iOS 自带识别）；`ASRSettings.provider == .system` 时使用。
     let liveSpeech: LiveSpeechRecognizing
     let audioKeeper: SilentAudioKeeper
+    /// 灵动岛 / 锁屏实时状态（Live Activity）控制器。
+    let liveActivity: LiveActivityControlling
     /// 语音输入录音器（主界面麦克风按钮使用）。
     let voiceRecorder: VoiceRecording
     let screenshotSource: ScreenshotSource
@@ -54,6 +56,7 @@ final class AppContainer {
          asr: ASRService = RoutingASRClient(),
          liveSpeech: LiveSpeechRecognizing? = nil,
          audioKeeper: SilentAudioKeeper? = nil,
+         liveActivity: LiveActivityControlling? = nil,
          voiceRecorder: VoiceRecording? = nil,
          screenshotSource: ScreenshotSource? = nil,
          executor: AutomationExecutor? = nil,
@@ -66,6 +69,7 @@ final class AppContainer {
         self.asr = asr
         self.liveSpeech = liveSpeech ?? LiveSpeechRecognizer()
         self.audioKeeper = audioKeeper ?? SilentAudioKeeper()
+        self.liveActivity = liveActivity ?? TaskLiveActivityController()
         self.voiceRecorder = voiceRecorder ?? VoiceRecorder()
 
         // 默认由同一个 ICTRLExecutorBridge 同时充当截图源与执行器，

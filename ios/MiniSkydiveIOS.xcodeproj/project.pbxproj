@@ -6,6 +6,12 @@
 	objectVersion = 77;
 	objects = {
 
+/* Begin PBXBuildFile section */
+		2A2A5B2D83B38C46B496984F /* MiniSkydiveWidgets.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 96E0C837AE1ED5FB3E2F8D62 /* MiniSkydiveWidgets.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		61A883BD84712AD13F0C9D8B /* TaskActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 577D33A7EFD965A7C4F1BD5F /* TaskActivityAttributes.swift */; };
+		FA5F47F5842875B5A1E96EAC /* TaskActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 577D33A7EFD965A7C4F1BD5F /* TaskActivityAttributes.swift */; };
+/* End PBXBuildFile section */
+
 /* Begin PBXContainerItemProxy section */
 		2BF1EFC3CC180EA648494356 /* PBXContainerItemProxy */ = {
 			isa = PBXContainerItemProxy;
@@ -14,14 +20,46 @@
 			remoteGlobalIDString = 3C21CFE32677E6B0A6FA4730;
 			remoteInfo = MiniSkydiveIOS;
 		};
+		B05958054F89B19942D4180D /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = F79CFFC6CE95A01B1D4CC8DC /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = D59F59ACF036C3B87DF2BF20;
+			remoteInfo = MiniSkydiveWidgets;
+		};
 /* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		BEF8901E5CDBC24520637BA3 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				2A2A5B2D83B38C46B496984F /* MiniSkydiveWidgets.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
 		1E822EF1B9B190FE62D42115 /* MiniSkydiveIOS.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = MiniSkydiveIOS.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		4FB3FC41355EC1E9519EF9E7 /* MiniSkydiveIOSTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = MiniSkydiveIOSTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+		577D33A7EFD965A7C4F1BD5F /* TaskActivityAttributes.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TaskActivityAttributes.swift; sourceTree = "<group>"; };
+		96E0C837AE1ED5FB3E2F8D62 /* MiniSkydiveWidgets.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = MiniSkydiveWidgets.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
+		3F2CCD50B315AC3E64EE0702 /* MiniSkydiveWidgets */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			explicitFileTypes = {
+			};
+			explicitFolders = (
+			);
+			path = MiniSkydiveWidgets;
+			sourceTree = "<group>";
+		};
 		55A0661E10F7C0D1FD4F966B /* MiniSkydiveIOSTests */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
 			explicitFileTypes = {
@@ -43,11 +81,21 @@
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXGroup section */
+		2B4BA061959B38F59F7A9B63 /* LiveActivity */ = {
+			isa = PBXGroup;
+			children = (
+				577D33A7EFD965A7C4F1BD5F /* TaskActivityAttributes.swift */,
+			);
+			path = LiveActivity;
+			sourceTree = "<group>";
+		};
 		395199D04DCFD91E77BA71E5 = {
 			isa = PBXGroup;
 			children = (
 				7ACD1D13CC95A91915851DBB /* MiniSkydiveIOS */,
 				55A0661E10F7C0D1FD4F966B /* MiniSkydiveIOSTests */,
+				3F2CCD50B315AC3E64EE0702 /* MiniSkydiveWidgets */,
+				A6E3834FECC2005C16B3A982 /* Shared */,
 				9BB6129616A951C44205C50E /* Products */,
 			);
 			sourceTree = "<group>";
@@ -57,8 +105,17 @@
 			children = (
 				1E822EF1B9B190FE62D42115 /* MiniSkydiveIOS.app */,
 				4FB3FC41355EC1E9519EF9E7 /* MiniSkydiveIOSTests.xctest */,
+				96E0C837AE1ED5FB3E2F8D62 /* MiniSkydiveWidgets.appex */,
 			);
 			name = Products;
+			sourceTree = "<group>";
+		};
+		A6E3834FECC2005C16B3A982 /* Shared */ = {
+			isa = PBXGroup;
+			children = (
+				2B4BA061959B38F59F7A9B63 /* LiveActivity */,
+			);
+			path = Shared;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -92,10 +149,12 @@
 			buildPhases = (
 				9798891AE7C34BD44CB6AB5E /* Sources */,
 				E98D23D9962E4A832A4F32B1 /* Resources */,
+				BEF8901E5CDBC24520637BA3 /* Embed Foundation Extensions */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				F545424DAFA18CF5FBDD6BD2 /* PBXTargetDependency */,
 			);
 			fileSystemSynchronizedGroups = (
 				7ACD1D13CC95A91915851DBB /* MiniSkydiveIOS */,
@@ -106,6 +165,27 @@
 			productName = MiniSkydiveIOS;
 			productReference = 1E822EF1B9B190FE62D42115 /* MiniSkydiveIOS.app */;
 			productType = "com.apple.product-type.application";
+		};
+		D59F59ACF036C3B87DF2BF20 /* MiniSkydiveWidgets */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 489C193CCA6A9A8977AA70AD /* Build configuration list for PBXNativeTarget "MiniSkydiveWidgets" */;
+			buildPhases = (
+				3D0A8DB1FD278FF23092B826 /* Sources */,
+				84F091831EE2BEDC38F2E545 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			fileSystemSynchronizedGroups = (
+				3F2CCD50B315AC3E64EE0702 /* MiniSkydiveWidgets */,
+			);
+			name = MiniSkydiveWidgets;
+			packageProductDependencies = (
+			);
+			productName = MiniSkydiveWidgets;
+			productReference = 96E0C837AE1ED5FB3E2F8D62 /* MiniSkydiveWidgets.appex */;
+			productType = "com.apple.product-type.app-extension";
 		};
 /* End PBXNativeTarget section */
 
@@ -121,6 +201,10 @@
 						ProvisioningStyle = Manual;
 					};
 					3C21CFE32677E6B0A6FA4730 = {
+						DevelopmentTeam = "";
+						ProvisioningStyle = Manual;
+					};
+					D59F59ACF036C3B87DF2BF20 = {
 						DevelopmentTeam = "";
 						ProvisioningStyle = Manual;
 					};
@@ -141,6 +225,7 @@
 			projectRoot = "";
 			targets = (
 				3C21CFE32677E6B0A6FA4730 /* MiniSkydiveIOS */,
+				D59F59ACF036C3B87DF2BF20 /* MiniSkydiveWidgets */,
 				2C727E508A58BC31E9656E71 /* MiniSkydiveIOSTests */,
 			);
 		};
@@ -148,6 +233,13 @@
 
 /* Begin PBXResourcesBuildPhase section */
 		2F6452493D1B17FE73017863 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		84F091831EE2BEDC38F2E545 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -164,6 +256,14 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
+		3D0A8DB1FD278FF23092B826 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				61A883BD84712AD13F0C9D8B /* TaskActivityAttributes.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		3DF97B5EE1C46CC84076BDD5 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -175,6 +275,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				FA5F47F5842875B5A1E96EAC /* TaskActivityAttributes.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -185,6 +286,11 @@
 			isa = PBXTargetDependency;
 			target = 3C21CFE32677E6B0A6FA4730 /* MiniSkydiveIOS */;
 			targetProxy = 2BF1EFC3CC180EA648494356 /* PBXContainerItemProxy */;
+		};
+		F545424DAFA18CF5FBDD6BD2 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = D59F59ACF036C3B87DF2BF20 /* MiniSkydiveWidgets */;
+			targetProxy = B05958054F89B19942D4180D /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -293,6 +399,62 @@
 				TEST_HOST = "$(BUILT_PRODUCTS_DIR)/MiniSkydiveIOS.app/$(BUNDLE_EXECUTABLE_FOLDER_PATH)/MiniSkydiveIOS";
 			};
 			name = Debug;
+		};
+		53D447CBA683C3AF7DFF93C4 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Config/WidgetsInfo.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.4;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = ai.miniskydive.ios.widgets;
+				PRODUCT_NAME = MiniSkydiveWidgets;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Debug;
+		};
+		629B4F0E61A8F77018A4979C /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_IDENTITY = "-";
+				CODE_SIGN_STYLE = Manual;
+				CURRENT_PROJECT_VERSION = 1;
+				DEVELOPMENT_TEAM = "";
+				ENABLE_USER_SCRIPT_SANDBOXING = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Config/WidgetsInfo.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.4;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = ai.miniskydive.ios.widgets;
+				PRODUCT_NAME = MiniSkydiveWidgets;
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SWIFT_EMIT_LOC_STRINGS = NO;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = 1;
+			};
+			name = Release;
 		};
 		8F66BC7A5DD2DDDB183202EC /* Release */ = {
 			isa = XCBuildConfiguration;
@@ -409,6 +571,15 @@
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
+		489C193CCA6A9A8977AA70AD /* Build configuration list for PBXNativeTarget "MiniSkydiveWidgets" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				53D447CBA683C3AF7DFF93C4 /* Debug */,
+				629B4F0E61A8F77018A4979C /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
 		64D00870A182A5946D9E9799 /* Build configuration list for PBXNativeTarget "MiniSkydiveIOS" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (

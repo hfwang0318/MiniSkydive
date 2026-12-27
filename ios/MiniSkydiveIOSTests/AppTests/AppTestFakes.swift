@@ -418,11 +418,16 @@ final class FakeASRService: ASRService, @unchecked Sendable {
 @MainActor
 final class FakeLiveSpeechRecognizer: LiveSpeechRecognizing {
     private(set) var isListening: Bool = false
+    private(set) var isSuspended: Bool = false
     var startError: Error?
     var startGate: AsyncGate?
     private(set) var startCallCount = 0
     private(set) var finishCallCount = 0
     private(set) var cancelCallCount = 0
+    private(set) var suspendCallCount = 0
+    private(set) var resumeCallCount = 0
+    /// `resume()` 的返回值：置为 false 模拟音频会话在任务期间失效（如被来电打断）。
+    var resumeResult: Bool = true
     private(set) var lastLanguage: String?
     private var onEvent: (@MainActor (LiveSpeechEvent) -> Void)?
 
@@ -435,6 +440,7 @@ final class FakeLiveSpeechRecognizer: LiveSpeechRecognizing {
         if let startError { throw startError }
         self.onEvent = onEvent
         isListening = true
+        isSuspended = false
     }
 
     func finish() {
@@ -444,12 +450,63 @@ final class FakeLiveSpeechRecognizer: LiveSpeechRecognizing {
     func cancel() {
         cancelCallCount += 1
         isListening = false
+        isSuspended = false
         onEvent = nil
+    }
+
+    func suspend() {
+        suspendCallCount += 1
+        isListening = false
+        isSuspended = true
+    }
+
+    @discardableResult
+    func resume() -> Bool {
+        resumeCallCount += 1
+        guard isSuspended, resumeResult else { return false }
+        isSuspended = false
+        isListening = true
+        return true
     }
 
     /// 测试驱动：模拟识别器回调事件。
     func emit(_ event: LiveSpeechEvent) {
         onEvent?(event)
+    }
+}
+
+// MARK: - 假灵动岛 / 锁屏实时状态控制器
+
+/// 记录 AppModel 对 Live Activity 的启停与每次状态更新，便于断言阶段映射与前台/后台生命周期。
+@MainActor
+final class FakeLiveActivityController: LiveActivityControlling {
+    private(set) var isActive = false
+    private(set) var startStatuses: [LiveActivityStatus] = []
+    private(set) var updateStatuses: [LiveActivityStatus] = []
+    private(set) var endCallCount = 0
+
+    /// 所有出现过的状态（按时间顺序：首次启动 + 后续更新）。
+    var allStatuses: [LiveActivityStatus] { startStatuses + updateStatuses }
+    var lastStatus: LiveActivityStatus? { updateStatuses.last ?? startStatuses.last }
+
+    func start(status: LiveActivityStatus) {
+        if isActive {
+            // 与真实实现一致：已有活动时 start 等价于原地更新。
+            updateStatuses.append(status)
+            return
+        }
+        isActive = true
+        startStatuses.append(status)
+    }
+
+    func update(status: LiveActivityStatus) {
+        guard isActive else { return }
+        updateStatuses.append(status)
+    }
+
+    func end() {
+        isActive = false
+        endCallCount += 1
     }
 }
 
@@ -551,6 +608,7 @@ struct AppTestHarness {
     let asr: FakeASRService
     let liveSpeech: FakeLiveSpeechRecognizer
     let voiceRecorder: FakeVoiceRecorder
+    let liveActivity: FakeLiveActivityController
     let driver: FakeAudioDriver
     let keeper: SilentAudioKeeper
     let container: AppContainer
@@ -563,12 +621,14 @@ struct AppTestHarness {
          asr: FakeASRService = FakeASRService(),
          liveSpeech: FakeLiveSpeechRecognizer? = nil,
          voiceRecorder: FakeVoiceRecorder? = nil,
+         liveActivity: FakeLiveActivityController? = nil,
          driver: FakeAudioDriver = FakeAudioDriver(),
          keeperRetryDelays: [TimeInterval] = []) {
         let store = InMemorySettingsStore(settings: settings)
         let client = FakeICTRLClient()
         let liveSpeech = liveSpeech ?? FakeLiveSpeechRecognizer()
         let voiceRecorder = voiceRecorder ?? FakeVoiceRecorder()
+        let liveActivity = liveActivity ?? FakeLiveActivityController()
         let source = screenshotSource ?? FakeScreenshotSource()
         let keeper = SilentAudioKeeper(factory: { driver }, retryDelays: keeperRetryDelays)
         let container = AppContainer(
@@ -578,6 +638,7 @@ struct AppTestHarness {
             asr: asr,
             liveSpeech: liveSpeech,
             audioKeeper: keeper,
+            liveActivity: liveActivity,
             voiceRecorder: voiceRecorder,
             screenshotSource: source,
             executor: executor,
@@ -592,6 +653,7 @@ struct AppTestHarness {
         self.asr = asr
         self.liveSpeech = liveSpeech
         self.voiceRecorder = voiceRecorder
+        self.liveActivity = liveActivity
         self.driver = driver
         self.keeper = keeper
         self.container = container
