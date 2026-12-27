@@ -20,6 +20,9 @@ runs/
 .env
 .env.local
 
+# Local Claude Code instructions
+CLAUDE.md
+
 # Release archives & Android binary build caches
 dist/
 *.zip
