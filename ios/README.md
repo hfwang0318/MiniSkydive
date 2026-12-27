@@ -293,7 +293,7 @@ ios/
   - 灵动岛更多交互按钮（如确认/取消）：沿用 `StopTaskLiveActivityIntent` + `Shared/LiveActivity` 信号桥模式新增 `LiveActivityIntent` 即可（在 App 进程内执行，不切前台）；当前已提供「停止任务」。
   - `screen_text` / `page_source` 辅助观察：iCTRL 已提供 OCR 文本与无障碍树 RPC，可在 `ScreenshotSource` 旁新增观察协议，把结构化屏幕文本并入提示词或在找不到坐标时兜底。
   - 多机 / 远程访问：当前仅支持本机回环 `127.0.0.1:8200`，`plain:true` 配对也仅回环可用；远程访问开关在 iCTRL 侧默认关闭，如未来支持需改用 X25519 `pub` 配对并注意网络安全。
-  - 语音球视觉扩展：当前用 SwiftUI `Canvas` 完成渐变/光斑/形变/波纹；如需更强的流体折射或噪声流动，可在 `VoiceOrbView` 内引入 Metal Shader（`.colorEffect` / `.layerEffect`），保持现有 `VoiceOrbPalette` 与 `speechLevel` 驱动接口即可，不影响 `VoiceOrbPresentation` 与测试。
+  - 语音球视觉扩展：当前已用 `VoiceOrbMetalView` 的运行时编译 MSL + `MTKView` 绘制液态渐变、光斑、形变与声波（无 Metal 时回退 SwiftUI `FallbackVoiceOrbView`）；如需更强的流体折射，可在现有片元着色器上追加多通道/离屏模糊，保持现有 `VoiceOrbPalette` 与 `speechLevel` 驱动接口即可，不影响 `VoiceOrbPresentation` 与测试。
 
 ## 5. 构建与测试
 
@@ -481,19 +481,19 @@ xcodebuild -project ios/MiniSkydiveIOS.xcodeproj -scheme MiniSkydiveIOS \
 
 **未验证（截至 2026-12-27，如实列出）**：
 
-0. **本轮 UI 优化与交互变更的真机覆盖范围**：已真机验证新主页/侧边栏/历史详情页渲染、持续语音监听、点语音球停止语音并停止 iCTRL、语音开启后台灵动岛「聆听 → 完成 → 聆听」、语音关闭无任务后台不显示灵动岛；连续开关语音自动停止/拉起 iCTRL 在上一轮由用户手动验证通过，本轮新构建因停止后无法自动点击未复测自动拉起一步（详见本节开头 rebase 后真机冒烟记录）；**尚未真机复验**：新版 Metal 天蓝语音球随真实麦克风音量的形变/脉动强度与中心波形响应、灵动岛聆听动态语音波形（受系统刷新限流，只做 4 档低频反馈）、侧边栏新「历史」首位 tab 与水平方向锁定手势（仅单测/静态验证）、任务运行中语音关闭时灵动岛仍显示、未安装/超时/DDI 引导文案在真机上的实际表现、iOS 17.4–18 回退玻璃与语音球表现、云端 ASR 路径。
+0. **本轮 UI 优化与交互变更的真机覆盖范围**：已真机验证新主页/侧边栏/历史详情页渲染、持续语音监听、点语音球停止语音并停止 iCTRL、语音开启后台灵动岛「聆听 → 完成 → 聆听」、语音关闭无任务后台不显示灵动岛；连续开关语音自动停止/拉起 iCTRL 在上一轮由用户手动验证通过；**2026-12-27 用户再次反馈「开始语音后无法直接拉起 iCTRL」**，排查为 `xcodebuild test-without-building` 重装了 `xctestrun` 指向的未注册 `ictrl://` scheme 的 runner，覆盖了手机端已修补版本；已修复本机 `start-ictrl-runner.sh`（每次启动前自检产物、缺 scheme 则补全并重签）、重装修补后的 runner，并经 `ictrl://start?callback=miniskydive://ictrl` 拉起 runner 且回调打开 App（服务进程存活）验证，完整「点语音球自动拉起」待用户点按复测；**尚未真机复验**：新版 Metal 天蓝语音球随真实麦克风音量的形变/脉动强度与中心波形响应、灵动岛聆听动态语音波形（受系统刷新限流，只做 4 档低频反馈）、侧边栏新「历史」首位 tab 与水平方向锁定手势（仅单测/静态验证）、任务运行中语音关闭时灵动岛仍显示、未安装/超时/DDI 引导文案在真机上的实际表现、iOS 17.4–18 回退玻璃与语音球表现、云端 ASR 路径。
 1. **SideStore 侧载与免 Mac 重挂 DDI 未验证**：真机 runner 走的是 Xcode `build-for-testing` / `test-without-building` + USB 路线（已跑通）；SideStore 免费签名（含 `.xctest` 相关开放 issue #16/#19）、StikDebug + Clash Mi `loopback.yaml` 在手机内重挂 DDI、LocalDevVPN 路线均未安装/验证。
 2. **后台保活长时间稳定性未验证**：`SilentAudioKeeper` 的状态机与恢复逻辑有单元测试、模拟器上真引擎可启动不崩溃，但锁屏/低电量模式/内存压力/长时间后台（数十分钟至数小时）下能否持续保活未在真机验证；被系统挂起或终止属于预期风险。
 3. **灵动岛 / 锁屏实时状态未覆盖项**：此前真机已验证（旧版界面/旧条件）灵动岛紧凑态（主屏 / 系统设置 App 前台）、展开态、聆听/思考/执行/完成/停止阶段切换、展开态「停止任务」按钮、任务执行中语音新指令（barge-in）切换任务与回到 App 后移除；**本轮新增的展示条件（语音关闭且无任务不显示、任务运行中无论语音开关均显示、终态后结束活动）未在真机复验**；**锁屏横幅样式与最小态（多活动并存时）未在真机截图确认**（锁屏截图在 iCTRL 下为黑屏），iOS 17.4–18 的表现、用户首次「允许实时活动」弹窗、后台待命超过 8 小时被系统自动清理后的表现未逐一实测。
 4. **iOS 自带语音识别细节未完全验证**：此前真机已验证实时持续监听（中间结果实时刷新、约 1.5 s 静音断句收尾、自动续听、多句追加）、App 退到后台（主屏幕）与锁屏状态下继续识别、识别到一句后自动开始任务并跑通（用 Mac 朗读语音测试，识别文本存在误识别）；并在后台串联跑通两轮（“打开设置”与“打开微信”）；**任务执行中语音打断当前任务（barge-in）已验证一次**（后台执行“等待20秒”时说“打开备忘录”，旧任务被中止并改为打开备忘录）；关闭「识别到后立即开始任务」时只累积显示识别文本（不再有输入框/发送入口）、以及任务中环境音误识别触发 barge-in 的行为仅有单测；系统打断（来电/耳机插拔/识别失败）导致语音被动关闭并尝试停止 iCTRL 的路径仅有单测；是否走设备端（`supportsOnDeviceRecognition`）未从日志确认，设备端不支持语言回退 Apple 服务器的路径、新设备首次授权弹窗、通话/Siri 打断与耳机插拔后的自动恢复、以及 iOS 17.4–18 上的表现未逐一实测。
 5. **旧系统回退玻璃材质未实测**：iOS 17.4–18.x 的 `.ultraThinMaterial` 回退路径仅经过编译期与代码路径校验；模拟器/真机运行时为 iOS 27.x，实际走的是 iOS 26+ 原生 `glassEffect`。
 6. **真机已跑通范围**：配对、截图、动作执行、慢校验与一条真实任务（“Open the Settings app”，模型 `deepseek-flash`）已跑通；锁屏/解锁、多轮复杂任务、中文键盘输入等场景仅做了部分覆盖；语音识别后自动开始任务与灵动岛状态联动已真机跑通一条（后台说“打开设置”→灵动岛 聆听/思考/执行/完成 → 打开设置）。
-7. **语音球 Metal Shader 未采用**：按参考要点「必要时使用 Metal Shader」，当前 Canvas 实现已覆盖液态渐变、光影、有机形变与波纹，未引入 Shader（无额外着色器资源）；如需更强的流体折射效果可按 4 节扩展点后续接入。
+7. **语音球 Metal 着色器采用运行时编译**：`VoiceOrbMetalView.swift` 内嵌 MSL 源码并用 `MTLDevice.makeLibrary(source:)` 运行时编译（因 Xcode 27.2 缺少 Metal Toolchain，工程不保留 `.metal` 构建文件）；无 Metal 设备或编译失败时自动回退 `FallbackVoiceOrbView`。真机待命态已确认渲染正常，真机聆听态音量形变待复测。
 
 **已知限制**：
 
 - **真机 iCTRL 自动化运行环境限制（2026-12-27 真机实测）**：
-  - **runner 必须注册 `ictrl://` URL scheme**：App 的自动拉起通过 `UIApplication.open("ictrl://start?callback=miniskydive://ictrl")` 触发，iOS 只解析已注册的 scheme。iCTRL 的 `Makefile` 会在构建后往 `iCTRLUITests-Runner.app/Info.plist` 写入 `CFBundleURLTypes`（`ictrl`）与 `NSBonjourServices`（`_ictrl._tcp`）并用同一证书重签；若直接用 `xcodebuild build-for-testing`（未跑该步骤），runner 虽能被 `xcodebuild test-without-building` / `devicectl --payload-url` 直接拉起并 Serve，但 App 内停止语音后再点语音球会因 scheme 未注册而失败（提示未安装 iCTRL 或无法打开 `ictrl://`），或 `canOpenURL` 返回 false。排查：确认已安装 runner 的 `Info.plist` 含 `CFBundleURLTypes → ictrl`，缺则补上并重签安装（见第 9 节）。
+  - **runner 必须注册 `ictrl://` URL scheme**：App 的自动拉起通过 `UIApplication.open("ictrl://start?callback=miniskydive://ictrl")` 触发，iOS 只解析已注册的 scheme。iCTRL 的 `Makefile` 会在构建后往 `iCTRLUITests-Runner.app/Info.plist` 写入 `CFBundleURLTypes`（`ictrl`）与 `NSBonjourServices`（`_ictrl._tcp`）并用同一证书重签；若直接用 `xcodebuild build-for-testing`（未跑该步骤），runner 虽能被 `xcodebuild test-without-building` / `devicectl --payload-url` 直接拉起并 Serve，但 App 内停止语音后再点语音球会因 scheme 未注册而失败（提示未安装 iCTRL 或无法打开 `ictrl://`），或 `canOpenURL` 返回 false。**且 `xcodebuild test-without-building` 每次启动都会把 `xctestrun` 指向的 `iCTRLUITests-Runner.app` 原样重装到手机**：若该构建产物没有 scheme，就会把手机上已修补的 runner 覆盖回未注册版本，表现为「之前能自动拉起、某次重启 runner 后又拉不起来」。因此启动脚本必须在拉起前检查并补齐产物 `Info.plist` + 重签（2026-12-27 本机已修复 `~/Library/Application Support/Skydive-iOS-Device/start-ictrl-runner.sh` 自动完成该步骤），或直接对已修补产物重装。排查：确认已安装/产物 runner 的 `Info.plist` 含 `CFBundleURLTypes → ictrl`，缺则补上并重签安装（见第 9 节）。
   - **DDI 挂载依赖 Mac，手机重启后失效**：当前真机的开发者磁盘镜像（DDI）通过 Mac 端 Xcode 测试会话挂载；挂载后在手机不重启期间持续有效，**拔掉 USB / 断开 Mac 后 App 与 runner 仍可在手机本机 `127.0.0.1:8200` 独立工作**，连续开/停语音可正常自动管理 iCTRL。但**手机重启后 DDI 卸载**，runner 无法启动；需重新连接 Mac 挂载（Xcode 重建测试会话，或 `uvx --python 3.12 pymobiledevice3 mounter auto-mount --udid <UDID> --userspace`）后再点语音球。Mac 上的 `iproxy 18200 8200` 仅用于 Mac 侧调试脚本，App 不依赖它。
   - **免 Mac 重挂 DDI 的额外条件**：需在手机装 iCTRL 伴侣 App（已安装并授权本地网络）+ 导入配对文件 + 下载 DDI 镜像 + 本地回环 VPN。**LocalDevVPN 已从 App Store 下架**；**StikDebug 不在 App Store**，需侧载 IPA（如 GitHub `StikDebug/StikDebug` release 3.4.0），且依赖 **Clash Mi**（App Store 可下）配合 `loopback.yaml` 的 `tun.loopback-address: 10.7.0.1`；**Shadowrocket 不具备 `loopback-address` 本地回环映射能力，不适用**。本次真机未安装/验证该免 Mac 方案；重启后仍需 Mac 重挂 DDI。
   - **免费 Apple Development 证书 7 天有效期**：当前签名有效期至 2027-01-03（Team `88D7XD6CNF`），过期后 App、iCTRL runner、iCTRL 伴侣 App 均需重新签名安装；重建 runner 后必须重新确认/补上 `ictrl://` URL scheme 并重签。
@@ -539,7 +539,20 @@ xcodebuild -project ios/MiniSkydiveIOS.xcodeproj -scheme MiniSkydiveIOS \
 - **模拟器卡在 `testmanagerd`**：先 `xcrun simctl shutdown MiniSkydive-iPhone17` 再 `xcrun simctl boot MiniSkydive-iPhone17`，或新建一个干净模拟器（见第 5 节）。
 - **并发构建**：多个 `xcodebuild` 并发会争抢模拟器与 CPU，建议串行并为每次任务使用独立的 `-derivedDataPath`。
 - **真机自动拉起失败排查（`ictrl://start`）**：
-  1. 检查已安装/构建产物 runner 的 `Info.plist` 是否含 `CFBundleURLTypes → ictrl`：`plutil -p …/iCTRLUITests-Runner.app/Info.plist | grep -A6 CFBundleURLTypes`。若缺失，按 iCTRL `Makefile` 的「Registering ictrl:// URL scheme」步骤补 `CFBundleURLTypes`（`ictrl`）与 `NSBonjourServices`（`_ictrl._tcp`），用 `codesign --force --sign <Apple Development SHA> --preserve-metadata=entitlements` 重签 `PlugIns/iCTRLUITests.xctest` 与 `Runner.app`，再 `xcrun devicectl device install app` 安装。
+  1. 检查已安装/**xcodebuild 将要重装的构建产物** runner 的 `Info.plist` 是否含 `CFBundleURLTypes → ictrl`：`plutil -p …/iCTRLUITests-Runner.app/Info.plist | grep -A6 CFBundleURLTypes`（`xcodebuild test-without-building` 会用 `xctestrun` 的 `TestHostPath` 原样覆盖安装手机上 runner）。若缺失，按 iCTRL `Makefile` 的「Registering ictrl:// URL scheme」步骤补 `CFBundleURLTypes`（`ictrl`）与 `NSBonjourServices`（`_ictrl._tcp`），再重签并安装：
+     ```bash
+     APP=…/iCTRLUITests-Runner.app
+     /usr/libexec/PlistBuddy -c "Add :CFBundleURLTypes array" -c "Add :CFBundleURLTypes:0 dict" \
+       -c "Add :CFBundleURLTypes:0:CFBundleURLName string com.openminis.ictrl" \
+       -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes array" -c "Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string ictrl" \
+       -c "Add :NSBonjourServices array" -c "Add :NSBonjourServices:0 string _ictrl._tcp" "$APP/Info.plist"
+     codesign -d --entitlements :- "$APP" > /tmp/runner-ent.plist 2>/dev/null
+     codesign --force --sign <Apple Development SHA> --entitlements /tmp/runner-ent.plist \
+       --preserve-metadata=identifier,flags,runtime "$APP"
+     codesign --verify --deep --strict "$APP"
+     xcrun devicectl device install app --device <UDID> "$APP"
+     ```
+     （若 `CFBundleURLTypes`/`NSBonjourServices` 已存在先 `Delete` 再 `Add`；`--preserve-metadata` 不接受 `teamIdentifier`。本机 `~/Library/Application Support/Skydive-iOS-Device/start-ictrl-runner.sh` 已内置该检查与重签。）
   2. 检查 DDI 是否挂载：`uvx --python 3.12 pymobiledevice3 mounter list --udid <UDID> --userspace`；手机重启后 DDI 会丢失，可运行 `uvx --python 3.12 pymobiledevice3 mounter auto-mount --udid <UDID> --userspace` 或重连 Mac/Xcode 挂载。挂载后断开 USB/Mac 不影响手机内 `127.0.0.1:8200` 与 `ictrl://start`。
   3. 真机无 iCTRL 连接时可用 `xcrun devicectl device capture screenshot --device <UDID> --destination /tmp/x.png` 截屏，用 `xcrun devicectl device info processes --device <UDID>` 看进程，用 `curl /whoami`（配 `iproxy 18200 8200`）判断服务是否在线。
   4. 停止语音后立即重开若偶发失败，等约 1 秒再点（`stop_server` 异步停止约需 1 秒）。
