@@ -318,10 +318,7 @@ struct FloatingCompanionView: View {
         .padding(.horizontal, LiquidGlassDesign.Spacing.md)
         .padding(.vertical, LiquidGlassDesign.Spacing.sm)
         .frame(width: barWidth)
-        .liquidGlassSurface(
-            cornerRadius: LiquidGlassDesign.Radius.card,
-            stroke: LiquidGlassStroke(MSDesign.amber.opacity(0.65), width: 1.4)
-        )
+        .liquidGlassSurface(cornerRadius: LiquidGlassDesign.Radius.card)
     }
 
     private var permissionWarningStrip: some View {
@@ -401,10 +398,7 @@ struct FloatingCompanionView: View {
         .padding(.horizontal, LiquidGlassDesign.Spacing.md)
         .padding(.vertical, LiquidGlassDesign.Spacing.sm)
         .frame(width: barWidth)
-        .liquidGlassSurface(
-            cornerRadius: LiquidGlassDesign.Radius.card,
-            stroke: LiquidGlassStroke(MSDesign.amber.opacity(0.75), width: 1.4)
-        )
+        .liquidGlassSurface(cornerRadius: LiquidGlassDesign.Radius.card)
     }
 
     // MARK: - Live Transcript / Assistant Reply Card
@@ -448,10 +442,7 @@ struct FloatingCompanionView: View {
         .padding(.vertical, LiquidGlassDesign.Spacing.md)
         .frame(width: barWidth)
         .fixedSize(horizontal: false, vertical: true)
-        .liquidGlassSurface(
-            cornerRadius: LiquidGlassDesign.Radius.card,
-            stroke: LiquidGlassStroke(accent.opacity(0.72), width: 1.4)
-        )
+        .liquidGlassSurface(cornerRadius: LiquidGlassDesign.Radius.card)
     }
 
     // MARK: - Screen Ink & Captions Drawer
@@ -498,10 +489,7 @@ struct FloatingCompanionView: View {
         .toggleStyle(IndigoSwitchStyle())
         .padding(LiquidGlassDesign.Spacing.md)
         .frame(width: barWidth)
-        .liquidGlassSurface(
-            cornerRadius: LiquidGlassDesign.Radius.card,
-            stroke: LiquidGlassStroke(MSDesign.indigo.opacity(0.58), width: 1.4)
-        )
+        .liquidGlassSurface(cornerRadius: LiquidGlassDesign.Radius.card)
     }
 
     private func inkSwatch(_ name: String) -> some View {
@@ -649,10 +637,7 @@ struct FloatingCompanionView: View {
         }
         .padding(LiquidGlassDesign.Spacing.md)
         .frame(width: barWidth)
-        .liquidGlassSurface(
-            cornerRadius: LiquidGlassDesign.Radius.card,
-            stroke: LiquidGlassStroke(MSDesign.indigo.opacity(0.58), width: 1.4)
-        )
+        .liquidGlassSurface(cornerRadius: LiquidGlassDesign.Radius.card)
     }
 
     // MARK: - Activity & Recent Runs Drawer
@@ -738,10 +723,7 @@ struct FloatingCompanionView: View {
         }
         .padding(LiquidGlassDesign.Spacing.md)
         .frame(width: barWidth)
-        .liquidGlassSurface(
-            cornerRadius: LiquidGlassDesign.Radius.card,
-            stroke: LiquidGlassStroke(MSDesign.indigo.opacity(0.58), width: 1.4)
-        )
+        .liquidGlassSurface(cornerRadius: LiquidGlassDesign.Radius.card)
     }
 
     private func relativeAge(_ date: Date) -> String {
