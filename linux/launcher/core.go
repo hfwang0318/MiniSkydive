@@ -3,6 +3,7 @@ package linuxlauncher
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -64,11 +65,31 @@ func ReadLogTail(logPath string, maxBytes int) string {
 	if maxBytes <= 0 {
 		maxBytes = 600
 	}
-	data, err := os.ReadFile(logPath)
-	if err != nil || len(data) == 0 {
+	f, err := os.Open(logPath)
+	if err != nil {
 		return ""
 	}
-	trimmed := bytes.TrimSpace(data)
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+		return ""
+	}
+	return readLogTail(f, info.Size(), maxBytes)
+}
+
+func readLogTail(r io.ReaderAt, size int64, maxBytes int) string {
+	// Allow for trailing whitespace and the line boundary before the tail,
+	// without scanning arbitrarily far back through a large log.
+	const lookback = 4096
+	tailStart := max(int64(0), size-int64(maxBytes))
+	offset := max(int64(0), tailStart-lookback)
+	data := make([]byte, size-offset)
+	n, err := r.ReadAt(data, offset)
+	// The log may have been truncated since Stat.
+	if err != nil && err != io.EOF {
+		return ""
+	}
+	trimmed := bytes.TrimSpace(data[:n])
 	if len(trimmed) > maxBytes {
 		sub := trimmed[len(trimmed)-maxBytes:]
 		if idx := bytes.IndexByte(sub, '\n'); idx >= 0 && idx+1 < len(sub) {

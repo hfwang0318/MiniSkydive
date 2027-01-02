@@ -2,8 +2,7 @@ import AppKit
 import Carbon.HIToolbox
 import Foundation
 
-/// Clean-room global Carbon shortcut manager (`⌃Space`, `⌥Space`, `⌥D`)
-/// plus physical `Esc` / `Esc×2` safety stop detector.
+/// Global Carbon shortcuts and physical Esc / double-Esc safety controls.
 public final class GlobalHotkeyMonitor {
     public var onToggleVoiceMute: (() -> Void)?
     public var onToggleFloatingBar: (() -> Void)?
@@ -14,13 +13,10 @@ public final class GlobalHotkeyMonitor {
     private var hotKeyRefs: [EventHotKeyRef] = []
     private var keyMonitors: [Any] = []
     private var lastEscapeTime: TimeInterval = 0
+    private var shortcuts: [GlobalHotkeyAction: GlobalShortcut] = [:]
+    private var isRecording = false
 
     private static let signature: OSType = 0x4D53_4B59 // 'MSKY'
-    private enum HotkeyID: UInt32 {
-        case toggleVoice = 1
-        case toggleBar = 2
-        case toggleDraw = 3
-    }
 
     public init() {}
 
@@ -28,16 +24,16 @@ public final class GlobalHotkeyMonitor {
         stop()
     }
 
-    public func start() {
-        registerCarbonHotkeys()
+    public func start(shortcuts: [GlobalHotkeyAction: GlobalShortcut] = [:]) {
+        stop()
+        self.shortcuts = shortcuts
+        installCarbonHandler()
+        if eventHandlerRef != nil { _ = registerShortcuts(shortcuts) }
         installEscapeMonitors()
     }
 
     public func stop() {
-        for ref in hotKeyRefs {
-            UnregisterEventHotKey(ref)
-        }
-        hotKeyRefs.removeAll()
+        unregisterShortcuts()
         if let handler = eventHandlerRef {
             RemoveEventHandler(handler)
             eventHandlerRef = nil
@@ -46,9 +42,41 @@ public final class GlobalHotkeyMonitor {
             NSEvent.removeMonitor(mon)
         }
         keyMonitors.removeAll()
+        isRecording = false
+        lastEscapeTime = 0
     }
 
-    private func registerCarbonHotkeys() {
+    public func beginRecording() {
+        isRecording = true
+        unregisterShortcuts()
+    }
+
+    /// Rebind immediately. Restore the previous bindings if a changed shortcut is unavailable.
+    public func applyShortcuts(_ updated: [GlobalHotkeyAction: GlobalShortcut]) -> Bool {
+        isRecording = false
+        guard eventHandlerRef != nil else { return false }
+        unregisterShortcuts()
+        let failed = registerShortcuts(updated)
+        let changed = failed.contains { action in
+            let old = shortcuts[action] ?? action.defaultShortcut
+            let new = updated[action] ?? action.defaultShortcut
+            return !old.matches(new)
+        }
+        if changed {
+            unregisterShortcuts()
+            _ = registerShortcuts(shortcuts)
+            return false
+        }
+        shortcuts = updated
+        return true
+    }
+
+    private func unregisterShortcuts() {
+        for ref in hotKeyRefs { UnregisterEventHotKey(ref) }
+        hotKeyRefs.removeAll()
+    }
+
+    private func installCarbonHandler() {
         var eventSpec = EventTypeSpec(
             eventClass: OSType(kEventClassKeyboard),
             eventKind: UInt32(kEventHotKeyPressed)
@@ -69,9 +97,12 @@ public final class GlobalHotkeyMonitor {
                     nil,
                     &hotKeyID
                 )
-                guard err == noErr else { return noErr }
+                guard err == noErr, hotKeyID.signature == GlobalHotkeyMonitor.signature else {
+                    return OSStatus(eventNotHandledErr)
+                }
                 DispatchQueue.main.async {
-                    switch HotkeyID(rawValue: hotKeyID.id) {
+                    guard !monitor.isRecording else { return }
+                    switch GlobalHotkeyAction(rawValue: hotKeyID.id) {
                     case .toggleVoice: monitor.onToggleVoiceMute?()
                     case .toggleBar: monitor.onToggleFloatingBar?()
                     case .toggleDraw: monitor.onToggleDrawMode?()
@@ -85,19 +116,18 @@ public final class GlobalHotkeyMonitor {
             selfPtr,
             &eventHandlerRef
         )
-        guard status == noErr else { return }
-
-        registerOne(id: .toggleVoice, keyCode: UInt32(kVK_Space), modifiers: UInt32(controlKey))
-        registerOne(id: .toggleBar, keyCode: UInt32(kVK_Space), modifiers: UInt32(optionKey))
-        registerOne(id: .toggleDraw, keyCode: UInt32(kVK_ANSI_D), modifiers: UInt32(optionKey))
+        if status != noErr { eventHandlerRef = nil }
     }
 
-    private func registerOne(id: HotkeyID, keyCode: UInt32, modifiers: UInt32) {
-        var ref: EventHotKeyRef?
-        let hkID = EventHotKeyID(signature: Self.signature, id: id.rawValue)
-        if RegisterEventHotKey(keyCode, modifiers, hkID, GetApplicationEventTarget(), 0, &ref) == noErr,
-           let ref {
+    private func registerShortcuts(_ bindings: [GlobalHotkeyAction: GlobalShortcut]) -> [GlobalHotkeyAction] {
+        GlobalHotkeyAction.allCases.filter { action in
+            let shortcut = bindings[action] ?? action.defaultShortcut
+            let id = EventHotKeyID(signature: Self.signature, id: action.rawValue)
+            var ref: EventHotKeyRef?
+            guard RegisterEventHotKey(shortcut.keyCode, shortcut.modifiers, id, GetApplicationEventTarget(), 0, &ref) == noErr,
+                  let ref else { return true }
             hotKeyRefs.append(ref)
+            return false
         }
     }
 
@@ -108,7 +138,7 @@ public final class GlobalHotkeyMonitor {
             keyMonitors.append(global)
         }
         if let local = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { [weak self] ev in
-            self?.handleKeyDown(ev)
+            if let self, !self.isRecording { self.handleKeyDown(ev) }
             return ev
         }) {
             keyMonitors.append(local)

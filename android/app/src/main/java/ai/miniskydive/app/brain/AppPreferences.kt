@@ -11,6 +11,7 @@ data class AgentSettings(
     val asrEndpoint: String = "https://api.siliconflow.cn/v1/audio/transcriptions",
     val asrModel: String = "FunAudioLLM/SenseVoiceSmall",
     val asrApiKey: String = "",
+    val ttsEnabled: Boolean = true,
     val earlyActionOnPartial: Boolean = true,
     val maxSteps: Int = 24,
 )
@@ -30,6 +31,7 @@ class AppPreferences(context: Context) {
         ),
         asrModel = sanitizeAsciiField(prefs.getString("asr_model", "FunAudioLLM/SenseVoiceSmall") ?: "FunAudioLLM/SenseVoiceSmall"),
         asrApiKey = sanitizeAsciiField(prefs.getString("asr_api_key", "") ?: ""),
+        ttsEnabled = prefs.getBoolean("tts_enabled", true),
         earlyActionOnPartial = prefs.getBoolean("early_action_on_partial", true),
         maxSteps = prefs.getInt("max_steps", 24),
     )
@@ -43,6 +45,7 @@ class AppPreferences(context: Context) {
             .putString("asr_endpoint", sanitizeAsciiField(s.asrEndpoint))
             .putString("asr_model", sanitizeAsciiField(s.asrModel))
             .putString("asr_api_key", sanitizeAsciiField(s.asrApiKey))
+            .putBoolean("tts_enabled", s.ttsEnabled)
             .putBoolean("early_action_on_partial", s.earlyActionOnPartial)
             .putInt("max_steps", s.maxSteps.coerceIn(2, 48))
             .apply()

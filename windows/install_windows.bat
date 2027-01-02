@@ -8,10 +8,20 @@ if errorlevel 1 (
     echo [ERROR] Python 3.11+ not found in PATH. Install Python 3.11 or 3.12 from python.org ^(check "Add Python to PATH"^).
     exit /b 1
 )
+python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)" >nul 2>nul
+if errorlevel 1 (
+    echo [ERROR] Python 3.11+ is required, but "python" is older or is the Microsoft Store stub.
+    echo         Install Python 3.11 or 3.12 from python.org ^(check "Add Python to PATH"^) and run this script again.
+    exit /b 1
+)
 
 if not exist ".venv\Scripts\python.exe" (
     echo [..] Creating virtual environment .venv...
     python -m venv .venv
+    if not exist ".venv\Scripts\python.exe" (
+        echo [ERROR] Failed to create .venv. Delete any broken .venv folder and run this script again.
+        exit /b 1
+    )
 )
 
 echo [..] Installing MiniSkydive brain + local SenseVoice ASR + Windows companion dependencies...

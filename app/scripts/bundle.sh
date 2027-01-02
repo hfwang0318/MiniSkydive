@@ -75,6 +75,8 @@ rm -rf "$APP" "$OUT/Skydive-Agent.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN/MiniSkydiveApp" "$APP/Contents/MacOS/MiniSkydive"
 cp "Resources/MiniSkydive-Info.plist" "$APP/Contents/Info.plist"
+# Both SwiftPM and swiftc builds resolve UI strings in the main app bundle.
+cp -R Resources/*.lproj "$APP/Contents/Resources/"
 if [ ! -f "Resources/AppIcon.icns" ] && [ -x "$ROOT/.venv/bin/python" ]; then
   "$ROOT/.venv/bin/python" "scripts/make_icon.py"
 fi

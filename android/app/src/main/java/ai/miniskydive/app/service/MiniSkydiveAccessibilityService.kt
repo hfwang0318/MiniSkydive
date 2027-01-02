@@ -74,8 +74,8 @@ class MiniSkydiveAccessibilityService : AccessibilityService() {
 
     suspend fun captureScreenSnapshot(maxEdge: Int = 1280, jpegQuality: Int = 62): ScreenSnapshot? {
         overlayVisibilityHook?.invoke(false)
-        delay(28L)
         val rawBitmap = try {
+            delay(28L)
             withTimeoutOrNull(2500L) {
                 val deferred = CompletableDeferred<Bitmap?>()
                 takeScreenshot(

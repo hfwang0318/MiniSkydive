@@ -200,13 +200,13 @@ def test_issue16_windows_live_state_sync_mic_close_and_muted_reconnect(tmp_path,
         owns_backend=False,
     )
     assert win_client.live_on is True
-    assert win_client.mic_btn.get() == "🎙 Mic ON"
+    assert win_client.mic_btn.get() == "● Mic ON"
 
     # Server double-Esc emits `live.state(on=False)` -> Windows UI & state sync immediately
     win_client.ui_queue.put(("live_state", {"on": False, "status_hint": "Paused"}))
     win_client._ui_tick()
     assert win_client.live_on is False
-    assert win_client.mic_btn.get() == "🔇 Mic OFF"
+    assert win_client.mic_btn.get() == "○ Mic OFF"
     assert win_client.state_lbl.get() == "PAUSED"
 
     # Verify OS RawInputStream closes immediately when `live_on` turns False and reopens when True
@@ -611,4 +611,11 @@ def test_issue71_windows_open_app_avoids_cmd_shell_and_rejects_metacharacters(mo
                 # Remove caret-escaped `^>` before checking for stray redirection `>`
                 cleaned = stripped.replace("^>", "")
                 assert ">" not in cleaned, f"{bat.name}:{lineno} has unescaped '>' in echo: {raw_line!r}"
+
+    # Verify Windows packaging script does not generate .vbs scripts (Issue #109 Huorong heuristic false positive)
+    pkg_script = (repo_root / "windows" / "package_windows.sh").read_text(encoding="utf-8")
+    assert "MiniSkydive.vbs" not in pkg_script
+    assert "Create Desktop Shortcut.vbs" not in pkg_script
+    assert "Create Desktop Shortcut.bat" in pkg_script
+
 

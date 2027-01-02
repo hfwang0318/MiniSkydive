@@ -67,22 +67,43 @@ func TestExtractZipRejectsZipSlip(t *testing.T) {
 }
 
 func TestWaitForHealthPollsUntilReady(t *testing.T) {
-	var hits atomic.Int32
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	var hits, connections atomic.Int32
+	closed := make(chan struct{}, 1)
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		if hits.Add(1) < 3 {
-			w.WriteHeader(http.StatusServiceUnavailable)
+			http.Error(w, "warming up", http.StatusServiceUnavailable)
 			return
 		}
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`{"state":"idle","active_sessions":1}`))
 	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		switch state {
+		case http.StateNew:
+			connections.Add(1)
+		case http.StateClosed:
+			select {
+			case closed <- struct{}{}:
+			default:
+			}
+		}
+	}
+	srv.Start()
 	defer srv.Close()
 
 	if !WaitForHealth(srv.URL+"/health", 2*time.Second, 20*time.Millisecond) {
 		t.Fatal("expected WaitForHealth to succeed once server returns 200")
 	}
-	if hits.Load() < 3 {
-		t.Fatalf("expected at least 3 polls, got %d", hits.Load())
+	if got := hits.Load(); got != 3 {
+		t.Fatalf("expected 3 polls, got %d", got)
+	}
+	if got := connections.Load(); got != 1 {
+		t.Fatalf("expected 1 connection for 3 polls, got %d", got)
+	}
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("idle health connection still open after polling")
 	}
 }
 
@@ -270,5 +291,28 @@ func TestLivePythonBrainStartupWithPortConflictFallback(t *testing.T) {
 	logTail := ReadLogTail(logPath, 1200)
 	if !strings.Contains(logTail, "[MiniSkydive] Booting local runtime") {
 		t.Fatalf("expected immediate boot heartbeat in brain.log, got:\n%s", logTail)
+	}
+}
+
+func TestReadLogTailTruncationBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name, log string
+		limit     int
+		want      string
+	}{
+		{"complete CRLF line", "old\r\n原因\r\nexit\r\n", len("原因\r\nexit"), "原因\r\nexit"},
+		{"partial line", "old\npartial\nexit", len("tial\nexit"), "exit"},
+		{"partial UTF-8 rune", "启动失败", len("失败") + 1, "失败"},
+		{"no complete rune", "失败", 2, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "brain.log")
+			if err := os.WriteFile(path, []byte(tc.log), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if got := ReadLogTail(path, tc.limit); got != tc.want {
+				t.Fatalf("ReadLogTail() = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

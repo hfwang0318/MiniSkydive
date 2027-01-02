@@ -1,0 +1,4 @@
+"NSScreenCaptureUsageDescription" = "MiniSkydive 需要观察屏幕，以理解当前画面并确认操作结果。";
+"NSMicrophoneUsageDescription" = "MiniSkydive 需要使用麦克风，以接收你的语音指令并执行桌面操作。";
+"NSAppleEventsUsageDescription" = "MiniSkydive 通过 Apple 事件启动和协调 Mac 上的应用。";
+"NSAccessibilityUsageDescription" = "MiniSkydive 使用辅助功能在 macOS 上点击、输入和标注，并在你接手时立即停止。";

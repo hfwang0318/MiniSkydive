@@ -23,15 +23,21 @@
 All 13 interactive tasks—including WebGL 2 + MuJoCo 3D physics (`E4 Robot`), embedded Univer Sheets (`E2 Desk`), and pre-synthesized English/Chinese speech—run completely offline in any modern desktop browser without an API key, account, or backend server:
 
 ```bash
-# Open directly in your desktop browser (English track: ?lang=en, Chinese track: ?lang=zh)
-open skydive-arena/index.html?lang=en        # macOS
+# On macOS, open the file from the repository root and select English if needed.
+open skydive-arena/index.html
 # or serve locally over HTTP:
 python3 -m http.server 8765 -d skydive-arena
-# Visit http://127.0.0.1:8765/?lang=en
+# Visit http://127.0.0.1:8765/?lang=en or http://127.0.0.1:8765/?lang=zh
 ```
 
 - Turn **sound ON** before starting audio-visual or spoken-collaboration tasks.
 - Click any task card to inspect step-by-step controls, toggle **Ladder / Single-Level / Survival** modes under **Level Settings**, copy the standardized **Agent Prompt** (`Copy & switch to Agent`) for evaluating any desktop agent through the black-box browser UI, and export structured programmatic score reports on completion.
+
+#### Compare runs for one task
+
+Open **Records** in a task and select **Export summaries** to download the displayed runs as JSON, newest first. The browser keeps the latest 150 completed runs across tasks. A1 has its own records and export.
+
+Each summary includes the player name, role, score, date, and settings. Older records use `null` for missing fields such as the seed and starting level. For detailed events, select **Save log** on the result screen after each run.
 
 ### 2. Build & Integrity Checks
 

@@ -1,3 +1,5 @@
+import AVFoundation
+import CoreAudio
 import CoreGraphics
 import Foundation
 import Testing
@@ -5,6 +7,28 @@ import Testing
 
 @Suite("MiniSkydiveKit Clean-Room Tests")
 struct MiniSkydiveKitTests {
+
+    @Test("Drive changes send explicit consent and invalidate queued desktop input")
+    func driveModeChanges() {
+        var mode = SessionDriveMode(enabled: false)
+        #expect(mode.wireValue == "dry-run")
+        #expect(mode.update(false) == nil)
+        #expect(!mode.allows("drive", receivedAt: mode.revision))
+        #expect(mode.allows("dry-run", receivedAt: mode.revision))
+
+        let on = mode.update(true)
+        #expect(on?["mode"] as? String == "drive")
+        #expect(on?["drive_consent"] as? Bool == true)
+        let queued = mode.revision
+        #expect(mode.allows("drive", receivedAt: queued))
+
+        let off = mode.update(false)
+        #expect(off?["mode"] as? String == "dry-run")
+        #expect(off?["drive_consent"] as? Bool == false)
+        #expect(!mode.allows("drive", receivedAt: queued))
+        _ = mode.update(true)
+        #expect(!mode.allows("drive", receivedAt: queued))
+    }
 
     @Test("MediaPacketCodec encodes and decodes big-endian >BdI headers accurately")
     func mediaPacketRoundTrip() {
@@ -140,6 +164,17 @@ struct MiniSkydiveKitTests {
         #expect(plain["actual_point"] == nil)
     }
 
+    @Test("QuartzActionExecutor scrolls down for dy > 0 and right for dx > 0, matching the wire protocol")
+    func scrollDirectionMatchesProtocol() {
+        // Quartz: positive wheel1 = up, positive wheel2 = left. Wire: positive dy = down, positive dx = right.
+        let down = QuartzActionExecutor.quartzWheelDeltas(dx: 0, dy: 400)
+        #expect(down.wheel1 == -400 && down.wheel2 == 0)
+        let up = QuartzActionExecutor.quartzWheelDeltas(dx: 0, dy: -120)
+        #expect(up.wheel1 == 120 && up.wheel2 == 0)
+        let right = QuartzActionExecutor.quartzWheelDeltas(dx: 80, dy: 0)
+        #expect(right.wheel1 == 0 && right.wheel2 == -80)
+    }
+
     @Test("FrameDiffEstimator detects localized visual change bounding rect")
     func frameDiffRectDetection() {
         let gridW = 16
@@ -263,6 +298,292 @@ struct MiniSkydiveKitTests {
         #expect(abs(hex.redComponent - (0x12 / 255.0)) < 0.01)
         #expect(abs(hex.greenComponent - (0x34 / 255.0)) < 0.01)
         #expect(abs(hex.blueComponent - (0x56 / 255.0)) < 0.01)
+    }
+
+    private static func device(_ transport: UInt32 = kAudioDeviceTransportTypeBuiltIn,
+                               rate: Double = 48_000, channels: Int = 1, id: UInt32 = 1) -> MicDevice {
+        MicDevice(id: id, uid: "device-\(id)", transport: transport, alive: true, channels: channels, rate: rate)
+    }
+
+    @Test("VoiceProcessingIO requires a usable built-in pair with matching sample rates and AEC requested")
+    func microphoneTopology() {
+        let mic = Self.device()
+        let speaker = Self.device(channels: 2, id: 2)
+        let pair = RouteKey(input: mic, output: speaker)
+        #expect(pair.backend(echoCancellation: true, failedVoiceRoute: nil) == .voiceIO)
+        #expect(pair.backend(echoCancellation: false, failedVoiceRoute: nil) == .captureSession)
+        #expect(pair.backend(echoCancellation: true, failedVoiceRoute: pair) == .captureSession)
+        for transport in [kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE,
+                          kAudioDeviceTransportTypeUSB, kAudioDeviceTransportTypeVirtual,
+                          kAudioDeviceTransportTypeAggregate] {
+            let external = Self.device(transport)
+            for route in [RouteKey(input: external, output: speaker), RouteKey(input: mic, output: external)] {
+                #expect(route.backend(echoCancellation: true, failedVoiceRoute: nil) == .captureSession)
+            }
+        }
+        for playback in [nil, Self.device(rate: 44_100), Self.device(rate: .nan), Self.device(channels: 0)] {
+            let route = RouteKey(input: mic, output: playback)
+            #expect(route.backend(echoCancellation: true, failedVoiceRoute: nil) == .captureSession)
+        }
+        for input in [Self.device(channels: 0), Self.device(rate: 0), Self.device(id: 0)] {
+            let route = RouteKey(input: input, output: speaker)
+            #expect(route.backend(echoCancellation: true, failedVoiceRoute: nil) == .waiting)
+        }
+    }
+
+    private final class FakeMic: MicSource {
+        let control = DispatchQueue(label: "mock.mic.control")
+        var permission: AVAuthorizationStatus = .authorized
+        var permissionReply: ((Bool) -> Void)?
+        var route: RouteKey? = RouteKey(input: device(), output: device(id: 2))
+        var running = false
+        var failVoice = false
+        var attempts: [RouteKey.Backend] = []
+        var samples: MicSamples?
+        var notification: ((Bool) -> Void)?
+        var routeChanged: (() -> Void)?
+        var started: (() -> Void)?
+        var time = ProcessInfo.processInfo.systemUptime
+
+        func requestPermission(_ completion: @escaping (Bool) -> Void) { permissionReply = completion }
+        func monitor(_ route: RouteKey?, queue: DispatchQueue, changed: @escaping () -> Void) {
+            routeChanged = changed
+        }
+        func start(_ route: RouteKey, backend: RouteKey.Backend, samples: MicSamples,
+                   changed: @escaping (Bool) -> Void) throws {
+            attempts.append(backend)
+            if failVoice && backend == .voiceIO { throw TestFailure.voice }
+            self.samples = samples
+            notification = changed
+            running = true
+            started?()
+        }
+        func stop() { running = false }
+        enum TestFailure: Error { case voice }
+        func drain() { control.sync {} }
+    }
+
+    @Test("16 kHz Bluetooth mic and 48 kHz AirPods only start direct capture")
+    func bluetoothMic() {
+        let source = FakeMic()
+        source.route = RouteKey(input: Self.device(kAudioDeviceTransportTypeBluetooth, rate: 16_000),
+                                output: Self.device(kAudioDeviceTransportTypeBluetoothLE, channels: 2, id: 2))
+        let engine = MicCaptureEngine(source: source, control: source.control)
+        engine.start()
+        source.drain()
+        #expect(source.attempts == [.captureSession])
+        #expect(!engine.voiceProcessingActive)
+        #expect(!engine.isRunning) // startRunning without delivery is not verified capture
+        engine.stop()
+        engine.stop()
+    }
+
+    @Test("Output changes coalesce and clear the failure when returning to a built-in route")
+    func microphoneOutputChange() {
+        let source = FakeMic()
+        source.failVoice = true
+        let engine = MicCaptureEngine(source: source, control: source.control)
+        engine.start()
+        source.drain()
+        #expect(source.attempts == [.voiceIO, .captureSession])
+        let restarted = DispatchSemaphore(value: 0)
+        source.control.sync {
+            source.started = { restarted.signal() }
+            source.failVoice = false
+            source.route = RouteKey(input: Self.device(), output: Self.device(kAudioDeviceTransportTypeBluetooth))
+            source.routeChanged?()
+        }
+        source.drain()
+        source.control.sync {
+            source.route = RouteKey(input: Self.device(), output: Self.device(id: 2))
+            source.routeChanged?()
+        }
+        let result = restarted.wait(timeout: .now() + 3)
+        #expect(result == .success)
+        engine.stop()
+        #expect(source.attempts == [.voiceIO, .captureSession, .voiceIO])
+    }
+
+    @Test("Retry clears a failed voice route, AEC changes precede PCM, and old buffers are discarded")
+    func microphoneRetry() throws {
+        let source = FakeMic()
+        source.failVoice = true
+        let engine = MicCaptureEngine(source: source, control: source.control)
+        var events: [String] = []
+        engine.onVoiceProcessingChanged = { events.append("aec=\($0)") }
+        engine.onPCMChunk = { data, _ in events.append("pcm=\(data.count)") }
+        #expect(engine.echoCancellation)
+        engine.start()
+        source.drain()
+        #expect(source.attempts == [.voiceIO, .captureSession])
+        let old = try #require(source.samples)
+        source.control.sync { source.failVoice = false }
+        engine.retry()
+        source.drain()
+        #expect(source.attempts == [.voiceIO, .captureSession, .voiceIO])
+        #expect(!engine.voiceProcessingActive)
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 1))
+        let audio = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 4800))
+        audio.frameLength = 4800
+        memset(audio.floatChannelData![0], 0, 4800 * MemoryLayout<Float>.size)
+        func send(_ samples: MicSamples) {
+            samples.voice(audio)
+            samples.queue.sync {}
+            source.drain()
+        }
+        send(old)
+        #expect(events.isEmpty)
+        let current = try #require(source.samples)
+        send(current)
+        #expect(engine.isRunning && engine.voiceProcessingActive)
+        #expect(events == ["aec=true", "pcm=1920", "pcm=1920"])
+        engine.stop()
+        send(current)
+        #expect(events == ["aec=true", "pcm=1920", "pcm=1920", "aec=false"])
+        #expect(!engine.isRunning && !engine.voiceProcessingActive)
+    }
+
+    @Test("No PCM triggers fallback, including when the native graph says running")
+    func micWatchdog() {
+        let source = FakeMic()
+        let engine = MicCaptureEngine(source: source, control: source.control, clock: { source.time })
+        engine.start()
+        source.control.sync { source.time += 2.1 }
+        engine.ensureHealthy()
+        source.drain()
+        #expect(source.attempts == [.voiceIO, .captureSession])
+        engine.stop()
+        var health = MicHealth(started: 0)
+        let invalid = health.received(nil, at: 1.9)
+        #expect(!invalid)
+        #expect(health.stalled(at: 2))
+        for i in 1...1000 {
+            let time = Double(i) * 0.04
+            let valid = health.received(Data(count: 1920), at: time)
+            #expect(valid)
+            #expect(!health.stalled(at: time))
+        }
+        #expect(health.stalled(at: 42))
+    }
+
+    @Test("An early configuration change is handled and stale permission grants cannot restart capture")
+    func micStopInvalidatesPendingWork() throws {
+        let source = FakeMic()
+        let engine = MicCaptureEngine(source: source, control: source.control)
+        source.permission = .notDetermined
+        engine.start()
+        source.drain()
+        let reply = try #require(source.permissionReply)
+        engine.stop()
+        reply(true)
+        source.drain()
+        #expect(source.attempts.isEmpty)
+        source.permission = .authorized
+        engine.start()
+        source.control.sync {
+            source.running = false
+            source.notification?(false)
+        }
+        source.drain()
+        #expect(source.attempts == [.voiceIO, .captureSession])
+        #expect(engine.isRestarting)
+        #expect(!engine.isRunning)
+        engine.stop()
+        #expect(!engine.isRestarting)
+    }
+
+    @Test("Direct capture accepts signed LE PCM16 and converts 48 kHz Float32 in memory")
+    func directMicSamples() throws {
+        func sample(_ format: AVAudioFormat, frames: Int) throws -> CMSampleBuffer {
+            let size = frames * Int(format.streamDescription.pointee.mBytesPerFrame)
+            var block: CMBlockBuffer?
+            let allocated = CMBlockBufferCreateWithMemoryBlock(
+                allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: size,
+                blockAllocator: kCFAllocatorDefault, customBlockSource: nil, offsetToData: 0,
+                dataLength: size, flags: 0, blockBufferOut: &block)
+            #expect(allocated == noErr)
+            let data = try #require(block)
+            let filled = CMBlockBufferFillDataBytes(with: 0, blockBuffer: data, offsetIntoDestination: 0,
+                                                    dataLength: size)
+            #expect(filled == noErr)
+            var result: CMSampleBuffer?
+            let status = CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+                allocator: kCFAllocatorDefault, dataBuffer: data, formatDescription: format.formatDescription,
+                sampleCount: frames, presentationTimeStamp: .zero, packetDescriptions: nil, sampleBufferOut: &result)
+            #expect(status == noErr)
+            return try #require(result)
+        }
+        let converter = MicPCM()
+        let mono = try #require(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 24_000,
+                                              channels: 1, interleaved: true))
+        let wire = try sample(mono, frames: 960)
+        #expect(converter.convert(wire) == Data(count: 1920))
+        let float = try #require(AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000,
+                                               channels: 1, interleaved: true))
+        let other = try sample(float, frames: 4800)
+        let pcm = try #require(converter.convert(other))
+        // Look at a full second of input so resampler priming is counted only once.
+        var total = pcm.count
+        for _ in 1..<10 {
+            let next = try #require(converter.convert(other))
+            #expect(next.count.isMultiple(of: 2))
+            total += next.count
+        }
+        #expect((46_080...48_000).contains(total))
+        CMSampleBufferInvalidate(other)
+        #expect(converter.convert(other) == nil)
+    }
+
+    @Test("PCM packets preserve partial buffers, silent samples, and zero-offset slice compaction")
+    func micPackets() {
+        var packets = MicPackets()
+        #expect(packets.append(Data(count: 500)).isEmpty)
+        let frames = packets.append(Data(count: 3340))
+        #expect(frames.count == 2)
+        #expect(frames.allSatisfy { $0.0.count == 1920 && $0.0.startIndex == 0 && $0.1 == 0 })
+        // Odd remainder + multi-thousand chunk loop must keep packet startIndex at 0 without trapping
+        _ = packets.append(Data(count: 1))
+        for _ in 0..<200 {
+            let out = packets.append(Data(count: 4800))
+            #expect(out.allSatisfy { $0.0.count == 1920 && $0.0.startIndex == 0 })
+        }
+    }
+
+    @Test("Direct capture converts >2-channel discrete CMSampleBuffers without dropping audio")
+    func multiChannelDirectMicSamples() throws {
+        var asbd = AudioStreamBasicDescription(
+            mSampleRate: 48_000,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 16,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 16,
+            mChannelsPerFrame: 4,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+        var desc: CMAudioFormatDescription?
+        let dStatus = CMAudioFormatDescriptionCreate(
+            allocator: kCFAllocatorDefault, asbd: &asbd, layoutSize: 0, layout: nil,
+            magicCookieSize: 0, magicCookie: nil, extensions: nil, formatDescriptionOut: &desc)
+        #expect(dStatus == noErr)
+        let fmtDesc = try #require(desc)
+        let frames = 960
+        let byteLen = frames * 16
+        var block: CMBlockBuffer?
+        #expect(CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: byteLen,
+            blockAllocator: kCFAllocatorDefault, customBlockSource: nil, offsetToData: 0,
+            dataLength: byteLen, flags: 0, blockBufferOut: &block) == noErr)
+        let bBuf = try #require(block)
+        #expect(CMBlockBufferFillDataBytes(with: 0, blockBuffer: bBuf, offsetIntoDestination: 0, dataLength: byteLen) == noErr)
+        var sample: CMSampleBuffer?
+        #expect(CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+            allocator: kCFAllocatorDefault, dataBuffer: bBuf, formatDescription: fmtDesc,
+            sampleCount: frames, presentationTimeStamp: .zero, packetDescriptions: nil, sampleBufferOut: &sample) == noErr)
+        let converter = MicPCM()
+        let converted = converter.convert(try #require(sample))
+        #expect(converted != nil && !(converted!.isEmpty))
     }
 
     @Test("MicCaptureEngine skips AVAudioEngine cleanly without crashing when no default input device exists (Issue #27)")
@@ -455,5 +776,42 @@ struct MiniSkydiveKitTests {
 
     private var restrictedFrame: CGRect {
         CGRect(x: 0, y: 0, width: 200, height: 100)
+    }
+
+    @Test("Secondary display coordinate mapping handles right-side and negative left/top multi-monitor origins")
+    func secondaryDisplayCoordinateMapping() {
+        // Right-side 4K Retina secondary monitor at Quartz origin (1920, 0), 2560x1440 pt, captured at 3840x2160 px
+        let rightMonitor = CGRect(x: 1920, y: 0, width: 2560, height: 1440)
+        let ptRight = QuartzActionExecutor.mapToDisplayPoint(
+            x: 1920, y: 1080,
+            frameSize: CGSize(width: 3840, height: 2160),
+            displayBounds: rightMonitor
+        )
+        #expect(abs(ptRight.x - (1920.0 + 1280.0)) < 0.01)
+        #expect(abs(ptRight.y - 720.0) < 0.01)
+
+        // Left/top negative-origin secondary monitor at (-1920, -1080), 1920x1080 pt, captured at 1920x1080 px
+        let negMonitor = CGRect(x: -1920, y: -1080, width: 1920, height: 1080)
+        let ptNeg = QuartzActionExecutor.mapToDisplayPoint(
+            x: 480, y: 270,
+            frameSize: CGSize(width: 1920, height: 1080),
+            displayBounds: negMonitor
+        )
+        #expect(abs(ptNeg.x - (-1440.0)) < 0.01)
+        #expect(abs(ptNeg.y - (-810.0)) < 0.01)
+    }
+
+    @Test("SpeechOutputEngine detects Chinese vs English language tags and supports safe silent stop")
+    func speechOutputLanguageDetectionAndStop() {
+        #expect(SpeechOutputEngine.detectBCP47Language(for: "你好，副屏现在显示的是终端窗口") == "zh-CN")
+        #expect(SpeechOutputEngine.detectBCP47Language(for: "Opened the terminal window on your secondary monitor.") == "en-US")
+
+        let tts = SpeechOutputEngine()
+        #expect(tts.isSpeaking == false)
+        // Whitespace-only input must never trigger audio output
+        tts.speakNative(text: "   \n  ")
+        #expect(tts.isSpeaking == false)
+        tts.stop()
+        #expect(tts.isSpeaking == false)
     }
 }

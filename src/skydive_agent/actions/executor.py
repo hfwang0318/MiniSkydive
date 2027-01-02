@@ -127,14 +127,84 @@ def _active_macos_display_id(explicit_display_id: int | None = None) -> int:
     return int(Quartz.CGMainDisplayID())
 
 
-def get_macos_logical_bounds() -> tuple[float, float, float, float]:
-    """Return `(origin_x, origin_y, logical_width, logical_height)` for the active cursor display."""
+def list_macos_displays() -> list[dict[str, Any]]:
+    """Enumerate active macOS displays with logical bounds, primary flag, and cursor-active status."""
+    if sys.platform != "darwin":
+        return [{"id": "1", "index": 1, "name": "Display 1 (Primary)", "left": 0, "top": 0, "width": 1440, "height": 900, "primary": True, "active": True}]
+    try:
+        import Quartz
+
+        main_id = int(Quartz.CGMainDisplayID())
+        cursor_id = _active_macos_display_id()
+        err, ids, cnt = Quartz.CGGetActiveDisplayList(16, None, None)
+        if err != 0 or not cnt or not ids:
+            ids = [main_id]
+        out: list[dict[str, Any]] = []
+        for idx, raw_id in enumerate(ids, start=1):
+            did = int(raw_id)
+            b = Quartz.CGDisplayBounds(did)
+            is_main = did == main_id
+            w = max(1, int(round(float(b.size.width))))
+            h = max(1, int(round(float(b.size.height))))
+            lx = int(round(float(b.origin.x)))
+            ly = int(round(float(b.origin.y)))
+            label = f"Display {idx}" + (" (Primary)" if is_main else "") + f" · {w}×{h}"
+            out.append(
+                {
+                    "id": str(did),
+                    "index": idx,
+                    "name": label,
+                    "left": lx,
+                    "top": ly,
+                    "width": w,
+                    "height": h,
+                    "primary": is_main,
+                    "active": did == cursor_id,
+                }
+            )
+        return out
+    except Exception:
+        return [{"id": "1", "index": 1, "name": "Display 1 (Primary)", "left": 0, "top": 0, "width": 1440, "height": 900, "primary": True, "active": True}]
+
+
+_DEFAULT_DISPLAY_TARGET: str = "auto"
+
+
+def set_default_display_target(display_target: str) -> None:
+    global _DEFAULT_DISPLAY_TARGET
+    _DEFAULT_DISPLAY_TARGET = (display_target or "auto").strip() or "auto"
+
+
+def get_default_display_target() -> str:
+    return _DEFAULT_DISPLAY_TARGET
+
+
+def resolve_macos_display_id(display_target: str | None = None) -> int:
+    t = ((display_target if display_target is not None else _DEFAULT_DISPLAY_TARGET) or "auto").strip().lower()
+    if sys.platform != "darwin":
+        return 1
+    if not t or t == "auto":
+        return _active_macos_display_id()
+    displays = list_macos_displays()
+    for d in displays:
+        if str(d["id"]).lower() == t or str(d["index"]) == t:
+            return int(d["id"])
+    if t.isdigit() and int(t) > 0:
+        return int(t)
+    return _active_macos_display_id()
+
+
+def get_macos_logical_bounds(display_target: str | None = None, frame: ScreenFrame | None = None) -> tuple[float, float, float, float]:
+    """Return `(origin_x, origin_y, logical_width, logical_height)` for the selected or active cursor display."""
+    if frame is not None and frame.display_bounds is not None:
+        bx, by, bw, bh = frame.display_bounds
+        return (float(bx), float(by), float(max(1, bw)), float(max(1, bh)))
     if sys.platform != "darwin":
         return (0.0, 0.0, 1280.0, 720.0)
     try:
         import Quartz
 
-        b = Quartz.CGDisplayBounds(_active_macos_display_id())
+        b = Quartz.CGDisplayBounds(resolve_macos_display_id(display_target))
         return (float(b.origin.x), float(b.origin.y), float(b.size.width), float(b.size.height))
     except Exception:
         return (0.0, 0.0, 1440.0, 900.0)
@@ -230,11 +300,12 @@ class CallbackExecutor:
 
 
 class MacOSExecutor:
-    """Real macOS Quartz + `open -a` computer-use executor (Retina-safe, Unicode/CJK-safe)."""
+    """Real macOS Quartz + `open -a` computer-use executor (Retina-safe, multi-monitor & Unicode/CJK-safe)."""
 
-    def __init__(self, *, app_open_wait_ms: int = 120, coord_space: str = "pixel") -> None:
+    def __init__(self, *, app_open_wait_ms: int = 120, coord_space: str = "pixel", display_target: str | None = None) -> None:
         self.app_open_wait_ms = app_open_wait_ms
         self.coord_space = coord_space
+        self.display_target = display_target
 
     def _pointer_landing(
         self, cmd: ActionCommand, frame: ScreenFrame | None
@@ -381,7 +452,7 @@ class MacOSExecutor:
     def _exec_quartz_sync(self, verb: str, args: dict[str, Any], frame: ScreenFrame | None = None) -> None:
         import Quartz
 
-        bounds = get_macos_logical_bounds()
+        bounds = get_macos_logical_bounds(self.display_target, frame=frame)
 
         def _pt(x: Any, y: Any) -> tuple[float, float]:
             return coords_to_logical(x, y, frame=frame, bounds=bounds, coord_space=self.coord_space)
@@ -674,11 +745,25 @@ def _catmull_rom_smooth(pts: list[tuple[float, float]]) -> list[tuple[float, flo
     return out
 
 
-def _capture_via_quartz(*, max_edge: int, jpeg_quality: int, seq: int, display_id: int | None = None) -> ScreenFrame | None:
+def _capture_via_quartz(
+    *,
+    max_edge: int,
+    jpeg_quality: int,
+    seq: int,
+    display_id: int | None = None,
+    display_target: str = "auto",
+) -> ScreenFrame | None:
     try:
         import Quartz
 
-        did = _active_macos_display_id(display_id)
+        did = int(display_id) if (display_id and display_id > 0) else resolve_macos_display_id(display_target)
+        b = Quartz.CGDisplayBounds(did)
+        dbounds = (
+            int(round(float(b.origin.x))),
+            int(round(float(b.origin.y))),
+            max(1, int(round(float(b.size.width)))),
+            max(1, int(round(float(b.size.height)))),
+        )
         cg_img = Quartz.CGDisplayCreateImage(did)
         if cg_img is None:
             return None
@@ -696,21 +781,31 @@ def _capture_via_quartz(*, max_edge: int, jpeg_quality: int, seq: int, display_i
             im = im.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS)
         buf = io.BytesIO()
         im.save(buf, format="JPEG", quality=jpeg_quality)
-        return ScreenFrame(jpeg_bytes=buf.getvalue(), width=im.width, height=im.height, seq=seq)
+        return ScreenFrame(
+            jpeg_bytes=buf.getvalue(),
+            width=im.width,
+            height=im.height,
+            seq=seq,
+            display_bounds=dbounds,
+            display_id=did,
+        )
     except Exception:
         return None
 
 
-def capture_macos_screen(*, max_edge: int = 896, jpeg_quality: int = 65, seq: int = 0) -> ScreenFrame:
-    """Capture the current macOS main display into a downscaled JPEG ScreenFrame.
-
-    Prefers native Quartz `CGDisplayCreateImage` (in-process, Retina-safe, no temp files)
-    and falls back to `screencapture -x` if Quartz is unavailable.
-    """
+def capture_macos_screen(
+    *,
+    max_edge: int = 896,
+    jpeg_quality: int = 65,
+    seq: int = 0,
+    display_target: str | None = None,
+) -> ScreenFrame:
+    """Capture the selected or cursor-active macOS display into a downscaled JPEG ScreenFrame."""
     if sys.platform != "darwin":
         raise RuntimeError("capture_macos_screen is only available on macOS")
 
-    frame = _capture_via_quartz(max_edge=max_edge, jpeg_quality=jpeg_quality, seq=seq)
+    eff_dt = display_target if display_target is not None else _DEFAULT_DISPLAY_TARGET
+    frame = _capture_via_quartz(max_edge=max_edge, jpeg_quality=jpeg_quality, seq=seq, display_target=eff_dt)
     if frame is not None:
         return frame
 
@@ -757,10 +852,12 @@ def make_platform_executor(
     coord_space: str = "pixel",
     adb_serial: str = "",
     adb_path: str = "adb",
+    display_target: str | None = None,
 ) -> ActionExecutor:
     """Instantiate the appropriate `ActionExecutor` for macOS, Windows, Linux, or Android Phone."""
     if dry_run:
         return DryRunExecutor()
+    eff_dt = display_target if display_target is not None else _DEFAULT_DISPLAY_TARGET
     resolved = normalize_device_target(target)
     if resolved == "android":
         from .android_executor import AndroidExecutor
@@ -769,12 +866,12 @@ def make_platform_executor(
     if resolved == "windows":
         from .windows_executor import WindowsExecutor
 
-        return WindowsExecutor(coord_space=coord_space)
+        return WindowsExecutor(coord_space=coord_space, display_target=eff_dt)
     if resolved == "linux":
         from .linux_executor import LinuxExecutor
 
-        return LinuxExecutor(coord_space=coord_space)
-    return MacOSExecutor(coord_space=coord_space)
+        return LinuxExecutor(coord_space=coord_space, display_target=eff_dt)
+    return MacOSExecutor(coord_space=coord_space, display_target=eff_dt)
 
 
 def capture_platform_screen(
@@ -785,8 +882,10 @@ def capture_platform_screen(
     seq: int = 0,
     adb_serial: str = "",
     adb_path: str = "adb",
+    display_target: str | None = None,
 ) -> ScreenFrame:
-    """Capture a screenshot from the resolved target device (macOS, Windows, Linux, or Android Phone via ADB)."""
+    """Capture a screenshot from the resolved target device & selected display."""
+    eff_dt = display_target if display_target is not None else _DEFAULT_DISPLAY_TARGET
     resolved = normalize_device_target(target)
     if resolved == "android":
         from .android_executor import capture_android_screen
@@ -801,12 +900,28 @@ def capture_platform_screen(
     if resolved == "windows":
         from .windows_executor import capture_windows_screen
 
-        return capture_windows_screen(max_edge=max_edge, jpeg_quality=jpeg_quality, seq=seq)
+        return capture_windows_screen(max_edge=max_edge, jpeg_quality=jpeg_quality, seq=seq, display_target=eff_dt)
     if resolved == "linux":
         from .linux_executor import capture_linux_screen
 
-        return capture_linux_screen(max_edge=max_edge, jpeg_quality=jpeg_quality, seq=seq)
-    return capture_macos_screen(max_edge=max_edge, jpeg_quality=jpeg_quality, seq=seq)
+        return capture_linux_screen(max_edge=max_edge, jpeg_quality=jpeg_quality, seq=seq, display_target=eff_dt)
+    return capture_macos_screen(max_edge=max_edge, jpeg_quality=jpeg_quality, seq=seq, display_target=eff_dt)
+
+
+def list_platform_displays(*, target: str = "auto") -> list[dict[str, Any]]:
+    """Enumerate monitors on the active desktop target (`macos` | `windows` | `linux`)."""
+    resolved = normalize_device_target(target)
+    if resolved == "windows":
+        from .windows_executor import list_windows_displays
+
+        return list_windows_displays()
+    if resolved == "linux":
+        from .linux_executor import list_linux_displays
+
+        return list_linux_displays()
+    if resolved == "android":
+        return [{"id": "phone", "index": 1, "name": "Android Phone Screen", "left": 0, "top": 0, "width": 1080, "height": 2400, "primary": True, "active": True}]
+    return list_macos_displays()
 
 
 def check_platform_permissions(

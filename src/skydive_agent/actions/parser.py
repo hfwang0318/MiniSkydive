@@ -10,9 +10,15 @@ import sys
 from ..types import ActionCommand
 
 _STRING_VERBS = {"say", "reply", "answer", "popup", "speak", "type", "open_app", "open_url", "done", "escalate", "plan"}
-_PREFIX_RE = re.compile(r"^(?:[-*•>]+\s*|\d+[.)]\s+|`+)")
-_DSML_INVOKE_RE = re.compile(r'^<[｜|]DSML[｜|]\s*invoke\s+name=["\']([A-Za-z_]+)["\']\s*>?\s*')
-_DSML_CLOSE_RE = re.compile(r"</?[｜|]DSML[｜|][^>]*>")
+_LIST_PREFIX_RE = re.compile(r"^(?:[-*•>]+\s*|\d+[.)]\s+)")
+# Match protocol markers only. Literal pipes in typed text must survive unchanged.
+_DSML = r"(?:｜｜DSML｜｜|\|\|DSML\|\||[｜|]DSML[｜|])"
+_DSML_INVOKE = rf'<{_DSML}\s*invoke\s+name=["\']([A-Za-z_]+)["\']'
+_DSML_START_RE = re.compile(rf"{_DSML_INVOKE}\s*>")
+_DSML_END_RE = re.compile(rf"</{_DSML}\s*invoke\s*>")
+_DSML_CALLS_RE = re.compile(rf"</?{_DSML}\s*(?:function_)?calls\s*>")
+_DSML_INLINE_RE = re.compile(rf"{_DSML_INVOKE}\s+(?!\s*>)(.+)")
+_DSML_INLINE_END_RE = re.compile(rf"</{_DSML}\s*(?:invoke|parameter)\s*>$")
 
 
 _OVERLAY_ALIASES = {
@@ -53,16 +59,62 @@ def _parse_xy(raw_x: str, raw_y: str) -> tuple[int, int]:
     return max(0, min(10_000, int(round(fx)))), max(0, min(10_000, int(round(fy))))
 
 
+def _coord_tokens(rest: list[str]) -> list[str]:
+    """Flatten shlex tokens into coordinate pieces, tolerating `100,200`, `(100, 200)`, `100;200`."""
+    out: list[str] = []
+    for tok in rest:
+        for piece in re.split(r"[,;]+", tok):
+            p = piece.strip().strip("()[]")
+            if p:
+                out.append(p)
+    return out
+
+
+def _parse_wait_ms(raw: str) -> int:
+    """Parse `wait` durations with optional unit suffix (`500`, `500ms`, `1s`, `1.5s`)."""
+    s = raw.strip().strip("(),[]").lower()
+    scale = 1.0
+    if s.endswith("ms"):
+        s = s[:-2].strip()
+    elif s.endswith("s"):
+        s = s[:-1].strip()
+        scale = 1000.0
+    return max(0, min(10_000, int(round(float(s) * scale))))
+
+
 def _clean_line(raw: str) -> str:
     s = raw.strip()
-    if "<｜DSML｜" in s or "<|DSML|" in s:
-        s = _DSML_INVOKE_RE.sub(r"\1 ", s)
-        s = _DSML_CLOSE_RE.sub("", s).strip()
+    if s.startswith("<") and "DSML" in s:
+        if wrapper := _DSML_CALLS_RE.match(s):
+            s = s[wrapper.end():].strip()
+            if close := _DSML_CALLS_RE.search(s):
+                if close.end() != len(s):
+                    return ""
+                s = s[:close.start()].rstrip()
+        if start := _DSML_START_RE.match(s):
+            end = _DSML_END_RE.search(s, start.end())
+            if not end or end.end() != len(s):
+                return ""
+            s = _dsml_block_to_line(start[1], s[start.end():end.start()]) or ""
+        elif inline := _DSML_INLINE_RE.fullmatch(s):
+            # Legacy positional form: <... invoke name="pen" 10 20 ...</... parameter>
+            s = f"{inline[1]} {_DSML_INLINE_END_RE.sub('', inline[2])}".strip()
     for a, b in (("“", '"'), ("”", '"'), ("„", '"'), ("‘", "'"), ("’", "'")):
         s = s.replace(a, b)
-    s = _PREFIX_RE.sub("", s).strip()
-    while s.endswith("`"):
-        s = s[:-1].strip()
+    s = _LIST_PREFIX_RE.sub("", s).strip()
+    leading_ticks = 0
+    while s.startswith("`"):
+        s = s[1:]
+        leading_ticks += 1
+    if leading_ticks:
+        s = s.strip()
+        # Only strip matching Markdown inline-code closing backticks so literal backtick keys
+        # such as `hotkey ctrl+shift+`` or `hotkey ctrl+`` are preserved.
+        for _ in range(leading_ticks):
+            if s.endswith("`"):
+                s = s[:-1].rstrip()
+            else:
+                break
     return s
 
 
@@ -227,11 +279,22 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
     if line.startswith("{") and line.endswith("}"):
         try:
             obj = json.loads(line)
-            if isinstance(obj, dict) and isinstance(obj.get("verb"), str):
-                verb = obj["verb"].strip().lower()
-                return ActionCommand(verb=verb, args={k: v for k, v in obj.items() if k != "verb"}, raw=line)
-        except json.JSONDecodeError:
-            pass
+            verb = obj.get("verb", obj.get("action"))
+            if not isinstance(verb, str) or not verb.strip() or obj.get("action", verb) != verb:
+                return None
+            verb = verb.strip().lower()
+            containers = ("args", "arguments", "parameters")
+            args = {k: v for k, v in obj.items() if k not in ("verb", "action", *containers)}
+            for key in containers:
+                nested = obj.get(key, {})
+                if not isinstance(nested, dict) or any(k in args and args[k] != v for k, v in nested.items()):
+                    return None
+                args.update(nested)
+            if verb == "wait" and "ms" in args:
+                args["ms"] = _parse_wait_ms(str(args["ms"]))
+            return ActionCommand(verb=verb, args=args, raw=line)
+        except (ValueError, OverflowError):
+            return None
 
     # Handle string-argument verbs BEFORE shlex.split so contractions (It's) or unclosed quotes never drop replies!
     parts = line.split(None, 1)
@@ -261,27 +324,37 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
         return None
 
     try:
-        tokens = shlex.split(line)
+        tokens = shlex.split(line if first_verb in ("press", "hotkey") else _strip_inline_comment(line))
     except ValueError:
         return None
     if not tokens:
         return None
     verb, rest = tokens[0].lower(), tokens[1:]
     try:
-        if verb in ("move", "click", "double_click", "right_click") and len(rest) >= 2:
-            x, y = _parse_xy(rest[0], rest[1])
-            args = {"x": x, "y": y}
-            if verb == "click" and len(rest) >= 3:
-                args["button"] = rest[2].lower()
-            return ActionCommand(verb=verb, args=args, raw=line)
-        if verb == "drag" and len(rest) >= 4:
-            x1, y1 = _parse_xy(rest[0], rest[1])
-            x2, y2 = _parse_xy(rest[2], rest[3])
-            return ActionCommand(
-                verb="drag",
-                args={"x1": x1, "y1": y1, "x2": x2, "y2": y2},
-                raw=line,
-            )
+        if verb in ("move", "click", "double_click", "right_click"):
+            nums = _coord_tokens(rest)
+            if len(nums) >= 2:
+                x, y = _parse_xy(nums[0], nums[1])
+                args = {"x": x, "y": y}
+                if verb == "click":
+                    for extra in nums[2:]:
+                        tok = extra.strip().lower()
+                        if tok.startswith("button="):
+                            tok = tok.split("=", 1)[1].strip()
+                        if tok in ("left", "right", "middle"):
+                            args["button"] = tok
+                            break
+                return ActionCommand(verb=verb, args=args, raw=line)
+        if verb == "drag":
+            nums = _coord_tokens(rest)
+            if len(nums) >= 4:
+                x1, y1 = _parse_xy(nums[0], nums[1])
+                x2, y2 = _parse_xy(nums[2], nums[3])
+                return ActionCommand(
+                    verb="drag",
+                    args={"x1": x1, "y1": y1, "x2": x2, "y2": y2},
+                    raw=line,
+                )
         if verb in ("stroke", "polyline", "path", "draw_path") and len(rest) >= 2:
             # Support `stroke x1 y1 x2 y2 ...` AND `stroke (x1,y1) (x2,y2) ...`
             nums: list[str] = []
@@ -317,49 +390,73 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
                     args={"cx": cx, "cy": cy, "rx": rx, "ry": ry, "angle": angle, "segments": segs},
                     raw=line,
                 )
-        if verb in ("mouse_down", "mouse_up") and len(rest) >= 2:
-            x, y = _parse_xy(rest[0], rest[1])
-            return ActionCommand(verb=verb, args={"x": x, "y": y}, raw=line)
-        if verb == "scroll" and len(rest) >= 4:
-            x, y = _parse_xy(rest[0], rest[1])
-            return ActionCommand(
-                verb="scroll",
-                args={
-                    "x": x,
-                    "y": y,
-                    "dx": int(round(float(rest[2].strip("(),[]")))),
-                    "dy": int(round(float(rest[3].strip("(),[]")))),
-                },
-                raw=line,
-            )
+        if verb in ("mouse_down", "mouse_up"):
+            nums = _coord_tokens(rest)
+            if len(nums) >= 2:
+                x, y = _parse_xy(nums[0], nums[1])
+                return ActionCommand(verb=verb, args={"x": x, "y": y}, raw=line)
+        if verb == "scroll":
+            nums = _coord_tokens(rest)
+            if len(nums) >= 3:
+                x, y = _parse_xy(nums[0], nums[1])
+                # Accept both `scroll X Y DX DY` and the common 3-arg shorthand `scroll X Y DY`.
+                dx, dy = (nums[2], nums[3]) if len(nums) >= 4 else ("0", nums[2])
+                return ActionCommand(
+                    verb="scroll",
+                    args={
+                        "x": x,
+                        "y": y,
+                        "dx": int(round(float(dx))),
+                        "dy": int(round(float(dy))),
+                    },
+                    raw=line,
+                )
         if verb in ("press", "hotkey") and len(rest) >= 1:
             keys = [k.strip().lower() for k in rest[0].split("+") if k.strip()]
             return ActionCommand(verb=verb, args={"keys": keys}, raw=line)
         if verb == "wait" and len(rest) >= 1:
-            return ActionCommand(verb="wait", args={"ms": max(0, min(10_000, int(round(float(rest[0])))))}, raw=line)
+            return ActionCommand(verb="wait", args={"ms": _parse_wait_ms(rest[0])}, raw=line)
         if verb == "noop":
             return ActionCommand(verb="noop", args={}, raw=line)
         if verb in ("escalate", "plan"):
             return ActionCommand(verb="escalate", args={"text": " ".join(rest).strip() or "hand off to slow planner"}, raw=line)
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, OverflowError):
         return None
     return None
 
 
-_DSML_BLOCK_INVOKE_RE = re.compile(
-    r'<[｜|]DSML[｜|]\s*invoke\s+name=["\']([A-Za-z_]+)["\']\s*>(.*?)</[｜|]DSML[｜|]\s*invoke\s*>',
-    re.DOTALL,
-)
 _DSML_PARAM_RE = re.compile(
-    r'<[｜|]DSML[｜|]\s*parameter\s+name=["\']([A-Za-z_]+)["\'][^>]*>(.*?)</[｜|]DSML[｜|]\s*parameter\s*>',
+    rf'<{_DSML}\s*parameter\s+name=["\']([A-Za-z_][A-Za-z_0-9]*)["\'][^>]*>(.*?)</{_DSML}\s*parameter\s*>',
     re.DOTALL,
 )
 
 
 def _dsml_block_to_line(verb: str, inner: str) -> str | None:
-    params = {k.strip().lower(): v.strip() for k, v in _DSML_PARAM_RE.findall(inner)}
+    params: dict[str, str] = {}
+    pos = 0
+    for field in _DSML_PARAM_RE.finditer(inner):
+        key = field[1].lower()
+        if key in params or inner[pos:field.start()].strip():
+            return None
+        value = field[2].strip()
+        # A named coordinate is one scalar, even when positional pairs accept commas.
+        if key in {"x", "y", "x1", "y1", "x2", "y2", "dx", "dy"} and (
+            len(value.split()) != 1 or "," in value or ";" in value
+        ):
+            return None
+        params[key] = value
+        pos = field.end()
+    if inner[pos:].strip():
+        if not params and "DSML" not in inner and "\n" not in inner.strip():
+            return f"{verb} {inner.strip()}"
+        return None
     v = verb.strip().lower()
-    if v in ("click", "double_click", "right_click", "move") and "x" in params and "y" in params:
+    if v == "click" and "button" in params and "x" in params and "y" in params:
+        button = params["button"].lower()
+        if button not in ("left", "right", "middle"):
+            return None
+        return f"click {params['x']} {params['y']} {button}"
+    if v in ("click", "double_click", "right_click", "move", "mouse_down", "mouse_up") and "x" in params and "y" in params:
         return f"{v} {params['x']} {params['y']}"
     if v == "drag" and all(k in params for k in ("x1", "y1", "x2", "y2")):
         return f"drag {params['x1']} {params['y1']} {params['x2']} {params['y2']}"
@@ -384,28 +481,45 @@ def _dsml_block_to_line(verb: str, inner: str) -> str | None:
 class LineActionParser:
     def __init__(self) -> None:
         self._buf = ""
-        self._dsml_buf = ""
+        self._dsml_verb: str | None = None
+        self._dsml_body: list[str] = []
 
     def _consume_line(self, line: str) -> list[ActionCommand]:
         s = line.strip()
+        if self._dsml_verb is None and not (_DSML_START_RE.match(s) or _DSML_CALLS_RE.match(s)):
+            cmd = parse_action_line(line)
+            return [cmd] if cmd is not None else []
+
         if not s:
+            self._dsml_body.append(line)
             return []
-        if self._dsml_buf or ("DSML" in s and "<" in s and "invoke" in s and not parse_action_line(s)):
-            self._dsml_buf += line + "\n"
-            out: list[ActionCommand] = []
-            while True:
-                m = _DSML_BLOCK_INVOKE_RE.search(self._dsml_buf)
-                if not m:
-                    break
-                synthesized = _dsml_block_to_line(m.group(1), m.group(2))
-                if synthesized and (cmd := parse_action_line(synthesized)) is not None:
-                    out.append(cmd)
-                self._dsml_buf = self._dsml_buf[m.end() :]
-            if "calls>" in s and "</" in s:
-                self._dsml_buf = ""
-            return out
-        cmd = parse_action_line(line)
-        return [cmd] if cmd is not None else []
+        s = line
+        out: list[ActionCommand] = []
+        while s:
+            # A new invocation or wrapper invalidates any unfinished invocation.
+            if wrapper := _DSML_CALLS_RE.match(s.lstrip()):
+                self._dsml_verb = None
+                self._dsml_body.clear()
+                s = s.lstrip()[wrapper.end():].lstrip()
+                continue
+            if start := _DSML_START_RE.match(s.lstrip()):
+                self._dsml_verb = start[1]
+                self._dsml_body.clear()
+                s = s.lstrip()[start.end():].lstrip()
+            if self._dsml_verb is None:
+                break
+            end = _DSML_END_RE.search(s)
+            if not end:
+                self._dsml_body.append(s)
+                break
+            self._dsml_body.append(s[:end.start()])
+            synthesized = _dsml_block_to_line(self._dsml_verb, "\n".join(self._dsml_body))
+            self._dsml_verb = None
+            self._dsml_body.clear()
+            if synthesized and (cmd := parse_action_line(synthesized)) is not None:
+                out.append(cmd)
+            s = s[end.end():].lstrip()
+        return out
 
     def feed(self, chunk: str) -> list[ActionCommand]:
         self._buf += chunk
@@ -416,16 +530,10 @@ class LineActionParser:
         return out
 
     def flush(self) -> list[ActionCommand]:
-        out: list[ActionCommand] = []
-        if self._buf.strip():
-            out.extend(self._consume_line(self._buf))
-            self._buf = ""
-        if self._dsml_buf.strip():
-            for m in _DSML_BLOCK_INVOKE_RE.finditer(self._dsml_buf):
-                synthesized = _dsml_block_to_line(m.group(1), m.group(2))
-                if synthesized and (cmd := parse_action_line(synthesized)) is not None:
-                    out.append(cmd)
-            self._dsml_buf = ""
+        out = self._consume_line(self._buf) if self._buf.strip() else []
+        self._buf = ""
+        self._dsml_verb = None
+        self._dsml_body.clear()
         return out
 
 
@@ -441,6 +549,10 @@ _DESTRUCTIVE_PARTIAL_RE = re.compile(
 )
 _OPEN_VERB_RE = re.compile(
     r"(?:打开|启动|切到|切换|进入|回到|进一下|开一下|\b(?:open|launch|start|go to|visit|switch to)\b)",
+    re.IGNORECASE,
+)
+_NEGATED_OPEN_RE = re.compile(
+    r"(?:不要|不用|不必|(?<!分)别|\b(?:do\s+not|don['’]?t|never)\b)\s*" + _OPEN_VERB_RE.pattern,
     re.IGNORECASE,
 )
 _INSTANT_SITES: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -551,7 +663,8 @@ def match_instant_partial_prep(partial_text: str, *, target: str | None = None) 
         return clear
     if not text or _DESTRUCTIVE_PARTIAL_RE.search(text):
         return None
-    if not _OPEN_VERB_RE.search(text):
+    # The target scan covers the whole partial, including any negated alternatives.
+    if not _OPEN_VERB_RE.search(text) or _NEGATED_OPEN_RE.search(text):
         return None
     for pat, url in _INSTANT_SITES:
         if pat.search(text):

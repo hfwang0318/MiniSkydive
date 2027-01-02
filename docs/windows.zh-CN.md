@@ -4,7 +4,7 @@ MiniSkydive 原生支持 Windows 10 / 11（x64），无 Electron 臃肿依赖，
 
 ## 方式一 · 单文件安装包（`.exe`）
 
-1. 前往 [GitHub Releases](https://github.com/MiG-NJU/MiniSkydive/releases/latest) 下载 [**`MiniSkydive-Windows-x64-Setup.exe`**](https://github.com/MiG-NJU/MiniSkydive/releases/latest/download/MiniSkydive-Windows-x64-Setup.exe)（或免安装绿色包 [**`MiniSkydive-Windows-x64.zip`**](https://github.com/MiG-NJU/MiniSkydive/releases/latest/download/MiniSkydive-Windows-x64.zip)）。
+1. 前往 [GitHub Releases](https://github.com/MiG-NJU/MiniSkydive/releases/tag/v0.2.1-windows-preview) 下载 [**`MiniSkydive-Windows-x64-Setup.exe`**](https://github.com/MiG-NJU/MiniSkydive/releases/download/v0.2.1-windows-preview/MiniSkydive-Windows-x64-Setup.exe)（或免安装绿色包 [**`MiniSkydive-Windows-x64.zip`**](https://github.com/MiG-NJU/MiniSkydive/releases/download/v0.2.1-windows-preview/MiniSkydive-Windows-x64.zip)）。
 2. 双击运行 **`MiniSkydive-Windows-x64-Setup.exe`**：
    - 自动解压安装至 `%LOCALAPPDATA%\Programs\MiniSkydive` 并创建桌面与开始菜单快捷方式；
    - 首次启动自动准备独立 Python 3.12 运行环境（无需提前安装 Python），并内置离线 `silero_vad.onnx` 与 `SenseVoice-Small int8`；

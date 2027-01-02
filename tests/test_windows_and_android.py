@@ -598,6 +598,17 @@ class _FakeWin32Env:
                         return 0x8000
                 return 0
 
+            def GetAncestor(self, hwnd: int, flags: int) -> int:
+                assert flags == 2
+                return hwnd
+
+            def IsWindow(self, hwnd: int) -> bool:
+                return bool(hwnd)
+
+            def SetWindowPos(self, *args): return True
+            def SetWindowDisplayAffinity(self, *args): return True
+            def SetLayeredWindowAttributes(self, *args): return True
+
             def GetParent(self, hwnd: int) -> int:
                 return hwnd
 
@@ -819,7 +830,7 @@ class _RecordingTk:
             def pack_forget(self) -> None:
                 self.packed = False
 
-            def bind(self, seq: str, fn: Any) -> None:
+            def bind(self, seq: str, fn: Any, add=None) -> None:
                 self.bindings[seq] = fn
 
             def configure(self, **kw: Any) -> None:
@@ -893,6 +904,7 @@ class _RecordingTk:
                 self._v = v
 
         class TkRoot(Widget):
+            def winfo_id(self) -> int: return 100  # distinct from the overlay
             def after(self, _ms: int, _fn: Any) -> None:
                 pass
 
@@ -1070,9 +1082,9 @@ def test_strict_miniskydive_windows_client_live_websocket_e2e(tmp_path, monkeypa
         win_client._open_settings_dialog()
         # Last 2 entries created in dialog are url_e, mod_e, key_e, asr_key_e => entries[1]=url, entries[2]=model
         tk_rec.entries[2].insert(0, "win11-verified-model")
-        # Capture entries follow the ASR key field: entries[5]=max edge, entries[6]=JPEG quality
-        tk_rec.entries[5].insert(0, "1920")
-        tk_rec.entries[6].insert(0, "90")
+        # Capture entries are the final 2 entries in Card 3: entries[-2]=max edge, entries[-1]=JPEG quality
+        tk_rec.entries[-2].insert(0, "1920")
+        tk_rec.entries[-1].insert(0, "90")
         tk_rec.buttons_by_text["Save & Apply"].kw["command"]()
         assert rt.cfg.llm.model == "win11-verified-model"
         assert rt.cfg.agent.watch_max_edge == 1920
@@ -1142,6 +1154,11 @@ def test_ascii_token_position42_sanitization_and_windows_hidpi_layout(tmp_path: 
     # 2. High-DPI (175% = 168 DPI on 2560x1600 laptop) Floating Bar & Settings Dialog unclipped layout + button order
     monkeypatch.setattr(miniskydive_win, "_win_settings_path", lambda: tmp_path / "hidpi_settings.json")
     monkeypatch.setattr(miniskydive_win, "get_windows_primary_bounds", lambda: (0, 0, 2560, 1600))
+    monkeypatch.setattr(
+        miniskydive_win,
+        "list_windows_displays",
+        lambda: [{"id": "1", "index": 1, "left": 0, "top": 0, "width": 2560, "height": 1600, "is_primary": True}],
+    )
     right_packed_order: list[str] = []
     geometries: dict[str, str] = {}
 
@@ -1191,8 +1208,8 @@ def test_ascii_token_position42_sanitization_and_windows_hidpi_layout(tmp_path: 
     hidpi_tk = HiDpiTk()
     wc = miniskydive_win.MiniSkydiveWindowsClient("ws://127.0.0.1:8790/v1/session", tk_module=hidpi_tk)
     assert wc.dpi_scale == 1.75
-    # Outside-in right-pack order MUST put '✕' at far right, then '⚙', then '🎙 Mic ON'
-    assert right_packed_order[:3] == ["✕", "⚙", "🎙 Mic ON"]
+    # Outside-in right-pack order MUST put '✕' at far right, then '⚙', then '● Mic ON'
+    assert right_packed_order[:3] == ["✕", "⚙", "● Mic ON"]
 
     bar_wh = geometries["bar"].split("+")[0]
     bar_w, bar_h = (int(x) for x in bar_wh.split("x"))

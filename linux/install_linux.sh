@@ -11,13 +11,31 @@ if [ -f "$ROOT/runtime/bootstrap.sh" ]; then
 fi
 
 echo "==> Setting up MiniSkydive Linux virtual environment..."
-PYTHON_BIN=""
-for cand in python3.12 python3.11 python3; do
-  if command -v "$cand" >/dev/null 2>&1; then
-    if "$cand" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
-      PYTHON_BIN="$cand"
-      break
+for bin_dir in "$HOME/.local/bin" "${XDG_BIN_HOME:-}" "${UV_INSTALL_DIR:-}"; do
+  if [ -n "$bin_dir" ]; then
+    export PATH="$bin_dir:$PATH"
+  fi
+done
+HAD_VENV=false
+[ -e "$ROOT/.venv" ] && HAD_VENV=true
+SYS_PY=""
+VENV_READY=false
+# Debian can ship venv without ensurepip. Keep a usable interpreter for uv,
+# but prefer one which can create a seeded environment on its own.
+for PYTHON_BIN in python3.12 python3.11 python3; do
+  if ! "$PYTHON_BIN" -c 'import sys; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
+    continue
+  fi
+  SYS_PY="${SYS_PY:-$PYTHON_BIN}"
+  if "$PYTHON_BIN" -m venv --help >/dev/null 2>&1 \
+    && "$PYTHON_BIN" -c 'import ensurepip' >/dev/null 2>&1; then
+    SYS_PY="$PYTHON_BIN"
+    if "$PYTHON_BIN" -m venv "$ROOT/.venv"; then
+      VENV_READY=true
+    elif [ "$HAD_VENV" = false ]; then
+      rm -rf -- "$ROOT/.venv"
     fi
+    break
   fi
 done
 
@@ -30,17 +48,20 @@ install_silero_vad() {
   fi
 }
 
-if [ -n "$PYTHON_BIN" ] && "$PYTHON_BIN" -m venv --help >/dev/null 2>&1; then
-  "$PYTHON_BIN" -m venv "$ROOT/.venv"
+if [ "$VENV_READY" = true ]; then
   "$ROOT/.venv/bin/python" -m pip install --upgrade pip
   "$ROOT/.venv/bin/python" -m pip install -e "$ROOT" mss
   install_silero_vad "$ROOT/.venv/bin/python" -m pip install
 else
   if ! command -v uv >/dev/null 2>&1; then
     curl -LsSf https://astral.sh/uv/install.sh | sh
-    export PATH="$HOME/.local/bin:$PATH"
+    hash -r
   fi
-  uv venv --python 3.12 "$ROOT/.venv"
+  if [ "$HAD_VENV" = false ] || [ ! -x "$ROOT/.venv/bin/python" ]; then
+    uv venv --clear --seed --python "${SYS_PY:-3.12}" "$ROOT/.venv"
+  else
+    uv venv --allow-existing --seed --python "${SYS_PY:-3.12}" "$ROOT/.venv"
+  fi
   uv pip install --python "$ROOT/.venv/bin/python" -e "$ROOT" mss
   install_silero_vad uv pip install --python "$ROOT/.venv/bin/python"
 fi

@@ -1,24 +1,22 @@
-"""macOS global physical-Esc monitor using Quartz listen-only CGEventTap.
-
-Because the local Python brain already holds persistent macOS Accessibility permission
-(unaffected by ad-hoc `.app` rebuilds), this monitor guarantees pressing physical `Esc`
-always aborts a runaway task immediately (and double-Esc pauses 24/7 listening), while
-ignoring synthetic `press esc` events posted by `MacOSExecutor`.
-"""
+"""Global Escape monitoring on macOS, Windows and Linux (X11 / Wayland evdev)."""
 from __future__ import annotations
 
 import asyncio
 import sys
 import threading
 import time
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
+
+if TYPE_CHECKING:
+    from .evdev_esc import EvdevEscMonitor
+    from .x11_esc import X11EscMonitor
 
 SYNTHETIC_EVENT_TAG = 0x534B5944  # "SKYD"
 _ESC_KEYCODE = 53
 
 
 class GlobalEscMonitor:
-    """Listens globally for physical Escape presses on macOS without blocking OS input."""
+    """Listen for Escape without grabbing the key from the foreground application."""
 
     def __init__(
         self,
@@ -35,9 +33,25 @@ class GlobalEscMonitor:
         self._tap: object | None = None
         self._stop_flag = threading.Event()
         self._last_esc_ts: float = 0.0
+        self._x11: X11EscMonitor | None = None
+        self._evdev: EvdevEscMonitor | None = None
 
     def start(self) -> bool:
-        if self._thread is not None:
+        if self._thread is not None or self._x11 is not None or self._evdev is not None:
+            return False
+        if sys.platform.startswith("linux"):
+            from .x11_esc import X11EscMonitor
+
+            monitor = X11EscMonitor(self._loop, self._on_esc, self._double_window_s)
+            if monitor.start():
+                self._x11 = monitor
+                return True
+            from .evdev_esc import EvdevEscMonitor
+
+            evdev = EvdevEscMonitor(self._loop, self._on_esc, self._double_window_s)
+            if evdev.start():
+                self._evdev = evdev
+                return True
             return False
         if sys.platform == "win32":
             return self._start_windows()
@@ -141,6 +155,12 @@ class GlobalEscMonitor:
         return True
 
     def stop(self) -> None:
+        if self._x11 is not None:
+            self._x11.stop()
+            self._x11 = None
+        if self._evdev is not None:
+            self._evdev.stop()
+            self._evdev = None
         self._stop_flag.set()
         rl = self._runloop
         if rl is not None:

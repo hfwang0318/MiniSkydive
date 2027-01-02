@@ -12,8 +12,10 @@ so the Slow Planner/Verifier can inspect earlier actions AND earlier screens on 
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -22,6 +24,88 @@ from pathlib import Path
 from typing import Any
 
 from ..types import ActionResult, ReflectionDecision, ScreenFrame, format_ts
+
+_FRAME_SUFFIXES = (".jpg", ".jpeg", ".png")
+_FRAME_PRUNE_LOW_WATER = 0.85  # after crossing a limit, trim down to 85% so scans stay amortized O(1)
+_FRAME_AGE_SCAN_INTERVAL_S = 60.0  # how often an age-only retention policy rescans `frames/`
+
+
+# Redact recognizable credentials in the archive without changing live command arguments.
+_REDACTED = "[REDACTED]"
+_SECRET_NAME = (
+    r"(?<![a-z0-9])(?:password|passwd|secret|(?:api|private)[ _-]?key|"
+    r"(?:access[ _-]?|refresh[ _-]?)?token|密码|密钥|令牌)"
+)
+_SECRET_FIELD = re.compile(_SECRET_NAME + r"$", re.I)
+_SECRET_ASSIGNMENT = re.compile(
+    rf"""(?P<label>{_SECRET_NAME}["']?[ \t]*(?:[:=：]|是|\bis\b)[ \t]*|--{_SECRET_NAME}[ \t]+)"""
+    r"""(?P<value>\[REDACTED\]|"(?:\\.|[^"\\\r\n])*"?|'(?:\\.|[^'\\\r\n])*'?|[^\s,;&"')}\]]+)""",
+    re.I,
+)
+_AUTH_VALUE = re.compile(r"\b(Bearer|Authorization:[ \t]*Basic)[ \t]+[A-Za-z0-9._~+/=-]+", re.I)
+_PREFIXED_KEY = re.compile(
+    r"\b(?:(?:sk-|gh[pousr]_|github_pat_|glpat-|xox[baprs]-)[\w-]{16,}|(?:AKIA|ASIA)[A-Z0-9]{16}|AIza[\w-]{35})"
+)
+
+
+def _redact_text(text: str) -> str:
+    def mask(m: re.Match[str]) -> str:
+        quote = m["value"][0] if m["value"][0] in "\"'" else ""
+        return m["label"] + quote + _REDACTED + quote
+
+    text = _AUTH_VALUE.sub(r"\1 " + _REDACTED, text)
+    text = _SECRET_ASSIGNMENT.sub(mask, text)
+    return _PREFIXED_KEY.sub(_REDACTED, text)
+
+
+def _redact_fields(value: Any) -> Any:
+    if isinstance(value, str):
+        return _redact_text(value)
+    if isinstance(value, dict):
+        return {k: _REDACTED if _SECRET_FIELD.search(k) else _redact_fields(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_redact_fields(item) for item in value]
+    return value
+
+
+@dataclass(frozen=True)
+class FrameRetentionPolicy:
+    """Bounded on-disk retention for archived screenshots in `frames/`.
+
+    Any limit `<= 0` disables that dimension. The newest `min_keep` frames are
+    always retained (and `min_keep` is clamped to at least 1 so the frame that
+    was just saved is never removed). When a count/byte limit is crossed, the
+    oldest frames are deleted down to a low-water mark (85% of the limit) so a
+    7x24 session does not rescan the directory on every single capture.
+    """
+
+    max_files: int = 4000
+    max_bytes: int = 1 << 30  # 1 GiB
+    max_age_s: float = 0.0  # 0 = no age-based expiry
+    min_keep: int = 64
+
+    @property
+    def enabled(self) -> bool:
+        return self.max_files > 0 or self.max_bytes > 0 or self.max_age_s > 0
+
+
+@dataclass
+class FramePruneResult:
+    deleted_files: int = 0
+    freed_bytes: int = 0
+    kept_files: int = 0
+    kept_bytes: int = 0
+
+
+def frame_retention_from_config(ctx: Any) -> FrameRetentionPolicy:
+    """Build a `FrameRetentionPolicy` from `ContextConfig` (tolerates missing attrs for old callers)."""
+    return FrameRetentionPolicy(
+        max_files=int(getattr(ctx, "frame_retention_max_files", 4000)),
+        max_bytes=int(getattr(ctx, "frame_retention_max_bytes", 1 << 30)),
+        max_age_s=max(0.0, float(getattr(ctx, "frame_retention_max_age_hours", 0.0))) * 3600.0,
+        min_keep=int(getattr(ctx, "frame_retention_min_keep", 64)),
+    )
+
 
 _LINE_TS_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)?)\]")
 _SCREENSHOT_RE = re.compile(
@@ -105,6 +189,125 @@ def _parse_relative_seconds(tok: str) -> float | None:
     if unit.startswith("m"):
         return val * 60.0
     return val
+
+
+def _parse_clock_time(raw: str) -> tuple[int, int, int, int] | None:
+    """Return `(hour, minute, second, microsecond)` for a clock-only string like `23:55:00`, else None."""
+    s = raw.strip()
+    if not _TIME_ONLY_RE.match(s):
+        return None
+    parts = s.split(":")
+    try:
+        hour, minute = int(parts[0]), int(parts[1])
+        second, micro = 0, 0
+        if len(parts) == 3:
+            if "." in parts[2]:
+                sec_s, frac = parts[2].split(".", 1)
+                second = int(sec_s)
+                micro = int(frac.ljust(6, "0")[:6])
+            else:
+                second = int(parts[2])
+    except ValueError:
+        return None
+    if not (0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= second <= 59):
+        return None
+    return hour, minute, second, micro
+
+
+def _at_clock(day: Any, clock: tuple[int, int, int, int]) -> datetime:
+    hour, minute, second, micro = clock
+    return datetime(day.year, day.month, day.day, hour, minute, second, micro)
+
+
+def _expand_end_time(raw: str, end_dt: datetime) -> datetime:
+    """Match the historical end-of-range padding (`08:26` -> :59.999999, date-only -> 23:59:59.999999)."""
+    s = raw.strip()
+    if "." in s:
+        return end_dt
+    if _DATE_ONLY_RE.match(s):
+        return end_dt + timedelta(hours=23, minutes=59, seconds=59, microseconds=999999)
+    if len(s.split(":")) == 2:
+        return end_dt + timedelta(seconds=59, microseconds=999999)
+    return end_dt + timedelta(microseconds=999999)
+
+
+def _resolve_time_window(
+    entries: list[tuple[datetime, list[str], Path]],
+    start: str | None,
+    end: str | None,
+    last_seconds: float | None,
+) -> tuple[datetime, datetime]:
+    """Resolve a recall window against the recorded timeline (handles clock-only ranges across midnight).
+
+    A 7x24 session spans dates, so `recall_history 23:55:00 23:59:00` issued after midnight must map to
+    the most recent day that actually contains matching entries, and `23:50-00:10` must be allowed to
+    cross midnight instead of collapsing into an almost-full-day range.
+    """
+    first_dt, last_dt = entries[0][0], entries[-1][0]
+    if last_seconds is not None and last_seconds > 0:
+        return last_dt - timedelta(seconds=last_seconds), last_dt
+    if not start and not end:
+        return first_dt, last_dt
+
+    ref_date = last_dt.date()
+    start_clock = _parse_clock_time(start) if start else None
+    end_clock = _parse_clock_time(end) if end else None
+
+    if start_clock is not None and end_clock is not None:
+        # Anchor on every recorded day (and the day before it, for ranges crossing midnight) so a
+        # week-long session still finds the most recent matching occurrence, not just the last 2-3 days.
+        anchor_days = {dt.date() for dt, _, _ in entries}
+        anchor_days |= {day - timedelta(days=1) for day in list(anchor_days)}
+        anchor_days.add(ref_date)
+        anchor_days.add(ref_date - timedelta(days=1))
+        candidates: list[tuple[datetime, datetime]] = []
+        for anchor in sorted(anchor_days, reverse=True):
+            if start_clock <= end_clock:
+                s_dt = _at_clock(anchor, start_clock)
+                e_dt = _expand_end_time(end or "", _at_clock(anchor, end_clock))
+            else:  # crosses midnight, e.g. 23:50 -> 00:10
+                s_dt = _at_clock(anchor, start_clock)
+                e_dt = _expand_end_time(end or "", _at_clock(anchor + timedelta(days=1), end_clock))
+            candidates.append((s_dt, e_dt))
+        for s_dt, e_dt in candidates:  # most recent anchor first
+            if any(s_dt <= dt <= e_dt for dt, _, _ in entries):
+                return s_dt, e_dt
+        past = [(s_dt, e_dt) for s_dt, e_dt in candidates if s_dt <= last_dt]
+        if past:
+            return max(past, key=lambda pair: pair[0])
+        return candidates[0]
+
+    start_dt = None if start_clock is not None else (_parse_ts_str(start, default_date=ref_date) if start else None)
+    end_dt = None if end_clock is not None else (_parse_ts_str(end, default_date=ref_date) if end else None)
+    if end_dt is not None and end:
+        end_dt = _expand_end_time(end, end_dt)
+
+    if start_clock is not None:
+        # Clock-only start: take the latest occurrence at or before the resolved end.
+        if end_dt is None:
+            end_dt = last_dt
+        s_dt = _at_clock(end_dt.date(), start_clock)
+        if s_dt > end_dt:
+            s_dt -= timedelta(days=1)
+        return s_dt, end_dt
+    if end_clock is not None:
+        # Clock-only end: take the earliest occurrence at or after the resolved start.
+        if start_dt is None:
+            start_dt = first_dt
+            e_dt = _at_clock(last_dt.date(), end_clock)
+        else:
+            e_dt = _at_clock(start_dt.date(), end_clock)
+        if e_dt < start_dt:
+            e_dt += timedelta(days=1)
+        return start_dt, _expand_end_time(end or "", e_dt)
+
+    if start_dt is not None and end_dt is None:
+        end_dt = last_dt
+    if start_dt is None and end_dt is None:
+        start_dt, end_dt = first_dt, last_dt
+    if start_dt > end_dt:
+        start_dt, end_dt = end_dt, start_dt
+    return start_dt, end_dt
 
 
 def _sample_evenly(items: list[ScreenFrame], max_items: int) -> list[ScreenFrame]:
@@ -269,6 +472,7 @@ class HistoryStore:
         session_id: str | None = None,
         *,
         include_legacy_sessions: bool = False,
+        frame_retention: FrameRetentionPolicy | None = None,
     ):
         self.session_id = session_id or (
             datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
@@ -292,6 +496,15 @@ class HistoryStore:
         self._event_writer_id = uuid.uuid4().hex
         self._entry_cache: dict[str, tuple[int, int, list[tuple[datetime, list[str], Path]]]] = {}
         self.last_frame_seq: int = 0
+        self.frame_retention = frame_retention if frame_retention is not None else FrameRetentionPolicy()
+        self._frame_prune_lock = threading.Lock()
+        self._frame_file_count = 0
+        self._frame_total_bytes = 0
+        self._last_frame_prune_at = time.time()
+        self._scan_frame_files()
+        if self.frame_retention.enabled:
+            # Bound a resumed 7x24 session right away instead of waiting for the next capture.
+            self.prune_frames()
         if not self.history_path.exists():
             self._append_line(
                 f"=== SKYDIVE-AGENT SESSION {self.session_id} STARTED AT {format_ts()} ==="
@@ -318,7 +531,7 @@ class HistoryStore:
 
     def _append_line(self, line: str) -> None:
         with self.history_path.open("a", encoding="utf-8") as fh:
-            fh.write(line.rstrip("\n") + "\n")
+            fh.write(_redact_text(line).rstrip("\n") + "\n")
 
     def _append_event(self, kind: str, *, ts: float | None = None, **fields: Any) -> None:
         self._event_seq += 1
@@ -330,17 +543,147 @@ class HistoryStore:
             "ts": round(t, 3),
             "ts_str": format_ts(t),
             "kind": kind,
-            **fields,
+            **_redact_fields(fields),
         }
         with self.events_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    def _scan_frame_files(self) -> tuple[int, int]:
+        """Count archived frame files and their total bytes in `frames/`."""
+        count = 0
+        total = 0
+        try:
+            with os.scandir(self.frames_dir) as it:
+                for entry in it:
+                    if not entry.name.startswith("seq_"):
+                        continue
+                    if Path(entry.name).suffix.lower() not in _FRAME_SUFFIXES:
+                        continue
+                    try:
+                        if not entry.is_file():
+                            continue
+                        total += entry.stat().st_size
+                    except OSError:
+                        continue
+                    count += 1
+        except OSError:
+            pass
+        self._frame_file_count = count
+        self._frame_total_bytes = total
+        return count, total
+
+    def prune_frames(self, *, now: float | None = None) -> FramePruneResult:
+        """Enforce `frame_retention` on disk and return what was deleted/kept.
+
+        Only `seq_*.{jpg,jpeg,png}` files inside this session's `frames/` are
+        candidates; `history.txt` / `events.jsonl` stay append-only and
+        `recall_window` already tolerates screenshots whose files were pruned.
+        """
+        policy = self.frame_retention
+        if not policy.enabled:
+            return FramePruneResult()
+        now_t = time.time() if now is None else now
+        with self._frame_prune_lock:
+            files: list[tuple[int, str, int]] = []  # (mtime_ns, name, size)
+            try:
+                with os.scandir(self.frames_dir) as it:
+                    for entry in it:
+                        if not entry.name.startswith("seq_"):
+                            continue
+                        if Path(entry.name).suffix.lower() not in _FRAME_SUFFIXES:
+                            continue
+                        try:
+                            if not entry.is_file():
+                                continue
+                            st = entry.stat()
+                        except OSError:
+                            continue
+                        files.append((st.st_mtime_ns, entry.name, st.st_size))
+            except OSError:
+                return FramePruneResult()
+            if not files:
+                self._frame_file_count = 0
+                self._frame_total_bytes = 0
+                self._last_frame_prune_at = now_t
+                return FramePruneResult()
+
+            files.sort(key=lambda item: (item[0], item[1]))
+            total_files = len(files)
+            total_bytes = sum(sz for _, _, sz in files)
+            floor = min(total_files, max(1, policy.min_keep))
+            over_files = policy.max_files > 0 and total_files > policy.max_files
+            over_bytes = policy.max_bytes > 0 and total_bytes > policy.max_bytes
+            cutoff_ns = int((now_t - policy.max_age_s) * 1e9) if policy.max_age_s > 0 else None
+            over_age = cutoff_ns is not None and any(m < cutoff_ns for m, _, _ in files[: total_files - floor])
+            if not (over_files or over_bytes or over_age):
+                self._frame_file_count = total_files
+                self._frame_total_bytes = total_bytes
+                self._last_frame_prune_at = now_t
+                return FramePruneResult(kept_files=total_files, kept_bytes=total_bytes)
+
+            target_files = total_files
+            if over_files:
+                low = max(floor, int(policy.max_files * _FRAME_PRUNE_LOW_WATER))
+                target_files = max(floor, min(low, policy.max_files))
+            target_bytes = total_bytes
+            if over_bytes:
+                target_bytes = max(0, int(policy.max_bytes * _FRAME_PRUNE_LOW_WATER))
+
+            kept_files = total_files
+            kept_bytes = total_bytes
+            deleted = 0
+            freed = 0
+            for mtime_ns, name, size in files:
+                if kept_files <= floor:
+                    break
+                age_hit = cutoff_ns is not None and mtime_ns < cutoff_ns
+                count_hit = over_files and kept_files > target_files
+                bytes_hit = over_bytes and kept_bytes > target_bytes
+                if not (age_hit or count_hit or bytes_hit):
+                    break
+                try:
+                    (self.frames_dir / name).unlink()
+                except FileNotFoundError:
+                    pass
+                except OSError:
+                    continue  # locked by a reader (e.g. Windows): keep counters and try the next oldest
+                deleted += 1
+                freed += size
+                kept_files -= 1
+                kept_bytes -= size
+
+            self._frame_file_count = kept_files
+            self._frame_total_bytes = kept_bytes
+            self._last_frame_prune_at = now_t
+            return FramePruneResult(deleted_files=deleted, freed_bytes=freed, kept_files=kept_files, kept_bytes=kept_bytes)
+
+    def _maybe_prune_frames(self) -> None:
+        """Amortized retention check: O(1) on the capture hot path, directory scan only when needed."""
+        policy = self.frame_retention
+        if not policy.enabled:
+            return
+        now = time.time()
+        over_count = policy.max_files > 0 and self._frame_file_count > policy.max_files
+        over_bytes = policy.max_bytes > 0 and self._frame_total_bytes > policy.max_bytes
+        age_due = policy.max_age_s > 0 and (now - self._last_frame_prune_at) >= _FRAME_AGE_SCAN_INTERVAL_S
+        if over_count or over_bytes or age_due:
+            self.prune_frames(now=now)
 
     def save_frame(self, frame: ScreenFrame, *, label: str = "frame") -> ScreenFrame:
         stamp = datetime.fromtimestamp(frame.ts).strftime("%Y%m%d_%H%M%S_%f")[:-3]
         ext = "png" if "png" in frame.mime_type.lower() else "jpg"
         fname = f"seq_{frame.seq:04d}_{label}_{stamp}.{ext}"
         fpath = self.frames_dir / fname
+        try:
+            already_exists = fpath.exists()
+        except OSError:
+            already_exists = False
         fpath.write_bytes(frame.jpeg_bytes)
+        if not already_exists:
+            with self._frame_prune_lock:
+                self._frame_file_count += 1
+                self._frame_total_bytes += len(frame.jpeg_bytes)
+        self._maybe_prune_frames()
         rel = f"frames/{fname}"
         self._append_line(
             f"[{frame.ts_str}] [SCREENSHOT:{label}] seq={frame.seq} size={frame.width}x{frame.height} file={rel}"
@@ -362,6 +705,8 @@ class HistoryStore:
             ts=frame.ts,
             mime_type=frame.mime_type,
             saved_path=str(fpath),
+            display_bounds=frame.display_bounds,
+            display_id=frame.display_id,
         )
 
     def log_user_input(self, text: str, *, source: str, ts: float | None = None) -> None:
@@ -393,7 +738,7 @@ class HistoryStore:
         elapsed_ms: float,
         reasoning_preview: str = "",
     ) -> None:
-        payload = json.dumps(decision.model_dump(), ensure_ascii=False)
+        payload = json.dumps(_redact_fields(decision.model_dump()), ensure_ascii=False)
         self._append_line(f"[{format_ts()}] [LOW_THINK_REFLECT step={step} {elapsed_ms:.1f}ms] {payload}")
         if reasoning_preview:
             compact = reasoning_preview.replace("\n", " ").strip()[:240]
@@ -437,8 +782,10 @@ class HistoryStore:
     ) -> None:
         status = "BLOCKED" if blocked else f"exit={exit_code}"
         self._append_line(f"[{format_ts()}] [SLOW_BASH {status} {elapsed_ms:.1f}ms] $ {command}")
-        out_preview = (stdout or "").strip().replace("\n", " | ")[:240]
-        err_preview = (stderr or "").strip().replace("\n", " | ")[:240]
+        # Mask before truncation can cut a credential or its delimiters in half.
+        stdout, stderr = _redact_text(stdout or ""), _redact_text(stderr or "")
+        out_preview = stdout.strip().replace("\n", " | ")[:240]
+        err_preview = stderr.strip().replace("\n", " | ")[:240]
         if out_preview:
             self._append_line(f"  - stdout: {out_preview}")
         if err_preview:
@@ -456,8 +803,8 @@ class HistoryStore:
     def read_tail(self, max_lines: int = 40) -> str:
         if not self.history_path.exists():
             return ""
-        lines = self.history_path.read_text(encoding="utf-8").splitlines()
-        return "\n".join(lines[-max_lines:])
+        lines = self.history_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        return "\n".join(_redact_text(line) for line in lines[-max_lines:])
 
     def _parse_entries_from_file(self, path: Path, owner_dir: Path) -> list[tuple[datetime, list[str], Path]]:
         """Group `history.txt` lines into timestamped blocks with mtime+size caching."""
@@ -480,6 +827,7 @@ class HistoryStore:
         except OSError:
             return []
         for ln in raw_lines:
+            ln = _redact_text(ln)
             m = _LINE_TS_RE.match(ln)
             if m:
                 dt = _parse_ts_str(m.group(1))
@@ -652,12 +1000,16 @@ class HistoryStore:
             return None
         raw = fpath.read_bytes()
         mime = "image/png" if fpath.suffix.lower() == ".png" else "image/jpeg"
+        try:
+            ts_val = dt.timestamp()
+        except (OSError, OverflowError, ValueError):
+            ts_val = 0.0
         return ScreenFrame(
             jpeg_bytes=raw,
             width=w,
             height=h,
             seq=seq,
-            ts=dt.timestamp(),
+            ts=ts_val,
             mime_type=mime,
             saved_path=str(fpath),
         )
@@ -690,49 +1042,27 @@ class HistoryStore:
             end_dt = in_window[-1][0] if in_window else entries[-1][0]
             range_desc = f"entries #{lo}..#{hi} ({start_dt.strftime('%H:%M:%S')}..{end_dt.strftime('%H:%M:%S')})"
         elif range_kind == "seq" and range_start is not None and range_end is not None:
-            # Find time span covering screenshot seq in [range_start, range_end]
+            # Keep nearby actions, but sample images only from the requested sequence range.
             seq_dts: list[datetime] = []
-            for dt, blk, _o in entries:
-                m = _SCREENSHOT_RE.search(blk[0])
-                if m and range_start <= int(m.group(2)) <= range_end:
+            candidates = []
+            for entry in entries:
+                dt, block, _ = entry
+                m = _SCREENSHOT_RE.search(block[0])
+                if m:
+                    if not range_start <= int(m.group(2)) <= range_end:
+                        continue
                     seq_dts.append(dt)
+                candidates.append(entry)
             if seq_dts:
                 start_dt = seq_dts[0] - timedelta(seconds=1)
                 end_dt = seq_dts[-1] + timedelta(seconds=1)
-                in_window = [(dt, blk, o) for dt, blk, o in entries if start_dt <= dt <= end_dt]
+                in_window = [entry for entry in candidates if start_dt <= entry[0] <= end_dt]
             else:
                 start_dt, end_dt = entries[0][0], entries[-1][0]
                 in_window = []
             range_desc = f"frame seq {range_start}..{range_end}"
         else:
-            ref_date = entries[-1][0]
-            start_dt = None
-            end_dt = None
-
-            if last_seconds is not None and last_seconds > 0:
-                end_dt = entries[-1][0]
-                start_dt = end_dt - timedelta(seconds=last_seconds)
-            else:
-                if start:
-                    start_dt = _parse_ts_str(start, default_date=ref_date)
-                if end:
-                    end_dt = _parse_ts_str(end, default_date=ref_date)
-                    if end_dt is not None and "." not in end:
-                        if _DATE_ONLY_RE.match(end.strip()):
-                            end_dt = end_dt + timedelta(hours=23, minutes=59, seconds=59, microseconds=999999)
-                        elif len(end.strip().split(":")) == 2:
-                            end_dt = end_dt + timedelta(seconds=59, microseconds=999999)
-                        else:
-                            end_dt = end_dt + timedelta(microseconds=999999)
-                if start_dt is not None and end_dt is None:
-                    end_dt = entries[-1][0]
-                if start_dt is None and end_dt is None:
-                    start_dt = entries[0][0]
-                    end_dt = entries[-1][0]
-                if start_dt is not None and end_dt is not None and start_dt > end_dt:
-                    start_dt, end_dt = end_dt, start_dt
-
-            assert start_dt is not None and end_dt is not None
+            start_dt, end_dt = _resolve_time_window(entries, start, end, last_seconds)
             in_window = [(dt, block, o) for dt, block, o in entries if start_dt <= dt <= end_dt]
 
         kw = keyword.strip().lower()

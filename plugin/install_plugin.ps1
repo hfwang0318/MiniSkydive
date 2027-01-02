@@ -34,7 +34,9 @@ function Install-Antigravity {
   }
 }
 "@
-    Set-Content -Path (Join-Path $Dst "mcp_config.json") -Value $Json -Encoding UTF8
+    $ConfigPath = Join-Path $Dst "mcp_config.json"
+    # Write UTF-8 without BOM: Windows PowerShell 5.1 Set-Content -Encoding UTF8 adds a BOM that breaks JSON parsers.
+    [System.IO.File]::WriteAllText($ConfigPath, $Json, (New-Object System.Text.UTF8Encoding($false)))
     Write-Host "[OK] Installed Antigravity plugin -> $Dst" -ForegroundColor Green
 }
 

@@ -4,12 +4,96 @@ from __future__ import annotations
 # === test_llm_dual_mode.py ===
 import asyncio
 import json
+import os
 
 import httpx
 import pytest
 
 from skydive_agent.config import LLMConfig
 from skydive_agent.llm.client import UnifiedDualModeLLM
+
+
+@pytest.mark.parametrize(
+    ("url", "limit_key"),
+    [
+        ("https://api.openai.com/v1", "max_completion_tokens"),
+        ("https://proxy.example/api.openai.com/v1", "max_tokens"),
+    ],
+)
+def test_chat_completion_limits_follow_endpoint_on_all_requests(url, limit_key):
+    requests = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "GET":
+            return httpx.Response(404)
+        body = json.loads(req.content)
+        requests.append(body)
+        if body["stream"]:
+            return httpx.Response(200, text='data: {"choices":[{"delta":{"content":"noop"}}]}\n\ndata: [DONE]\n\n')
+        # An empty reflection triggers a second, JSON-only request.
+        return httpx.Response(200, json={"choices": [{"message": {"content": ""}}]})
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+            cfg = LLMConfig(base_url=url, dialect="openai", action_max_tokens=96, reflect_max_tokens=128)
+            llm = UnifiedDualModeLLM(cfg, http_client=http)
+            messages = [{"role": "user", "content": "check"}]
+            assert [s async for s in llm.stream_fast_action(messages)] == ["noop"]
+            await llm.reflect_low_thinking(messages)
+            await llm.prefill_cache(messages)
+
+    asyncio.run(run())
+    budgets = [{k: v for k, v in req.items() if k in ("max_tokens", "max_completion_tokens")} for req in requests]
+    assert budgets == [{limit_key: n} for n in (96, 128, 512, 1)]
+
+
+def test_deepseek_official_api_uses_top_level_thinking_switch():
+    """api.deepseek.com ignores `chat_template_kwargs`, so fast mode would silently keep thinking enabled."""
+    llm = UnifiedDualModeLLM(LLMConfig(base_url="https://api.deepseek.com/v1", model="deepseek-flash"))
+    fast = llm.build_fast_action_payload([])
+    slow = llm.build_low_reflect_payload([])
+    assert fast["thinking"] == {"type": "disabled"}
+    assert slow["thinking"] == {"type": "enabled"}
+    assert slow["reasoning_effort"] == "low"
+    assert "chat_template_kwargs" not in fast and "chat_template_kwargs" not in slow
+
+    # Self-hosted endpoints keep the template switch.
+    vllm = UnifiedDualModeLLM(LLMConfig(base_url="http://127.0.0.1:8000/v1", model="deepseek-flash"))
+    fast = vllm.build_fast_action_payload([])
+    assert fast["chat_template_kwargs"]["enable_thinking"] is False and "thinking" not in fast
+
+    # Only the real host counts, not a proxy path that mentions it.
+    proxy = UnifiedDualModeLLM(LLMConfig(base_url="https://proxy.example/api.deepseek.com/v1", model="deepseek-flash"))
+    assert "thinking" not in proxy.build_fast_action_payload([])
+
+
+@pytest.mark.parametrize(
+    ("effort", "thinking", "sent"),
+    [("high", "enabled", "high"), ("none", "disabled", None), ("disabled", "disabled", None), ("", "enabled", None)],
+)
+def test_deepseek_official_reflection_respects_configured_effort(effort, thinking, sent):
+    llm = UnifiedDualModeLLM(
+        LLMConfig(base_url="https://api.deepseek.com/v1", model="deepseek-flash", reflect_reasoning_effort=effort)
+    )
+    payload = llm.build_low_reflect_payload([])
+    assert payload["thinking"] == {"type": thinking}
+    assert payload.get("reasoning_effort") == sent
+
+
+def test_deepseek_official_api_skips_prefill():
+    requests: list[httpx.Request] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        requests.append(req)
+        return httpx.Response(200, json={"choices": []})
+
+    async def run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            cfg = LLMConfig(base_url="https://api.deepseek.com/v1", model="deepseek-flash")
+            assert await UnifiedDualModeLLM(cfg, http_client=client).prefill_cache([{"role": "user", "content": "x"}]) == 0.0
+
+    asyncio.run(run())
+    assert requests == []
 
 
 def test_qwen4_and_deepseek_dialects_toggle_thinking_correctly():
@@ -220,6 +304,21 @@ from skydive_agent.audio.asr import (
     resolve_sensevoice_dir,
 )
 from skydive_agent.config import ASRConfig
+
+
+@pytest.mark.parametrize("client_cls,cfg_cls", [(UnifiedDualModeLLM, LLMConfig), (HttpFastASR, ASRConfig)])
+@pytest.mark.parametrize("key", ["NO_PROXY", "no_proxy"])
+def test_bracketed_ipv6_loopback_does_not_break_client_startup(monkeypatch, client_cls, cfg_cls, key):
+    # Either client can be constructed first. Use the real httpx proxy parser, without a network request.
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    monkeypatch.setenv(key, "example.org, [::1],localhost,127.0.0.1,::1")
+    client = client_cls(cfg_cls())
+    try:
+        entries = os.environ[key].split(",")
+        assert sorted(entries) == sorted(["example.org", "::1", "localhost", "127.0.0.1"])
+    finally:
+        asyncio.run(client.aclose())
 
 
 class _StubLocalASR(LocalSenseVoiceASR):
@@ -442,6 +541,46 @@ def test_submit_partial_speech_blocks_unsafe_verbs_until_final(tmp_path: Path) -
     r_partial = asyncio.run(rt.submit_partial_speech("Send a message saying", wait=True))
     assert r_partial["status"] == "early_noop"
     assert exe.executed == []  # Neither `type` nor `press return` executed mid-sentence!
+
+
+@pytest.mark.parametrize("text", [
+    "先别打开微信", "不要打开浏览器", "不用切换到系统设置", "别打开B站",
+    "Don't open Chrome", "please don’t launch Notes", "do not visit GitHub",
+    "打开微信，不要打开浏览器", "don't open GitHub, open Chrome",
+])
+def test_negated_open_skips_instant_prep(text):
+    from skydive_agent.actions.parser import match_instant_partial_prep
+
+    assert match_instant_partial_prep(text) is None
+
+
+def test_negated_open_only_applies_to_launch_verbs():
+    from skydive_agent.actions.parser import match_instant_partial_prep
+
+    assert match_instant_partial_prep("分别打开浏览器").args["text"] == "Google Chrome"
+    assert match_instant_partial_prep("open GitHub, don't scroll").verb == "open_url"
+
+
+def test_negated_open_does_not_consume_the_next_launch(tmp_path: Path) -> None:
+    cfg = AppConfig()
+    cfg.context.runs_dir = str(tmp_path)
+    cfg.agent.dry_run = True
+    cfg.agent.auto_capture_screen = False
+    cfg.agent.early_action_on_partial = True
+    llm = _EarlyActionMockLLM(partial_reply="noop", final_reply='done "ok"')
+    exe = DryRunExecutor()
+    rt = SkyDiveRuntime(cfg, llm=llm, asr=MockASR(), executor=exe)
+
+    async def check():
+        first = await rt.submit_partial_speech("先别打开微信", wait=True)
+        assert first["status"] == "early_noop"
+        assert not any(c.verb == "open_app" for c in exe.executed)
+        second = await rt.submit_partial_speech("现在打开微信", wait=True)
+        assert second["instant"] is True
+        assert [c.raw for c in exe.executed if c.verb == "open_app"] == ['open_app "WeChat"']
+        assert len(llm.fast_messages) == 1
+
+    asyncio.run(check())
 
 
 def test_instant_partial_prelaunch_zero_llm_and_guardrail(tmp_path: Path) -> None:
@@ -807,3 +946,71 @@ def test_stop_cancels_queued_partial_before_it_is_resubmitted(tmp_path: Path) ->
         await rt.aclose()
 
     asyncio.run(_run())
+
+
+def test_kimi_endpoint_uses_reasoning_effort_without_fixed_sampling():
+    for url, dialect in (
+        ("https://api.kimi.com/coding/v1", "deepseek"),
+        ("https://api.moonshot.cn/v1", "deepseek"),
+        ("http://127.0.0.1:8000/v1", "kimi"),
+    ):
+        llm = UnifiedDualModeLLM(LLMConfig(dialect=dialect, base_url=url, model="k3.2-flash"))
+        fast = llm.build_fast_action_payload([{"role": "user", "content": "hi"}])
+        assert "temperature" not in fast
+        assert "chat_template_kwargs" not in fast
+        assert fast["reasoning_effort"] == "low"
+        assert fast["stream"] is True
+
+        ref = llm.build_low_reflect_payload([{"role": "user", "content": "reflect"}])
+        assert "temperature" not in ref
+        assert "chat_template_kwargs" not in ref
+        assert ref["reasoning_effort"] == "low"
+        assert ref["response_format"] == {"type": "json_object"}
+
+
+def test_configured_temperature_omit_and_custom_values():
+    llm = UnifiedDualModeLLM(LLMConfig(action_temperature=-1, reflect_temperature=None))
+    assert "temperature" not in llm.build_fast_action_payload([])
+    assert "temperature" not in llm.build_low_reflect_payload([])
+
+    llm2 = UnifiedDualModeLLM(LLMConfig(action_temperature=0.6, reflect_temperature=0.7))
+    assert llm2.build_fast_action_payload([])["temperature"] == 0.6
+    assert llm2.build_low_reflect_payload([])["temperature"] == 0.7
+
+
+def test_temperature_rejection_auto_omits_and_recovers():
+    requests_seen: list[dict] = []
+    rejection = json.dumps({"error": {"message": "invalid temperature: only 1 is allowed for this model"}})
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode())
+        requests_seen.append(body)
+        if "temperature" in body:
+            return httpx.Response(400, content=rejection.encode(), headers={"content-type": "application/json"})
+        if body["stream"]:
+            sse = (
+                'data: {"choices":[{"delta":{"content":"click 10 20\\n"}}]}\n\n'
+                'data: {"choices":[],"usage":{"prompt_tokens":10}}\n\n'
+                "data: [DONE]\n\n"
+            )
+            return httpx.Response(200, content=sse.encode(), headers={"content-type": "text/event-stream"})
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"task_completed": true}'}}]})
+
+    async def run():
+        http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+        llm = UnifiedDualModeLLM(LLMConfig(dialect="deepseek"), http_client=http)
+        first = "".join([c async for c in llm.stream_fast_action([{"role": "user", "content": "go"}])])
+        child = llm.for_session("s_child")
+        second = "".join([c async for c in child.stream_fast_action([{"role": "user", "content": "go again"}])])
+        ref = await llm.reflect_low_thinking([{"role": "user", "content": "reflect"}])
+        await http.aclose()
+        return first, second, ref
+
+    first, second, ref = asyncio.run(run())
+    assert first == "click 10 20\n"
+    assert second == "click 10 20\n"
+    assert ref.content == '{"task_completed": true}'
+    # Only the very first request fails on temperature; subsequent fast, session-child, and reflect calls omit it.
+    assert len(requests_seen) == 4
+    assert "temperature" in requests_seen[0]
+    assert all("temperature" not in b for b in requests_seen[1:])

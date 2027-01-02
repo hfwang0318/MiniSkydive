@@ -90,9 +90,11 @@ def test_invalid_reflection_json_fails_loudly_with_reason(tmp_path):
     result = asyncio.run(rt.submit_text("继续完成任务", wait=True))
 
     assert result["status"] == "paused"
-    assert "任务未能完成，已停止" in result["message"]
-    assert "无法解析" in result["message"]
-    assert any(e.type == "assistant.reply" and e.data.get("source") == "system" for e in events)
+    assert "已暂停" in result["message"]
+    assert "无法获取最新画面" in result["message"]
+    assert any(e.type == "assistant.reply" and e.data.get("source") == "verification" for e in events)
+    completed = [e for e in events if e.type == "task.completed"][-1]
+    assert completed.data["message"] == result["message"]
     assert rt._state == "idle"
 
 
@@ -224,10 +226,10 @@ def test_app_session_paused_task_emits_say_feedback_and_task_note(tmp_path):
                     break
 
             assert said, "Expected a user-visible say feedback event"
-            assert "任务未能完成，已停止" in said[-1]
-            assert "无法解析" in said[-1]
+            assert "已暂停" in said[-1]
+            assert "无法获取最新画面" in said[-1]
             assert stopped_task is not None
-            assert any("任务未能完成，已停止" in note for note in stopped_task["notes"])
+            assert any("已暂停" in note for note in stopped_task["notes"])
 
 
 def test_normal_completion_has_no_failure_notice(tmp_path):

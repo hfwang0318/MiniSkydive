@@ -133,35 +133,60 @@ fi
 
 echo "==> MiniSkydive first-launch setup (Linux x86_64)..."
 
+for bin_dir in "$HOME/.local/bin" "${XDG_BIN_HOME:-}" "${UV_INSTALL_DIR:-}"; do
+  if [ -n "$bin_dir" ]; then
+    export PATH="$bin_dir:$PATH"
+  fi
+done
 UV_BIN="$(find "$ROOT/runtime" -type f -name uv -perm -111 2>/dev/null | head -n 1 || true)"
 if [ -z "$UV_BIN" ] && command -v uv >/dev/null 2>&1; then
   UV_BIN="$(command -v uv)"
 fi
 
+HAD_VENV=false
+[ -e "$ROOT/.venv" ] && HAD_VENV=true
 SYS_PY=""
-for cand in python3.12 python3.11 python3; do
-  if command -v "$cand" >/dev/null 2>&1; then
-    if "$cand" -c 'import sys, tkinter; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
-      SYS_PY="$cand"
-      break
+VENV_READY=false
+for PY in python3.12 python3.11 python3; do
+  if ! "$PY" -c 'import sys, tkinter; sys.exit(sys.version_info < (3, 11))' 2>/dev/null; then
+    continue
+  fi
+  SYS_PY="${SYS_PY:-$PY}"
+  if "$PY" -m venv --help >/dev/null 2>&1 && "$PY" -c 'import ensurepip' >/dev/null 2>&1; then
+    SYS_PY="$PY"
+    if [ -z "$UV_BIN" ]; then
+      if "$PY" -m venv "$ROOT/.venv"; then
+        VENV_READY=true
+      elif [ "$HAD_VENV" = false ]; then
+        rm -rf -- "$ROOT/.venv"
+      fi
     fi
+    break
   fi
 done
 
-if [ -n "$SYS_PY" ] && "$SYS_PY" -m venv --help >/dev/null 2>&1 && [ -z "$UV_BIN" ]; then
-  "$SYS_PY" -m venv "$ROOT/.venv"
+if [ "$VENV_READY" = true ]; then
   "$VENV_PY" -m pip install --timeout 20 --index-url "https://pypi.tuna.tsinghua.edu.cn/simple" --upgrade pip || true
   "$VENV_PY" -m pip install --timeout 25 --index-url "https://pypi.tuna.tsinghua.edu.cn/simple" -e "$ROOT" mss \
     || "$VENV_PY" -m pip install --timeout 30 -e "$ROOT" mss
 else
+  if [ -z "$UV_BIN" ]; then
+    echo "[ERR] Install python3-venv or uv to create the runtime." >&2
+    exit 1
+  fi
   export UV_HTTP_TIMEOUT=25
   export UV_DEFAULT_INDEX="https://pypi.tuna.tsinghua.edu.cn/simple"
+  VENV_MODE=--allow-existing
+  if [ "$HAD_VENV" = false ] || [ ! -x "$VENV_PY" ]; then
+    VENV_MODE=--clear
+  fi
   if [ -n "$SYS_PY" ]; then
-    "$UV_BIN" venv --python "$SYS_PY" "$ROOT/.venv" || "$UV_BIN" venv --python-preference only-managed --python 3.12 "$ROOT/.venv"
+    "$UV_BIN" venv "$VENV_MODE" --seed --python "$SYS_PY" "$ROOT/.venv" \
+      || "$UV_BIN" venv "$VENV_MODE" --seed --python-preference only-managed --python 3.12 "$ROOT/.venv"
   else
-    "$UV_BIN" venv --python-preference only-managed --python 3.12 "$ROOT/.venv" || {
+    "$UV_BIN" venv "$VENV_MODE" --seed --python-preference only-managed --python 3.12 "$ROOT/.venv" || {
       export UV_PYTHON_INSTALL_MIRROR="https://gh-proxy.com/https://github.com/astral-sh/python-build-standalone/releases/download"
-      "$UV_BIN" venv --python-preference only-managed --python 3.12 "$ROOT/.venv"
+      "$UV_BIN" venv "$VENV_MODE" --seed --python-preference only-managed --python 3.12 "$ROOT/.venv"
     }
   fi
   "$UV_BIN" pip install --python "$VENV_PY" --index-url "https://pypi.tuna.tsinghua.edu.cn/simple" -e "$ROOT" mss \

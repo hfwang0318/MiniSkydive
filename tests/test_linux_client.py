@@ -10,17 +10,24 @@ from __future__ import annotations
 """
 import asyncio
 import base64
+import ctypes
 import io
 import json
+import os
+import select
+import shutil
 import socket
 import subprocess
 import sys
 import threading
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import numpy as np
+import pytest
 from PIL import Image
 from starlette.testclient import TestClient
 
@@ -29,6 +36,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from linux.miniskydive_linux import MiniSkydiveLinuxClient, _HeadlessLinuxTkStub
+from skydive_agent.actions.esc_monitor import GlobalEscMonitor
 from skydive_agent.actions.executor import make_platform_executor, normalize_device_target
 from skydive_agent.actions.linux_executor import LinuxExecutor, coords_to_linux_screen, normalize_linux_keys
 from skydive_agent.actions.parser import parse_action_line
@@ -59,6 +67,183 @@ def _free_port() -> int:
 # ---------------------------------------------------------------------------
 # 1. Linux Executor + Linux Companion UI tests
 # ---------------------------------------------------------------------------
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux sessions")
+def test_linux_esc_unavailable(monkeypatch):
+    async def check():
+        monitor = GlobalEscMonitor(asyncio.get_running_loop(), lambda _: pytest.fail("unexpected Esc"))
+        monkeypatch.delenv("DISPLAY", raising=False)
+        monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+        monkeypatch.setenv("XDG_SESSION_TYPE", "x11")
+        assert not monitor.start()
+        monkeypatch.setenv("DISPLAY", ":12345")
+        monkeypatch.setenv("XDG_SESSION_TYPE", "wayland")
+        with patch("ctypes.CDLL") as load, patch("skydive_agent.actions.evdev_esc._open_keyboards", return_value=[]):
+            assert not monitor.start()
+            load.assert_not_called()
+        monkeypatch.setenv("XDG_SESSION_TYPE", "x11")
+        with patch("ctypes.CDLL", side_effect=OSError("library unavailable")):
+            assert not monitor.start()
+        monitor.stop()
+
+    asyncio.run(check())
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux") or not shutil.which("Xvfb"), reason="requires Xvfb")
+def test_linux_global_esc(monkeypatch):
+    """Never inject into the developer's display. Use Xvfb's two distinct keyboard sources."""
+    try:
+        xi = ctypes.CDLL("libXi.so.6")
+        xtst = ctypes.CDLL("libXtst.so.6")
+    except OSError as exc:
+        pytest.skip(str(exc))
+
+    async def check():
+        from skydive_agent.actions.x11_esc import _keyboards
+
+        events = asyncio.Queue()
+        monitor = GlobalEscMonitor(asyncio.get_running_loop(), events.put_nowait)
+        with ExitStack() as stack:
+            assert monitor.start()
+            stack.callback(monitor.stop)
+            assert not monitor.start()
+
+            x = ctypes.CDLL("libX11.so.6")
+            x.XOpenDisplay.restype = xi.XOpenDevice.restype = ctypes.c_void_p
+            x.XKeysymToKeycode.restype = ctypes.c_ubyte
+            display = ctypes.c_void_p(x.XOpenDisplay(None))
+            assert display
+            stack.callback(x.XCloseDisplay, display)
+            keyboard = next(k for k, name in _keyboards(xi, display).items() if name == b"Xvfb keyboard")
+            device = ctypes.c_void_p(xi.XOpenDevice(display, keyboard))
+            assert device
+            stack.callback(xi.XCloseDevice, display, device)
+            key = x.XKeysymToKeycode(display, ctypes.c_ulong(0xFF1B))
+            assert key
+
+            def send(*states):
+                for down in states:
+                    assert xtst.XTestFakeDeviceKeyEvent(display, device, key, down, None, 0, 0)
+                x.XSync(display, 0)
+
+            # Use the companion's real injection path, then immediately press
+            # Escape twice on the ordinary keyboard. No suppression timeout.
+            LinuxExecutor()._press_keys_sync(["esc"])
+            send(1, 0, 1)
+            assert await asyncio.wait_for(events.get(), 2) is False
+            assert await asyncio.wait_for(events.get(), 2) is True
+            await asyncio.sleep(0.85)  # Hold past auto-repeat and the double-Esc interval.
+            assert events.empty()
+            send(0, 1, 0)
+            assert await asyncio.wait_for(events.get(), 2) is False
+            assert events.empty()
+            monitor.stop()
+            send(1, 0)
+            await asyncio.sleep(0.05)
+            assert events.empty()
+            assert monitor.start()
+            send(1, 0)
+            assert await asyncio.wait_for(events.get(), 2) is False
+
+    cmd = ["Xvfb", "-displayfd", "1", "-nolisten", "tcp", "-noreset"]
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE) as server:
+        try:
+            assert server.stdout is not None
+            assert select.select([server.stdout], [], [], 5)[0]
+            number = server.stdout.readline().strip().decode("ascii")
+            assert number.isdigit()
+            monkeypatch.setenv("DISPLAY", ":" + number)
+            monkeypatch.setenv("XDG_SESSION_TYPE", "x11")
+            monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+            asyncio.run(check())
+        finally:
+            server.terminate()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux sessions")
+def test_linux_esc_stays_off_without_io_exit_handler(monkeypatch):
+    """libX11 < 1.7 cannot stop Xlib from calling exit() when the connection breaks."""
+    from unittest.mock import MagicMock
+
+    async def check():
+        monkeypatch.setenv("DISPLAY", ":12345")
+        monkeypatch.setenv("XDG_SESSION_TYPE", "x11")
+        monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+        old_libx11 = MagicMock()
+        del old_libx11.XSetIOErrorExitHandler
+        with patch("ctypes.CDLL", return_value=old_libx11):
+            monitor = GlobalEscMonitor(asyncio.get_running_loop(), lambda _: pytest.fail("unexpected Esc"))
+            assert not monitor.start()
+        old_libx11.XOpenDisplay.assert_not_called()
+
+    asyncio.run(check())
+
+
+_X_LOSS_CHILD = r"""
+import asyncio, ctypes, sys
+from skydive_agent.actions.esc_monitor import GlobalEscMonitor
+
+async def main():
+    monitor = GlobalEscMonitor(asyncio.get_running_loop(), lambda _double: None)
+    assert monitor.start()
+    x = ctypes.CDLL("libX11.so.6")
+    x.XOpenDisplay.restype = ctypes.c_void_p
+    other = ctypes.c_void_p(x.XOpenDisplay(None))
+    assert other
+    print("ready", flush=True)
+    await asyncio.get_running_loop().run_in_executor(None, sys.stdin.readline)
+    await asyncio.sleep(1.0)  # The reader sees EOF and the monitor drains the dead connection.
+    print("alive", monitor._x11._fd is None, flush=True)
+    monitor.stop()
+    print("stopped", flush=True)
+    x.XSync(other, 0)  # Any other connection still gets Xlib's own fatal-error handling.
+    print("unreachable", flush=True)
+
+asyncio.run(main())
+"""
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux") or not shutil.which("Xvfb"), reason="requires Xvfb")
+def test_linux_global_esc_survives_x_server_loss(monkeypatch):
+    """A broken monitor connection turns the shortcut off instead of exiting the brain."""
+    try:
+        ctypes.CDLL("libXi.so.6")
+    except OSError as exc:
+        pytest.skip(str(exc))
+    if not hasattr(ctypes.CDLL("libX11.so.6"), "XSetIOErrorExitHandler"):
+        pytest.skip("libX11 < 1.7")
+
+    cmd = ["Xvfb", "-displayfd", "1", "-nolisten", "tcp", "-noreset"]
+    with subprocess.Popen(cmd, stdout=subprocess.PIPE) as server:
+        try:
+            assert server.stdout is not None
+            assert select.select([server.stdout], [], [], 5)[0]
+            number = server.stdout.readline().strip().decode("ascii")
+            assert number.isdigit()
+            env = {k: v for k, v in os.environ.items() if k != "WAYLAND_DISPLAY"}
+            env.update(DISPLAY=":" + number, XDG_SESSION_TYPE="x11", PYTHONPATH=os.pathsep.join(sys.path))
+            child = subprocess.Popen(
+                [sys.executable, "-c", _X_LOSS_CHILD], env=env, text=True,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            )
+            try:
+                assert child.stdout is not None and child.stdin is not None
+                assert child.stdout.readline().strip() == "ready"
+                server.kill()
+                server.wait(5)
+                child.stdin.write("go\n")
+                child.stdin.flush()
+                out, err = child.communicate(timeout=20)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+            assert "alive True" in out and "stopped" in out, (out, err)
+            assert "X11 connection lost" in out
+            assert "unreachable" not in out and child.returncode == 1 and "XIO" in err, (out, err, child.returncode)
+        finally:
+            if server.poll() is None:
+                server.terminate()
+
+
 def test_linux_target_executor_verbs_and_companion_ui(monkeypatch):
     assert normalize_device_target("linux") == "linux"
     assert normalize_device_target("auto", platform_override="linux") == "linux"
@@ -678,3 +863,395 @@ def test_linux_sync_runtime_config_applies_virtual_cursor(monkeypatch: Any) -> N
     client._sync_runtime_config_from_backend()
 
     assert client.virtual_cursor_enabled is False
+
+
+def test_linux_offline_enter_keeps_input_without_queuing_it() -> None:
+    client = MiniSkydiveLinuxClient(
+        "ws://127.0.0.1:8790/v1/session",
+        tk_module=_HeadlessLinuxTkStub,
+        owns_backend=False,
+    )
+    try:
+        client.entry.insert(0, "open browser")
+        client._on_submit_text()
+        assert client.entry.get() == "open browser"
+        assert "disconnected" in client.caption_lbl.get().lower()
+    finally:
+        client._quit_app()
+
+
+def test_linux_cross_thread_send_is_bound_to_its_original_connection_queue() -> None:
+    client = MiniSkydiveLinuxClient(
+        "ws://127.0.0.1:8790/v1/session",
+        tk_module=_HeadlessLinuxTkStub,
+        owns_backend=False,
+    )
+    try:
+        async def _check() -> None:
+            client.net_loop = asyncio.get_running_loop()
+            first_q: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+            second_q: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+            client.out_queue = first_q
+
+            assert client._post_net("json", {"type": "input.text.append", "data": {"text": "old"}}) is True
+            client.out_queue = second_q
+            await asyncio.sleep(0)
+
+            assert first_q.qsize() == 1
+            assert second_q.qsize() == 0
+
+            client.out_queue = None
+            assert client._post_net("json", {"type": "input.text.append", "data": {"text": "drop"}}) is False
+
+        asyncio.run(_check())
+    finally:
+        client._quit_app()
+
+
+def test_linux_concurrent_frame_producers_send_distinct_paired_ids() -> None:
+    from linux import miniskydive_linux as mod
+
+    async def _check() -> None:
+        first_binary = asyncio.Event()
+        unblock = asyncio.Event()
+        sent: list[Any] = []
+
+        class _Socket:
+            async def send(self, value: Any) -> None:
+                sent.append(value)
+                if len(sent) == 1:
+                    first_binary.set()
+                    await unblock.wait()
+
+        pub = mod._FramePublisher(_Socket(), time.monotonic())
+        streaming = ScreenFrame(jpeg_bytes=b"ordinary-image", width=4, height=4)
+        requested = ScreenFrame(jpeg_bytes=b"requested-image", width=5, height=5)
+        video_task = asyncio.create_task(pub.publish(streaming, "media.frame.meta", change_ratio=0.1))
+        await first_binary.wait()
+        fresh_task = asyncio.create_task(pub.publish(requested, "media.frame.result", request_id="r1", ok=True))
+        await asyncio.sleep(0)
+        assert len(sent) == 1
+        unblock.set()
+        await asyncio.gather(video_task, fresh_task)
+
+        b1, meta, b2, result = sent
+        assert mod.MEDIA_HEADER.unpack_from(b1)[2] == json.loads(meta)["data"]["seq"] == 1
+        assert mod.MEDIA_HEADER.unpack_from(b2)[2] == json.loads(result)["data"]["seq"] == 2
+        assert b1[mod.MEDIA_HEADER.size :] == streaming.jpeg_bytes
+        assert b2[mod.MEDIA_HEADER.size :] == requested.jpeg_bytes
+        assert pub.latest is not None and pub.latest.seq == 2
+
+    asyncio.run(_check())
+
+
+def test_linux_active_backend_phase_keeps_stop_visible() -> None:
+    import queue as _q
+    from threading import Event
+    from unittest.mock import Mock
+
+    for phase in ("Action", "Planning", "Tool", "Search", "Opening"):
+        client = MiniSkydiveLinuxClient.__new__(MiniSkydiveLinuxClient)
+        client.ui_queue = _q.Queue()
+        client.status_pill, client.state_lbl, client.dot_lbl, client.stop_btn = Mock(), Mock(), Mock(), Mock()
+        client.dpi_scale = 1.0
+        client.entry, client.entry_wrap = Mock(), Mock()
+        client.task_active = False
+        client.stop_flag = Event()
+        client.stop_flag.set()
+        client._caption_expiry = 0.0
+        client._cursor_visible = False
+
+        client.ui_queue.put(("status", ("Working", phase)))
+        client._ui_tick()
+        assert client.state_lbl.configure.call_args.kwargs["text"] == phase.upper()
+        client.stop_btn.pack.assert_called_once()
+        assert client.task_active is True
+
+        client.ui_queue.put(("status", ("Listening", None)))
+        client._ui_tick()
+        client.stop_btn.pack_forget.assert_called_once()
+        assert client.task_active is False
+
+
+def test_console_target_list_includes_linux(tmp_path: Path) -> None:
+    cfg = AppConfig()
+    cfg.agent.dry_run = True
+    cfg.agent.device_target = "linux"
+    runtime = SkyDiveRuntime(cfg, asr=MockASR(), history=HistoryStore(tmp_path, session_id="console"))
+    with TestClient(create_app(runtime=runtime)) as client:
+        assert client.get("/v1/device").json()["configured_target"] == "linux"
+        assert '<option value="linux">' in client.get("/console").text
+
+
+def test_linux_client_binds_wm_delete_window_and_quits_idempotently() -> None:
+    client = MiniSkydiveLinuxClient(
+        "ws://127.0.0.1:8790/v1/session",
+        tk_module=_HeadlessLinuxTkStub,
+        owns_backend=False,
+    )
+    assert client.root.protocols.get("WM_DELETE_WINDOW") == client._quit_app
+    destroy_calls = 0
+    real_destroy = client.root.destroy
+
+    def _counting_destroy() -> None:
+        nonlocal destroy_calls
+        destroy_calls += 1
+        real_destroy()
+
+    client.root.destroy = _counting_destroy  # type: ignore[method-assign]
+    client.root.protocols["WM_DELETE_WINDOW"]()
+    client._quit_app()  # second invocation must be a safe no-op
+    assert client.stop_flag.is_set() is True
+    assert destroy_calls == 1
+
+
+@pytest.mark.skipif(not hasattr(os, "kill") or not sys.platform.startswith("linux"), reason="POSIX SIGTERM")
+def test_linux_client_sigterm_triggers_graceful_quit_and_restores_handlers() -> None:
+    import signal
+
+    prev_term = signal.getsignal(signal.SIGTERM)
+    client = MiniSkydiveLinuxClient(
+        "ws://127.0.0.1:8790/v1/session",
+        tk_module=_HeadlessLinuxTkStub,
+        owns_backend=True,
+    )
+    shutdown_calls = 0
+
+    def _fake_shutdown() -> bool:
+        nonlocal shutdown_calls
+        shutdown_calls += 1
+        return True
+
+    client._request_owned_backend_shutdown = _fake_shutdown  # type: ignore[method-assign]
+    client._install_signal_handlers()
+    try:
+        handler = signal.getsignal(signal.SIGTERM)
+        assert callable(handler) and handler is not prev_term
+        handler(signal.SIGTERM, None)
+        assert client._signal_quit is True
+        assert client.stop_flag.is_set() is False
+        client._ui_tick()
+        assert client.stop_flag.is_set() is True
+        assert shutdown_calls == 1
+        assert signal.getsignal(signal.SIGTERM) == prev_term
+    finally:
+        client._restore_signal_handlers()
+
+
+def test_linux_session_skips_local_watch_when_client_owns_fresh_frame() -> None:
+    from skydive_agent.api.skydive_session import SkydiveAppSession
+
+    sess = object.__new__(SkydiveAppSession)
+    sess._resolved_target = lambda: "linux"  # type: ignore[method-assign]
+    sess._session_created = False
+    sess.client_capabilities = set()
+    sess._last_app_frame_at = 0.0
+
+    # Before handshake completes, do not race the Linux companion for screen capture.
+    assert sess._should_skip_local_watch() is True
+
+    # Native Linux client owns screen streaming (`fresh_frame`).
+    sess._session_created = True
+    sess.client_capabilities = {"fresh_frame", "virtual_cursor"}
+    assert sess._should_skip_local_watch() is True
+
+    # Standalone Web Console on Linux does not stream frames, so backend fallback watch remains active.
+    sess.client_capabilities = set()
+    assert sess._should_skip_local_watch() is False
+
+
+def test_provide_latest_frame_skips_local_linux_capture_when_client_owns_fresh_frame(monkeypatch: Any) -> None:
+    from types import SimpleNamespace
+
+    from skydive_agent.api import skydive_session
+    from skydive_agent.api.skydive_session import SkydiveAppSession
+
+    monkeypatch.setattr(skydive_session.sys, "platform", "linux")
+    sess = object.__new__(SkydiveAppSession)
+    sess._resolved_target = lambda: "linux"  # type: ignore[method-assign]
+    sess._session_created = True
+    sess.client_capabilities = {"fresh_frame", "virtual_cursor"}
+    sess.latest_app_frame = None
+    sess.runtime = SimpleNamespace(
+        cfg=SimpleNamespace(agent=SimpleNamespace(watch_max_edge=1280, jpeg_quality=60, dry_run=False))
+    )
+
+    calls = 0
+
+    def _local_capture(**kwargs: Any) -> ScreenFrame:
+        nonlocal calls
+        calls += 1
+        return ScreenFrame(jpeg_bytes=_make_jpeg(320, 200), width=320, height=200, seq=kwargs["seq"])
+
+    sess._capture_local_target = _local_capture  # type: ignore[method-assign]
+
+    frame = sess._provide_latest_frame(seq=3)
+    assert calls == 0
+    assert frame.seq == 3
+    assert len(frame.jpeg_bytes) > 0
+
+    # Standalone console without `fresh_frame` still falls back to local Brain capture.
+    sess.client_capabilities = set()
+    frame2 = sess._provide_latest_frame(seq=4)
+    assert calls == 1
+    assert frame2.seq == 4
+    assert frame2.width == 320
+
+
+def test_device_screenshot_skips_local_capture_while_linux_client_owns_capture(tmp_path: Path) -> None:
+    cfg = AppConfig()
+    cfg.agent.dry_run = True
+    cfg.agent.device_target = "linux"
+    runtime = SkyDiveRuntime(cfg, asr=MockASR(), history=HistoryStore(tmp_path, session_id="linux-cap-own"))
+
+    calls = 0
+
+    def _fake_capture(**kwargs: Any) -> ScreenFrame:
+        nonlocal calls
+        calls += 1
+        return ScreenFrame(jpeg_bytes=_make_jpeg(320, 200), width=320, height=200, seq=kwargs.get("seq", 0))
+
+    runtime._capture_native_screen = _fake_capture  # type: ignore[method-assign]
+
+    with TestClient(create_app(runtime=runtime)) as client:
+        # 1. Native Linux client with `fresh_frame` connected, no frame pushed yet -> Brain must not capture locally.
+        with client.websocket_connect("/v1/session") as ws:
+            ws.send_json({"type": "session.create", "data": {"mode": "drive", "capabilities": ["fresh_frame"]}})
+            _ = ws.receive_json()
+            _ = ws.receive_json()
+            resp = client.get("/v1/device/screenshot.jpg")
+            assert resp.status_code == 200
+            assert resp.headers["content-type"] == "image/jpeg"
+            assert calls == 0
+
+            # Once the client pushes a frame, `/v1/device/screenshot.jpg` serves it directly.
+            pushed = _make_jpeg(400, 240, (12, 34, 56))
+            ws.send_bytes(MEDIA_HEADER.pack(1, 0.05, 1) + pushed)
+            ws.send_json({"type": "media.frame.meta", "data": {"seq": 1, "display": 1, "width": 400, "height": 240}})
+            ws.send_json({"type": "live.stop", "data": {}})
+            _ = ws.receive_json()
+            resp_live = client.get("/v1/device/screenshot.jpg")
+            assert resp_live.status_code == 200
+            assert resp_live.content == pushed
+            assert calls == 0
+
+        # 2. Standalone Web Console without `fresh_frame` -> Brain local capture remains active.
+        with client.websocket_connect("/v1/session") as ws:
+            ws.send_json({"type": "session.create", "data": {"mode": "drive", "capabilities": []}})
+            _ = ws.receive_json()
+            _ = ws.receive_json()
+            resp2 = client.get("/v1/device/screenshot.jpg")
+            assert resp2.status_code == 200
+            assert calls == 1
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux Wayland evdev Esc monitor")
+def test_linux_wayland_evdev_global_esc(monkeypatch: Any) -> None:
+    import struct
+    from skydive_agent.actions import evdev_esc
+
+    def _ev(ev_type: int, code: int, value: int) -> bytes:
+        return struct.pack(evdev_esc._EVENT_FMT, 0, 0, ev_type, code, value)
+
+    async def check() -> None:
+        rfd, wfd = os.pipe()
+        os.set_blocking(rfd, False)
+        monkeypatch.setenv("XDG_SESSION_TYPE", "wayland")
+        monkeypatch.delenv("DISPLAY", raising=False)
+        monkeypatch.setattr(evdev_esc, "_open_keyboards", lambda: [rfd])
+
+        events: asyncio.Queue[bool] = asyncio.Queue()
+        monitor = GlobalEscMonitor(asyncio.get_running_loop(), events.put_nowait, double_window_s=0.35)
+        try:
+            assert monitor.start() is True
+            assert monitor.start() is False
+            assert monitor._evdev is not None and monitor._x11 is None
+
+            # Non-Esc key + release + auto-repeat are ignored; physical press fires single Esc.
+            os.write(wfd, _ev(1, 30, 1) + _ev(1, 1, 0) + _ev(1, 1, 2) + _ev(1, 1, 1))
+            assert await asyncio.wait_for(events.get(), 1.5) is False
+
+            # Held press without release is ignored; release + press within window fires double Esc.
+            os.write(wfd, _ev(1, 1, 1) + _ev(1, 1, 2) + _ev(1, 1, 0) + _ev(1, 1, 1))
+            assert await asyncio.wait_for(events.get(), 1.5) is True
+
+            # Wait past double-Esc window -> split-chunk release + press is a fresh single Esc.
+            await asyncio.sleep(0.4)
+            chunked = _ev(1, 1, 0) + _ev(1, 1, 1)
+            os.write(wfd, chunked[:10])
+            await asyncio.sleep(0.02)
+            assert events.empty()
+            os.write(wfd, chunked[10:])
+            assert await asyncio.wait_for(events.get(), 1.5) is False
+            assert events.empty()
+
+            # Stop and restart on a fresh pipe works cleanly.
+            monitor.stop()
+            os.close(wfd)
+            rfd2, wfd = os.pipe()
+            os.set_blocking(rfd2, False)
+            monkeypatch.setattr(evdev_esc, "_open_keyboards", lambda: [rfd2])
+            assert monitor.start() is True
+            os.write(wfd, _ev(1, 1, 1))
+            assert await asyncio.wait_for(events.get(), 1.5) is False
+
+            # Unplugging the keyboard (EOF on fd) disconnects cleanly without crashing the loop.
+            os.close(wfd)
+            wfd = -1
+            await asyncio.sleep(0.05)
+            assert monitor._evdev is not None and not monitor._evdev._fds
+        finally:
+            monitor.stop()
+            if wfd >= 0:
+                os.close(wfd)
+
+    asyncio.run(check())
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux evdev virtual device filter")
+def test_linux_evdev_skips_virtual_sysfs_devices(tmp_path: Path) -> None:
+    from skydive_agent.actions.evdev_esc import _is_virtual_sysfs_device
+
+    sys_input = tmp_path / "sys_input"
+    sys_input.mkdir()
+    virt = sys_input / "event15"
+    virt.symlink_to("/sys/devices/virtual/input/input19/event15")
+    phys = sys_input / "event4"
+    phys.symlink_to("/sys/devices/platform/i8042/serio0/input/input4/event4")
+    ble_uhid = sys_input / "event20"
+    ble_uhid.symlink_to("/sys/devices/virtual/misc/uhid/0005:05AC:024F.0002/input/input24/event20")
+
+    assert _is_virtual_sysfs_device("/dev/input/event15", str(sys_input)) is True
+    assert _is_virtual_sysfs_device("/dev/input/event4", str(sys_input)) is False
+    assert _is_virtual_sysfs_device("/dev/input/event20", str(sys_input)) is False
+
+
+@pytest.mark.parametrize("dropped", [False, True])
+def test_evdev_esc_batched_timestamps_and_dropped_release(dropped):
+    import struct
+    from skydive_agent.actions import evdev_esc
+
+    def event(sec, kind, code, value):
+        return struct.pack(evdev_esc._EVENT_FMT, sec, 1000, kind, code, value)
+
+    presses = []
+    monitor = evdev_esc.EvdevEscMonitor(None, presses.append, 0.4)
+    monitor._fds.add(12)
+    monitor._bufs[12] = bytearray()
+    middle = event(42, 0, 3, 0) if dropped else event(42, 1, 1, 0)
+    batch = event(42, 1, 1, 1) + middle + event(42 if dropped else 44, 1, 1, 1)
+    with patch.object(evdev_esc.os, "read", side_effect=[batch, BlockingIOError()]):
+        monitor._drain(12)
+    assert presses == [False, False]
+
+
+def test_evdev_rejected_fd_close_is_not_retried():
+    fcntl = pytest.importorskip("fcntl")
+    from skydive_agent.actions import evdev_esc
+
+    with patch.object(evdev_esc.glob, "glob", return_value=["/dev/input/event-test"]), \
+         patch.object(evdev_esc.os, "open", return_value=17), \
+         patch.object(fcntl, "ioctl", return_value=0), \
+         patch.object(evdev_esc.os, "close", side_effect=OSError) as close:
+        assert evdev_esc._open_keyboards() == []
+    close.assert_called_once_with(17)

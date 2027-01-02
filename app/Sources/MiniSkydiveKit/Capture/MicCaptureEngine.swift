@@ -2,464 +2,468 @@ import AVFoundation
 import CoreAudio
 import Foundation
 
-/// Clean-room AVAudioEngine microphone streamer outputting 24 kHz mono PCM16 chunks
-/// with macOS hardware Acoustic Echo Cancellation (AEC), automatic raw-mic fallback
-/// when virtual audio devices silence VoiceProcessingIO, and route-change auto-recovery.
+/// All hardware calls, including observer registration, belong to the control queue.
+protocol MicSource: AnyObject {
+    var route: RouteKey? { get }
+    var running: Bool { get }
+    var permission: AVAuthorizationStatus { get }
+    func requestPermission(_ completion: @escaping (Bool) -> Void)
+    func monitor(_ route: RouteKey?, queue: DispatchQueue, changed: @escaping () -> Void)
+    func start(_ route: RouteKey, backend: RouteKey.Backend, samples: MicSamples,
+               changed: @escaping (Bool) -> Void) throws
+    func stop()
+}
+
+private final class SystemMicSource: MicSource {
+    private enum Failure: Error { case device, format }
+    private var listeners: [MicListener] = []
+    private var observers: [NSObjectProtocol] = []
+    // Park the engine across restarts. Destroying a VoiceProcessingIO graph during
+    // route churn can crash in AUGraphNodeIOV3::DeallocateInputBlock (Issue #21).
+    private var voiceEngine: AVAudioEngine?
+    private var voiceNode: AVAudioInputNode?
+    private var tapInstalled = false
+    private var session: AVCaptureSession?
+    private var output: AVCaptureAudioDataOutput?
+    private var delegate: MicSamples?
+
+    var route: RouteKey? { MicTopology.snapshot() }
+    var running: Bool {
+        if let session { return session.isRunning }
+        return voiceEngine?.isRunning == true && voiceNode?.isVoiceProcessingEnabled == true &&
+               voiceNode?.isVoiceProcessingBypassed == false
+    }
+    var permission: AVAuthorizationStatus { AVCaptureDevice.authorizationStatus(for: .audio) }
+
+    func requestPermission(_ completion: @escaping (Bool) -> Void) {
+        AVCaptureDevice.requestAccess(for: .audio, completionHandler: completion)
+    }
+
+    func monitor(_ route: RouteKey?, queue: DispatchQueue, changed: @escaping () -> Void) {
+        for index in listeners.indices { listeners[index].remove() }
+        listeners.removeAll()
+        listeners = MicListener.install(route: route, queue: queue, changed: changed)
+    }
+
+    private func observe(_ name: Notification.Name, _ object: AnyObject, _ action: @escaping () -> Void) {
+        observers.append(NotificationCenter.default.addObserver(forName: name, object: object, queue: nil) { _ in
+            action()
+        })
+    }
+
+    func start(_ route: RouteKey, backend: RouteKey.Backend, samples: MicSamples,
+               changed: @escaping (Bool) -> Void) throws {
+        guard route.input.usable, self.route == route else { throw Failure.device }
+        delegate = samples
+        switch backend {
+        case .voiceIO:
+            try startVoice(route, samples: samples, changed: changed)
+        case .captureSession:
+            try startDirect(route, samples: samples, changed: changed)
+        case .waiting:
+            throw Failure.device
+        }
+    }
+
+    private func startVoice(_ route: RouteKey, samples: MicSamples, changed: @escaping (Bool) -> Void) throws {
+        func valid(_ format: AVAudioFormat) -> Bool {
+            format.sampleRate.isFinite && format.sampleRate > 0 && format.channelCount > 0
+        }
+        let engine = voiceEngine ?? AVAudioEngine()
+        voiceEngine = engine
+        guard self.route == route else { throw Failure.device } // #27: never touch inputNode without a mic
+        let node = engine.inputNode
+        voiceNode = node
+        guard valid(node.inputFormat(forBus: 0)) else { throw Failure.format }
+        try node.setVoiceProcessingEnabled(true)
+        node.isVoiceProcessingBypassed = false
+        node.isVoiceProcessingAGCEnabled = true
+        if #available(macOS 14.0, *) {
+            node.voiceProcessingOtherAudioDuckingConfiguration = .init(enableAdvancedDucking: false, duckingLevel: .min)
+        }
+        let format = node.outputFormat(forBus: 0)
+        guard valid(node.inputFormat(forBus: 0)), valid(format), node.isVoiceProcessingEnabled,
+              !node.isVoiceProcessingBypassed, self.route == route else { throw Failure.format }
+        observe(.AVAudioEngineConfigurationChange, engine) { changed(false) }
+        node.installTap(onBus: 0, bufferSize: AVAudioFrameCount((format.sampleRate * 0.1).rounded()),
+                        format: nil) { [weak samples] buffer, _ in samples?.voice(buffer) }
+        tapInstalled = true
+        engine.prepare()
+        try engine.start()
+    }
+
+    private func startDirect(_ route: RouteKey, samples: MicSamples, changed: @escaping (Bool) -> Void) throws {
+        guard let device = AVCaptureDevice(uniqueID: route.input.uid), device.isConnected,
+              device.hasMediaType(.audio) else { throw Failure.device }
+        let input = try AVCaptureDeviceInput(device: device)
+        let session = AVCaptureSession()
+        let output = AVCaptureAudioDataOutput()
+        output.audioSettings = [
+            AVFormatIDKey: kAudioFormatLinearPCM, AVSampleRateKey: 24_000.0,
+            AVNumberOfChannelsKey: 1, AVLinearPCMBitDepthKey: 16,
+            AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false
+        ]
+        self.session = session
+        self.output = output
+        do {
+            session.beginConfiguration()
+            defer { session.commitConfiguration() }
+            guard session.canAddInput(input) else { throw Failure.device }
+            session.addInput(input)
+            guard session.canAddOutput(output) else { throw Failure.format }
+            session.addOutput(output)
+            output.setSampleBufferDelegate(samples, queue: samples.queue)
+        }
+        observe(AVCaptureDevice.wasDisconnectedNotification, device) { changed(true) }
+        observe(AVCaptureSession.runtimeErrorNotification, session) { changed(true) }
+        observe(AVCaptureSession.didStopRunningNotification, session) { changed(true) }
+        observe(AVCaptureSession.wasInterruptedNotification, session) { changed(false) }
+        observe(AVCaptureSession.interruptionEndedNotification, session) { changed(false) }
+        guard device.isConnected, self.route == route else { throw Failure.device }
+        session.startRunning()
+    }
+
+    func stop() {
+        observers.forEach { NotificationCenter.default.removeObserver($0) }
+        observers.removeAll()
+        for index in listeners.indices { listeners[index].remove() }
+        listeners.removeAll()
+        output?.setSampleBufferDelegate(nil, queue: nil)
+        session?.stopRunning()
+        session = nil
+        output = nil
+        if let node = voiceNode {
+            if tapInstalled { node.removeTap(onBus: 0) }
+            tapInstalled = false
+            voiceEngine?.stop()
+            if node.isVoiceProcessingEnabled {
+                do { try node.setVoiceProcessingEnabled(false) }
+                catch { NSLog("MiniSkydive: could not disable voice processing (%@)", error.localizedDescription) }
+            }
+            voiceNode = nil
+        }
+        delegate = nil
+    }
+}
+
+struct MicHealth {
+    let started: TimeInterval
+    private(set) var lastCallback: TimeInterval?
+    private(set) var lastPCM: TimeInterval?
+
+    mutating func received(_ data: Data?, at time: TimeInterval) -> Bool {
+        lastCallback = time
+        guard let data, !data.isEmpty, data.count.isMultiple(of: 2) else { return false }
+        lastPCM = time
+        return true
+    }
+
+    func stalled(at time: TimeInterval) -> Bool { time - (lastPCM ?? started) >= 2 }
+}
+
+/// 24 kHz mono PCM16. Native startup, teardown, recovery and publication are serialized.
+/// Callbacks never run under the status lock or on the audio tap thread.
 public final class MicCaptureEngine {
-    public var onPCMChunk: ((Data, Float) -> Void)?
-    public var onError: ((String) -> Void)?
+    private struct Status {
+        var running = false
+        var restarting = false
+        var voice = false
+        var stalled = false
+        var muted = false
+        var echoCancellation = true
+        var chunk: ((Data, Float) -> Void)?
+        var error: ((String) -> Void)?
+        var voiceChanged: ((Bool) -> Void)?
+    }
 
-    public private(set) var isRunning: Bool = false
-    public var isMuted: Bool = false
-    public var echoCancellation: Bool = true
-    public private(set) var voiceProcessingActive: Bool = false
-    public private(set) var isDeliveringZeroSilence: Bool = false
-
-    private var engine = AVAudioEngine()
-    private let targetFormat: AVAudioFormat
-    private var converter: AVAudioConverter?
-    private var monoSourceFormat: AVAudioFormat?
-    private var activeInputFormat: AVAudioFormat?
-    private var isRequestingPermission: Bool = false
-    private var consecutiveZeroBuffers: Int = 0
-    private var aecDisabledByFallback: Bool = false
-    private var configChangeObserver: NSObjectProtocol?
-    private var lastEngineStartAt: TimeInterval = 0
-    private var recentRouteChangeTimestamps: [TimeInterval] = []
-    private var restartGeneration: UInt64 = 0
-    private var isRestartScheduled: Bool = false
-    private let defaultInputDeviceAvailable: () -> Bool
     private let lock = NSLock()
-
-    public var isRestarting: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return isRestartScheduled
+    private var status = Status()
+    public var onPCMChunk: ((Data, Float) -> Void)? {
+        get { lock.withLock { status.chunk } }
+        set { lock.withLock { status.chunk = newValue } }
+    }
+    public var onError: ((String) -> Void)? {
+        get { lock.withLock { status.error } }
+        set { lock.withLock { status.error = newValue } }
+    }
+    public var onVoiceProcessingChanged: ((Bool) -> Void)? {
+        get { lock.withLock { status.voiceChanged } }
+        set { lock.withLock { status.voiceChanged = newValue } }
+    }
+    public var isRunning: Bool { lock.withLock { status.running } }
+    public var isRestarting: Bool { lock.withLock { status.restarting } }
+    public var voiceProcessingActive: Bool { lock.withLock { status.voice } }
+    // The existing Retry banner now signals missing delivery, never digital silence.
+    public var isDeliveringZeroSilence: Bool { lock.withLock { status.stalled } }
+    public var isMuted: Bool {
+        get { lock.withLock { status.muted } }
+        set {
+            guard newValue != isMuted else { return }
+            lock.withLock { status.muted = newValue }
+            control.async { [weak self] in self?.packets = MicPackets() }
+        }
+    }
+    public var echoCancellation: Bool {
+        get { lock.withLock { status.echoCancellation } }
+        set {
+            guard newValue != echoCancellation else { return }
+            lock.withLock { status.echoCancellation = newValue }
+            control.async { [weak self] in
+                guard let self, self.wantsCapture else { return }
+                self.begin()
+            }
+        }
     }
 
-    /// Query CoreAudio for a valid system default audio input device with at least one input channel.
-    /// Prevents uncatchable ObjC NSExceptions in `AVAudioIONode.setVoiceProcessingEnabled(true)`
-    /// (`AUInterfaceBaseV3: _auv3 != nil`) on Macs without a default microphone (e.g. Mac mini, Issue #27).
+    private let control: DispatchQueue
+    private let queueKey = DispatchSpecificKey<Bool>()
+    private let source: MicSource
+    private let inputCheck: (() -> Bool)?
+    private var wantsCapture = false
+    private var generation: UInt64 = 0
+    private var route: RouteKey?
+    private var failedVoiceRoute: RouteKey?
+    private var backend: RouteKey.Backend = .waiting
+    private var health: MicHealth?
+    private var packets = MicPackets()
+    private var watchdog: DispatchSourceTimer?
+    private var pending: DispatchWorkItem?
+    private var failures = 0
+    private let clock: () -> TimeInterval
+
     public static func systemHasDefaultAudioInputDevice() -> Bool {
-        var deviceID = AudioDeviceID(kAudioObjectUnknown)
-        var dataSize = UInt32(MemoryLayout<AudioDeviceID>.size)
-        var addr = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultInputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        let status = AudioObjectGetPropertyData(
-            AudioObjectID(kAudioObjectSystemObject),
-            &addr,
-            0,
-            nil,
-            &dataSize,
-            &deviceID
-        )
-        guard status == noErr, deviceID != kAudioObjectUnknown else {
-            return false
-        }
-
-        // Also confirm the default input device exposes at least one input channel.
-        var streamAddr = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyStreamConfiguration,
-            mScope: kAudioDevicePropertyScopeInput,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        var streamSize: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(deviceID, &streamAddr, 0, nil, &streamSize) == noErr,
-              streamSize > 0 else {
-            return false
-        }
-        let rawBuf = UnsafeMutableRawPointer.allocate(
-            byteCount: Int(streamSize),
-            alignment: MemoryLayout<AudioBufferList>.alignment
-        )
-        defer { rawBuf.deallocate() }
-        guard AudioObjectGetPropertyData(deviceID, &streamAddr, 0, nil, &streamSize, rawBuf) == noErr else {
-            return false
-        }
-        let bufferList = UnsafeMutableAudioBufferListPointer(rawBuf.assumingMemoryBound(to: AudioBufferList.self))
-        let totalInputChannels = bufferList.reduce(0) { $0 + Int($1.mNumberChannels) }
-        return totalInputChannels > 0
+        MicTopology.snapshot()?.input.usable == true
     }
 
-    public init(defaultInputDeviceAvailable: @escaping () -> Bool = MicCaptureEngine.systemHasDefaultAudioInputDevice) {
-        self.defaultInputDeviceAvailable = defaultInputDeviceAvailable
-        self.targetFormat = AVAudioFormat(
-            commonFormat: .pcmFormatInt16,
-            sampleRate: 24_000,
-            channels: 1,
-            interleaved: true
-        )!
+    public convenience init() { self.init(source: SystemMicSource()) }
+
+    public convenience init(defaultInputDeviceAvailable: @escaping () -> Bool) {
+        self.init(source: SystemMicSource(), inputCheck: defaultInputDeviceAvailable)
+    }
+
+    init(source: MicSource, inputCheck: (() -> Bool)? = nil,
+         control: DispatchQueue = DispatchQueue(label: "ai.miniskydive.mic.control", qos: .userInitiated),
+         clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
+        self.control = control
+        self.clock = clock
+        self.source = source
+        self.inputCheck = inputCheck
+        control.setSpecific(key: queueKey, value: true)
     }
 
     deinit {
-        if let obs = configChangeObserver {
-            NotificationCenter.default.removeObserver(obs)
-        }
+        watchdog?.cancel()
+        pending?.cancel()
+        source.stop()
     }
 
-    public func start() {
-        lock.lock()
-        if isRunning {
-            lock.unlock()
+    public func start() { request(retry: false) }
+    public func retry() { request(retry: true) }
+    public func ensureHealthy() { request(retry: false) }
+
+    private let noDevice = "No default microphone input device found — check System Settings → Sound → Input"
+    private let denied = "Microphone permission denied — check System Settings → Privacy & Security → Microphone"
+
+    private func request(retry: Bool) {
+        // Preserve synchronous reporting for callers supplying a no-device guard.
+        if inputCheck?() == false {
+            stop()
+            onError?(noDevice)
             return
         }
-
-        guard defaultInputDeviceAvailable() else {
-            isRunning = false
-            lock.unlock()
-            NSLog("MiniSkydive: No default audio input device available; skipping microphone capture")
-            onError?("No default microphone input device found — voice input disabled (check System Settings → Sound → Input)")
-            return
-        }
-
-        let status = AVCaptureDevice.authorizationStatus(for: .audio)
-        switch status {
-        case .denied, .restricted:
-            lock.unlock()
-            onError?("Microphone permission denied — enable MiniSkydive in System Settings → Privacy & Security → Microphone")
-            return
-        case .notDetermined:
-            if isRequestingPermission {
-                lock.unlock()
+        control.async { [weak self] in
+            guard let self else { return }
+            if retry {
+                self.failedVoiceRoute = nil
+                self.failures = 0
+            } else if self.wantsCapture {
+                self.checkHealth(checkRoute: true)
                 return
             }
-            isRequestingPermission = true
-            lock.unlock()
-            AVCaptureDevice.requestAccess(for: .audio) { [weak self] granted in
-                guard let self else { return }
-                self.lock.lock()
-                self.isRequestingPermission = false
-                self.lock.unlock()
-                if granted {
-                    DispatchQueue.main.async { self.start() }
-                } else {
-                    self.onError?("Microphone permission denied — enable MiniSkydive in System Settings → Privacy & Security → Microphone")
-                }
-            }
-            return
-        case .authorized:
-            break
-        @unknown default:
-            break
-        }
-
-        let started = startEngineLocked(useAEC: echoCancellation && !aecDisabledByFallback)
-        if !started && echoCancellation && !aecDisabledByFallback {
-            NSLog("MiniSkydive: Retrying microphone capture without VoiceProcessingIO")
-            aecDisabledByFallback = true
-            _ = startEngineLocked(useAEC: false)
-        }
-        let ok = isRunning
-        lock.unlock()
-        if !ok {
-            onError?("Microphone engine failed to start — check System Settings → Sound → Input")
-        }
-    }
-
-    private func startEngineLocked(useAEC: Bool) -> Bool {
-        if let obs = configChangeObserver {
-            NotificationCenter.default.removeObserver(obs)
-            configChangeObserver = nil
-        }
-        isRestartScheduled = false
-        guard defaultInputDeviceAvailable() else {
-            if engine.isRunning {
-                engine.stop()
-            }
-            isRunning = false
-            return false
-        }
-
-        let inputNode = engine.inputNode
-        inputNode.removeTap(onBus: 0)
-        if engine.isRunning {
-            engine.stop()
-        }
-        // Disable VoiceProcessingIO before reset when switching to raw mic, and REUSE `self.engine`
-        // rather than reallocating a new AVAudioEngine — deallocating a VoiceProcessingIO AVAudioEngine
-        // on macOS with USB/virtual audio devices can throw an uncatchable ObjC NSException in
-        // AUGraphNodeIOV3::DeallocateInputBlock() (Issue #21).
-        if !useAEC && voiceProcessingActive {
-            do {
-                try inputNode.setVoiceProcessingEnabled(false)
-            } catch {
-                NSLog("MiniSkydive: Warning disabling VoiceProcessingIO (%@)", error.localizedDescription)
-            }
-        }
-        engine.reset()
-
-        self.converter = nil
-        self.monoSourceFormat = nil
-        self.activeInputFormat = nil
-        self.voiceProcessingActive = false
-        self.consecutiveZeroBuffers = 0
-        self.isDeliveringZeroSilence = false
-
-        // Guard against missing/disconnected input device before invoking VoiceProcessingIO or installTap,
-        // both of which can raise an uncatchable ObjC NSException when hardware format is 0 Hz / 0 ch (Issue #27).
-        let rawInputFmt = inputNode.inputFormat(forBus: 0)
-        guard rawInputFmt.sampleRate > 0 && rawInputFmt.channelCount > 0 else {
-            NSLog("MiniSkydive: Input node has invalid hardware format (%.0f Hz, %d ch); skipping engine start",
-                  rawInputFmt.sampleRate, rawInputFmt.channelCount)
-            isRunning = false
-            return false
-        }
-
-        if useAEC {
-            do {
-                try inputNode.setVoiceProcessingEnabled(true)
-                inputNode.isVoiceProcessingBypassed = false
-                inputNode.isVoiceProcessingAGCEnabled = true
-#if swift(>=5.9)
-                if #available(macOS 14.0, *) {
-                    inputNode.voiceProcessingOtherAudioDuckingConfiguration = AVAudioVoiceProcessingOtherAudioDuckingConfiguration(
-                        enableAdvancedDucking: false,
-                        duckingLevel: .min
-                    )
-                }
-#endif
-                // Swift < 5.9 / macOS 13 lacks the macOS 14-only ducking configuration API;
-                // AEC voice processing itself stays enabled.
-                voiceProcessingActive = true
-            } catch {
-                voiceProcessingActive = false
-                NSLog("MiniSkydive: VoiceProcessing AEC unavailable (%@); using raw mic", error.localizedDescription)
-            }
-        }
-
-        let hwFormat = inputNode.outputFormat(forBus: 0)
-        guard hwFormat.sampleRate > 0 && hwFormat.channelCount > 0 else {
-            NSLog("MiniSkydive: Input node output format invalid after setup (%.0f Hz, %d ch); skipping tap",
-                  hwFormat.sampleRate, hwFormat.channelCount)
-            isRunning = false
-            return false
-        }
-        configureConverter(for: hwFormat)
-
-        let tapBufferFrames = AVAudioFrameCount(max(512, Int(hwFormat.sampleRate * 0.04)))
-        inputNode.removeTap(onBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: tapBufferFrames, format: hwFormat) { [weak self] buffer, _ in
-            self?.processInputBuffer(buffer)
-        }
-
-        do {
-            engine.prepare()
-            try engine.start()
-            isRunning = true
-            lastEngineStartAt = ProcessInfo.processInfo.systemUptime
-            configChangeObserver = NotificationCenter.default.addObserver(
-                forName: .AVAudioEngineConfigurationChange,
-                object: engine,
-                queue: .main
-            ) { [weak self] _ in
-                self?.handleAudioRouteChange()
-            }
-            return true
-        } catch {
-            inputNode.removeTap(onBus: 0)
-            engine.stop()
-            isRunning = false
-            return false
-        }
-    }
-
-    private func handleAudioRouteChange() {
-        lock.lock()
-        guard isRunning else {
-            lock.unlock()
-            return
-        }
-        let now = ProcessInfo.processInfo.systemUptime
-        // Ignore immediate self-triggered configuration-change notifications fired right as the engine starts
-        if (now - lastEngineStartAt) < 0.75 {
-            lock.unlock()
-            return
-        }
-        recentRouteChangeTimestamps = recentRouteChangeTimestamps.filter { (now - $0) <= 8.0 }
-        recentRouteChangeTimestamps.append(now)
-
-        if voiceProcessingActive && !aecDisabledByFallback && recentRouteChangeTimestamps.count >= 2 {
-            NSLog("MiniSkydive: Repeated audio configuration changes with VoiceProcessingIO; falling back to raw microphone")
-            aecDisabledByFallback = true
-            recentRouteChangeTimestamps.removeAll()
-        }
-
-        let delay: TimeInterval = recentRouteChangeTimestamps.count >= 4 ? 2.0 : 0.40
-        restartGeneration &+= 1
-        let gen = restartGeneration
-        isRestartScheduled = true
-        if let obs = configChangeObserver {
-            NotificationCenter.default.removeObserver(obs)
-            configChangeObserver = nil
-        }
-        engine.inputNode.removeTap(onBus: 0)
-        if engine.isRunning {
-            engine.stop()
-        }
-        isRunning = false
-        lock.unlock()
-
-        NSLog("MiniSkydive: Audio hardware configuration changed; restarting microphone stream in %.2fs", delay)
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self else { return }
-            self.lock.lock()
-            let shouldProceed = self.isRestartScheduled && (self.restartGeneration == gen)
-            self.isRestartScheduled = false
-            self.lock.unlock()
-            if shouldProceed {
-                self.start()
-            }
-        }
-    }
-
-    private func fallbackToRawMic() {
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.lock.lock()
-            guard self.isRunning, self.voiceProcessingActive, !self.aecDisabledByFallback else {
-                self.lock.unlock()
-                return
-            }
-            NSLog("MiniSkydive: VoiceProcessingIO delivered silent zeros; switching automatically to raw microphone")
-            self.aecDisabledByFallback = true
-            self.isRunning = false
-            _ = self.startEngineLocked(useAEC: false)
-            self.lock.unlock()
+            self.wantsCapture = true
+            self.begin()
         }
     }
 
     public func stop() {
-        lock.lock()
-        defer { lock.unlock() }
-        restartGeneration &+= 1
-        isRestartScheduled = false
-        if let obs = configChangeObserver {
-            NotificationCenter.default.removeObserver(obs)
-            configChangeObserver = nil
-        }
-        guard isRunning else { return }
-        engine.inputNode.removeTap(onBus: 0)
-        engine.stop()
-        isRunning = false
+        if DispatchQueue.getSpecific(key: queueKey) != nil { shutdown() }
+        else { control.sync { shutdown() } }
     }
 
-    private func configureConverter(for input: AVAudioFormat) {
-        // Apple Silicon VoiceProcessingIO and multi-channel audio interfaces expose >1 deinterleaved
-        // Float32 channels without a channel layout; extract the active mono channel first.
-        if input.channelCount > 1,
-           input.commonFormat == .pcmFormatFloat32,
-           !input.isInterleaved,
-           let mono = AVAudioFormat(standardFormatWithSampleRate: input.sampleRate, channels: 1),
-           let conv = AVAudioConverter(from: mono, to: targetFormat) {
-            activeInputFormat = input
-            monoSourceFormat = mono
-            converter = conv
-            return
-        }
-        if let conv = AVAudioConverter(from: input, to: targetFormat) {
-            if input.channelCount > 1 {
-                conv.channelMap = [0]
-            }
-            activeInputFormat = input
-            monoSourceFormat = nil
-            converter = conv
-        }
+    private func shutdown() {
+        wantsCapture = false
+        failedVoiceRoute = nil
+        failures = 0
+        invalidate()
+        route = nil
     }
 
-    private func processInputBuffer(_ inputBuffer: AVAudioPCMBuffer) {
-        guard !isMuted else {
-            onPCMChunk?(Data(), 0)
+    private func publish(running: Bool, voice: Bool, stalled: Bool = false) {
+        let changed = lock.withLock {
+            let changed = status.voice != voice
+            status.running = running
+            status.restarting = wantsCapture && !running
+            status.stalled = stalled
+            status.voice = voice
+            return changed
+        }
+        if changed { onVoiceProcessingChanged?(voice) }
+    }
+
+    private func invalidate() {
+        generation &+= 1
+        pending?.cancel()
+        pending = nil
+        watchdog?.cancel()
+        watchdog = nil
+        health = nil
+        packets = MicPackets()
+        backend = .waiting
+        publish(running: false, voice: false, stalled: wantsCapture && isDeliveringZeroSilence)
+        source.stop()
+    }
+
+    private func begin(fallbackFrom failed: RouteKey? = nil) {
+        invalidate()
+        guard wantsCapture else { return }
+        let gen = generation
+        let next = inputCheck?() == false ? nil : source.route
+        if next != route {
+            failedVoiceRoute = nil
+            failures = 0
+        }
+        route = next
+        // Only the same route may fall straight through to direct capture.
+        // A different route needs time to settle before trying VoiceProcessingIO again.
+        if let failed, failed != next {
+            schedule(after: 0.4)
             return
         }
-        if converter == nil || activeInputFormat != inputBuffer.format {
-            configureConverter(for: inputBuffer.format)
-        }
-        guard let converter else { return }
-
-        var source = inputBuffer
-        if let monoFmt = monoSourceFormat,
-           let src = inputBuffer.floatChannelData,
-           inputBuffer.frameLength > 0,
-           let monoBuf = AVAudioPCMBuffer(pcmFormat: monoFmt, frameCapacity: inputBuffer.frameLength),
-           let dst = monoBuf.floatChannelData {
-            monoBuf.frameLength = inputBuffer.frameLength
-            let chCount = Int(inputBuffer.format.channelCount)
-            let frameLen = Int(inputBuffer.frameLength)
-            // Pick channel 0 when active, or automatically select the loudest non-zero channel
-            var bestCh = 0
-            var bestPeak: Float = 0
-            let probeCount = min(frameLen, 128)
-            for c in 0..<max(1, chCount) {
-                var peak: Float = 0
-                for i in 0..<probeCount {
-                    let v = abs(src[c][i])
-                    if v > peak { peak = v }
-                }
-                if peak > bestPeak {
-                    bestPeak = peak
-                    bestCh = c
-                    if c == 0 && peak > 1e-5 { break }
-                }
-            }
-            memcpy(dst[0], src[bestCh], frameLen * MemoryLayout<Float>.size)
-            source = monoBuf
-        }
-
-        let ratio = targetFormat.sampleRate / max(1.0, source.format.sampleRate)
-        let capacity = AVAudioFrameCount(max(256, Int(ceil(Double(source.frameLength) * ratio)) + 64))
-        guard let outBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: capacity) else { return }
-
-        var supplied = false
-        var convError: NSError?
-        let status = converter.convert(to: outBuffer, error: &convError) { _, outStatus in
-            if supplied {
-                outStatus.pointee = .noDataNow
-                return nil
-            }
-            supplied = true
-            outStatus.pointee = .haveData
-            return source
-        }
-
-        guard status != .error, convError == nil, outBuffer.frameLength > 0,
-              let channelPtr = outBuffer.int16ChannelData?[0] else {
+        guard let next, next.input.usable else {
+            recover(noDevice)
             return
         }
-
-        let sampleCount = Int(outBuffer.frameLength)
-        let byteCount = sampleCount * MemoryLayout<Int16>.size
-        let pcmData = Data(bytes: channelPtr, count: byteCount)
-
-        var sumSq: Double = 0
-        for i in 0..<sampleCount {
-            let s = Double(channelPtr[i]) / 32768.0
-            sumSq += s * s
+        monitorRoute()
+        switch source.permission {
+        case .authorized: break
+        case .notDetermined:
+            source.requestPermission { [weak self] granted in
+                self?.control.async { [weak self] in
+                    guard let self, self.generation == gen, self.wantsCapture else { return }
+                    if granted { self.begin() } else { self.permissionDenied() }
+                }
+            }
+            return
+        default:
+            permissionDenied()
+            return
         }
-        if sumSq == 0 {
-            consecutiveZeroBuffers += 1
-            if voiceProcessingActive && !aecDisabledByFallback && consecutiveZeroBuffers == 35 {
-                // Virtual audio drivers (ToDesk/Sunlogin/Tencent Meeting/HDMI) can zero out VoiceProcessingIO;
-                // automatically switch to raw mic capture instead of staying silent!
-                fallbackToRawMic()
+        backend = next.backend(echoCancellation: echoCancellation, failedVoiceRoute: failedVoiceRoute)
+        let samples = MicSamples(control: control) { [weak self] data, time in
+            self?.received(data, at: time, generation: gen)
+        }
+        do {
+            try source.start(next, backend: backend, samples: samples) { [weak self] forced in
+                self?.control.async { [weak self] in self?.changed(gen, forced: forced) }
+            }
+            guard source.running else {
+                recover("Microphone did not start — check the input device")
                 return
             }
-            if consecutiveZeroBuffers == 75 {
-                isDeliveringZeroSilence = true
-                NSLog("MiniSkydive: Microphone input delivered 75 consecutive silent buffers (check System Settings -> Sound -> Input)")
-            }
-        } else {
-            consecutiveZeroBuffers = 0
-            if isDeliveringZeroSilence {
-                isDeliveringZeroSilence = false
-            }
+        } catch {
+            recover("Microphone failed to start — check System Settings → Sound → Input")
+            return
         }
-        let rms = sqrt(sumSq / Double(max(1, sampleCount)))
-        // Boost gently into visual 0...1 range
-        let visualLevel = Float(min(1.0, rms * 6.5))
+        health = MicHealth(started: clock())
+        let timer = DispatchSource.makeTimerSource(queue: control)
+        timer.schedule(deadline: .now() + 0.25, repeating: 0.25)
+        timer.setEventHandler { [weak self] in
+            guard let self, self.generation == gen else { return }
+            self.checkHealth()
+        }
+        watchdog = timer
+        timer.resume()
+    }
 
-        onPCMChunk?(pcmData, visualLevel)
+    private func permissionDenied() {
+        shutdown()
+        onError?(denied)
+    }
+
+    private func received(_ data: Data?, at time: TimeInterval, generation gen: UInt64) {
+        guard gen == generation, wantsCapture, health?.received(data, at: time) == true,
+              let data else { return }
+        failures = 0
+        if !isRunning {
+            guard source.running else {
+                changed(gen, forced: true)
+                return
+            }
+            publish(running: true, voice: backend == .voiceIO)
+        }
+        guard !isMuted else { packets = MicPackets(); return }
+        for (pcm, level) in packets.append(data) {
+            guard generation == gen, !isMuted else { return }
+            onPCMChunk?(pcm, level)
+        }
+    }
+
+    private func checkHealth(checkRoute: Bool = false) {
+        guard wantsCapture, let health else { return }
+        if !source.running || health.stalled(at: clock()) {
+            recover(health.lastCallback == nil ? "No microphone callbacks — check the input device" :
+                        "Microphone stopped delivering PCM — check the input device")
+        } else if checkRoute {
+            changed(generation, forced: false)
+        }
+    }
+
+    private func monitorRoute() {
+        let gen = generation
+        source.monitor(route, queue: control) { [weak self] in
+            // Never tear down listeners from within the CoreAudio block itself.
+            self?.control.async { [weak self] in self?.changed(gen, forced: false) }
+        }
+    }
+
+    private func changed(_ gen: UInt64, forced: Bool) {
+        guard wantsCapture, gen == generation else { return }
+        let next = source.route
+        if next != route {
+            invalidate()
+            route = next
+            failedVoiceRoute = nil
+            failures = 0
+            schedule(after: 0.4)
+        } else if forced || (health != nil && !source.running) {
+            recover("Microphone stopped — check the input device")
+        }
+    }
+
+    private func recover(_ message: String) {
+        if backend == .voiceIO, let route {
+            failedVoiceRoute = route
+            begin(fallbackFrom: route)
+            return
+        }
+        failures = min(5, failures + 1)
+        invalidate()
+        guard wantsCapture else { return }
+        publish(running: false, voice: false, stalled: failures >= 2)
+        if failures == 1 || failures == 2 { onError?(message) }
+        schedule(after: min(5, 0.4 * pow(2, Double(failures - 1))))
+    }
+
+    private func schedule(after delay: TimeInterval) {
+        guard wantsCapture else { return }
+        monitorRoute()
+        let gen = generation
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, self.wantsCapture, self.generation == gen else { return }
+            self.begin()
+        }
+        pending = work
+        control.asyncAfter(deadline: .now() + delay, execute: work)
     }
 }

@@ -1,5 +1,6 @@
 """Offline navigation smoke test. Run with Python Playwright and installed Chromium."""
 from pathlib import Path
+import json
 import sys
 import math
 from playwright.sync_api import sync_playwright
@@ -34,6 +35,53 @@ def check_guide(scope, close):
     assert all(step in prompt for step in steps), steps
     scope.locator('#copy').wait_for(state='visible')
     scope.locator(close).click()
+
+
+def check_records(page):
+    page.click('[href="#stop"]')
+    page.click('#btnRecords')
+    assert page.locator('#exportSummaries').count() == 0
+    assert page.get_by_role('dialog', name='Local records').is_visible()
+    page.click('#close')
+    page.click('#guide')
+    assert page.get_by_role('dialog', name='Rules & scoring').is_visible()
+    page.click('#close')
+    legacy = dict(id='stop', name='Previous', role='human', plan='Single · L1',
+                  date='2026-01-01T00:00:00Z', score=640)
+    page.evaluate("""old => localStorage.setItem('lca.2.history', JSON.stringify([
+        {...old, events: ['omit']}, ...Array(149).fill({...old, id: 'studio'})
+    ]))""", legacy)
+    page.click('#choose')
+    page.click('#role [data-value=agent]')
+    page.click('#mode [data-value=single]')
+    page.click('#level [data-value="3"]')
+    page.click('#seedMode [data-value=custom]')
+    page.fill('#seed', 'compare-03')
+    page.click('#save')
+    page.click('#start')
+    page.keyboard.press('Space')
+    with page.expect_download() as log:
+        page.click('#download')
+    assert log.value.suggested_filename == 'SkyDive-Arena-stop-agent.json'
+    report = json.loads(log.value.path().read_text(encoding='utf-8'))
+    assert report['events']
+    page.click('#btnRecords')
+    assert page.locator('#settings .metric').count() == 2
+    with page.expect_download() as saved:
+        page.click('#exportSummaries')
+    assert saved.value.suggested_filename == 'SkyDive-Arena-stop-summaries.json'
+    data = json.loads(saved.value.path().read_text(encoding='utf-8'))
+    assert data['id'] == 'stop'
+    latest, previous = data['summaries']
+    assert latest['role'] == 'agent' and latest['score'] == report['score']
+    assert latest['version'] == report['version'] and latest['roundCount'] == 1
+    assert latest['seed'] == 'compare-03' and latest['mode'] == 'single'
+    assert latest['lang'] == 'en' and latest['edition'] == 'classic'
+    assert latest['initialLevel'] == latest['level'] == 3
+    assert previous['name'] == legacy['name'] and previous['score'] == legacy['score']
+    assert previous['seed'] is None and previous['initialLevel'] is None
+    assert all('events' not in row for row in data['summaries'])
+    assert page.evaluate("JSON.parse(localStorage.getItem('lca.2.history')).length") == 150
 
 
 def check(page, path):
@@ -117,6 +165,7 @@ def check(page, path):
             page.click('#backHome')
             page.wait_for_selector('.tile')
         page.click('#lang')
+    check_records(page)
     assert not errors, errors
     print('OK',path)
 

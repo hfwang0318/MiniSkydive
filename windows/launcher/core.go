@@ -3,6 +3,7 @@ package launcher
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -93,24 +95,41 @@ func ExtractZipSafely(zipBytes []byte, destDir string, stripPrefix string) (int,
 	return written, nil
 }
 
+func newHealthClient() *http.Client {
+	return &http.Client{Transport: &http.Transport{Proxy: nil}}
+}
+
 // IsHealthyMiniSkydive checks whether healthURL returns HTTP 200 with a MiniSkydive JSON status payload.
 func IsHealthyMiniSkydive(healthURL string, reqTimeout time.Duration) bool {
+	client := newHealthClient()
+	defer client.CloseIdleConnections()
+	return isHealthyMiniSkydive(client, healthURL, reqTimeout)
+}
+
+func isHealthyMiniSkydive(client *http.Client, healthURL string, reqTimeout time.Duration) bool {
 	if reqTimeout <= 0 {
 		reqTimeout = 900 * time.Millisecond
 	}
-	client := &http.Client{
-		Timeout:   reqTimeout,
-		Transport: &http.Transport{Proxy: nil},
+	ctx, cancel := context.WithTimeout(context.Background(), reqTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, healthURL, nil)
+	if err != nil {
+		return false
 	}
-	resp, err := client.Get(healthURL)
+	resp, err := client.Do(req)
 	if err != nil {
 		return false
 	}
 	defer resp.Body.Close()
+	const maxBody = 4096
 	if resp.StatusCode != http.StatusOK {
+		// Drain small errors for keep-alive, but don't wait on an open-ended stream.
+		if resp.ContentLength > 0 && resp.ContentLength <= maxBody {
+			_, _ = io.CopyN(io.Discard, resp.Body, resp.ContentLength)
+		}
 		return false
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBody))
 	if err != nil {
 		return false
 	}
@@ -143,18 +162,20 @@ func formatProcessExit(err error) string {
 // WaitForBrainReady polls healthURL until HTTP 200 is returned, procDone signals premature process exit,
 // or timeout expires.
 func WaitForBrainReady(healthURL string, timeout time.Duration, interval time.Duration, procDone <-chan error) error {
+	client := newHealthClient()
+	defer client.CloseIdleConnections()
 	if interval <= 0 {
 		interval = 250 * time.Millisecond
 	}
 	deadline := time.Now().Add(timeout)
 	for {
-		if IsHealthyMiniSkydive(healthURL, 900*time.Millisecond) {
+		if isHealthyMiniSkydive(client, healthURL, 900*time.Millisecond) {
 			return nil
 		}
 		if procDone != nil {
 			select {
 			case exitErr := <-procDone:
-				if IsHealthyMiniSkydive(healthURL, 500*time.Millisecond) {
+				if isHealthyMiniSkydive(client, healthURL, 500*time.Millisecond) {
 					return nil
 				}
 				return fmt.Errorf("local runtime process exited prematurely (%s)", formatProcessExit(exitErr))
@@ -174,7 +195,7 @@ func WaitForBrainReady(healthURL string, timeout time.Duration, interval time.Du
 			select {
 			case exitErr := <-procDone:
 				timer.Stop()
-				if IsHealthyMiniSkydive(healthURL, 500*time.Millisecond) {
+				if isHealthyMiniSkydive(client, healthURL, 500*time.Millisecond) {
 					return nil
 				}
 				return fmt.Errorf("local runtime process exited prematurely (%s)", formatProcessExit(exitErr))
@@ -209,11 +230,13 @@ func CanBindLoopbackPort(port int) bool {
 // or if it can be bound cleanly; otherwise it automatically falls back to an available loopback port
 // so Windows Hyper-V/WSL2 WinNAT port reservations or port conflicts on 8790 never break startup.
 func SelectRuntimePort(preferredPort int) (port int, alreadyRunning bool, err error) {
+	client := newHealthClient()
+	defer client.CloseIdleConnections()
 	if preferredPort <= 0 {
 		preferredPort = DefaultPort
 	}
 	prefHealth := fmt.Sprintf("http://127.0.0.1:%d/health", preferredPort)
-	if IsHealthyMiniSkydive(prefHealth, 500*time.Millisecond) {
+	if isHealthyMiniSkydive(client, prefHealth, 500*time.Millisecond) {
 		return preferredPort, true, nil
 	}
 	if CanBindLoopbackPort(preferredPort) {
@@ -224,7 +247,7 @@ func SelectRuntimePort(preferredPort int) (port int, alreadyRunning bool, err er
 		if cand > 65535 {
 			break
 		}
-		if IsHealthyMiniSkydive(fmt.Sprintf("http://127.0.0.1:%d/health", cand), 150*time.Millisecond) {
+		if isHealthyMiniSkydive(client, fmt.Sprintf("http://127.0.0.1:%d/health", cand), 150*time.Millisecond) {
 			return cand, true, nil
 		}
 		if CanBindLoopbackPort(cand) {
@@ -293,19 +316,42 @@ func ReadLogTail(logPath string, maxBytes int) string {
 	if maxBytes <= 0 {
 		maxBytes = 600
 	}
-	data, err := os.ReadFile(logPath)
-	if err != nil || len(data) == 0 {
+	f, err := os.Open(logPath)
+	if err != nil {
 		return ""
 	}
-	trimmed := bytes.TrimSpace(data)
-	if len(trimmed) > maxBytes {
-		sub := trimmed[len(trimmed)-maxBytes:]
-		if idx := bytes.IndexByte(sub, '\n'); idx >= 0 && idx+1 < len(sub) {
-			sub = sub[idx+1:]
-		}
-		trimmed = sub
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() == 0 {
+		return ""
 	}
-	return strings.TrimSpace(string(trimmed))
+	return readLogTail(f, info.Size(), maxBytes)
+}
+
+func readLogTail(r io.ReaderAt, size int64, maxBytes int) string {
+	// Allow for trailing whitespace and the line boundary before the tail,
+	// without scanning arbitrarily far back through a large log.
+	const lookback = 4096
+	tailStart := max(int64(0), size-int64(maxBytes))
+	offset := max(int64(0), tailStart-lookback)
+	data := make([]byte, size-offset)
+	n, err := r.ReadAt(data, offset)
+	// The log may have been truncated since Stat.
+	if err != nil && err != io.EOF {
+		return ""
+	}
+	trimmed := bytes.TrimSpace(data[:n])
+	start := max(0, len(trimmed)-maxBytes)
+	if start > 0 && trimmed[start-1] != '\n' {
+		if idx := bytes.IndexByte(trimmed[start:], '\n'); idx >= 0 {
+			start += idx + 1
+		}
+	}
+	// Either the read window or the output limit may split a UTF-8 rune.
+	for start < len(trimmed) && !utf8.RuneStart(trimmed[start]) {
+		start++
+	}
+	return strings.TrimSpace(string(trimmed[start:]))
 }
 
 // ResolveInstallDir chooses `%LOCALAPPDATA%\Programs\MiniSkydive` on Windows.

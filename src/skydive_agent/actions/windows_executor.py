@@ -19,8 +19,10 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import webbrowser
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -406,6 +408,52 @@ def _get_uipi_dlls() -> tuple[Any, Any, Any, Any, bool]:
     )
 
 
+_GDI_DLL_CACHE: tuple[Any, Any] | None = None
+
+
+def _get_gdi_dlls() -> tuple[Any, Any]:
+    """Return 64-bit prototype-safe `(user32, gdi32)` instances for GDI screen-capture fallback."""
+    global _GDI_DLL_CACHE
+    windll = getattr(ctypes, "windll", None)
+    win_dll_cls = getattr(ctypes, "WinDLL", None)
+    lib_loader_cls = getattr(ctypes, "LibraryLoader", None)
+    if win_dll_cls is not None and lib_loader_cls is not None and isinstance(windll, lib_loader_cls):
+        if _GDI_DLL_CACHE is None:
+            u32 = win_dll_cls("user32", use_last_error=True)
+            g32 = win_dll_cls("gdi32", use_last_error=True)
+            P = ctypes.c_void_p
+            if hasattr(u32, "GetDC"):
+                u32.GetDC.argtypes = [P]
+                u32.GetDC.restype = P
+            if hasattr(u32, "ReleaseDC"):
+                u32.ReleaseDC.argtypes = [P, P]
+                u32.ReleaseDC.restype = ctypes.c_int
+            if hasattr(g32, "CreateCompatibleDC"):
+                g32.CreateCompatibleDC.argtypes = [P]
+                g32.CreateCompatibleDC.restype = P
+            if hasattr(g32, "CreateDIBSection"):
+                g32.CreateDIBSection.argtypes = [P, P, ctypes.c_uint32, ctypes.POINTER(P), P, ctypes.c_uint32]
+                g32.CreateDIBSection.restype = P
+            if hasattr(g32, "SelectObject"):
+                g32.SelectObject.argtypes = [P, P]
+                g32.SelectObject.restype = P
+            if hasattr(g32, "BitBlt"):
+                g32.BitBlt.argtypes = [
+                    P, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                    P, ctypes.c_int, ctypes.c_int, ctypes.c_uint32,
+                ]
+                g32.BitBlt.restype = ctypes.c_int
+            if hasattr(g32, "DeleteObject"):
+                g32.DeleteObject.argtypes = [P]
+                g32.DeleteObject.restype = ctypes.c_int
+            if hasattr(g32, "DeleteDC"):
+                g32.DeleteDC.argtypes = [P]
+                g32.DeleteDC.restype = ctypes.c_int
+            _GDI_DLL_CACHE = (u32, g32)
+        return _GDI_DLL_CACHE
+    return (getattr(windll, "user32", None), getattr(windll, "gdi32", None))
+
+
 def _last_win32_error(kernel32: Any, use_ctypes_last_error: bool, default: int = 0) -> int:
     if use_ctypes_last_error and hasattr(ctypes, "get_last_error"):
         return int(ctypes.get_last_error())
@@ -633,23 +681,31 @@ def enable_windows_dpi_awareness() -> None:
     global _DPI_INITIALIZED
     if _DPI_INITIALIZED or sys.platform != "win32":
         return
-    _DPI_INITIALIZED = True
     try:
-        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
-        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (DPI_AWARENESS_CONTEXT)-4
-        if hasattr(user32, "SetProcessDpiAwarenessContext"):
-            if user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4 & ((1 << (ctypes.sizeof(ctypes.c_void_p) * 8)) - 1))):
-                return
-    except Exception:
-        pass
-    try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # type: ignore[attr-defined]
+        user32 = ctypes.windll.user32
+    except (AttributeError, OSError):
         return
-    except Exception:
+    try:
+        if user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):  # PMv2
+            _DPI_INITIALIZED = True
+            return
+        # A manifest or the host may already have set per-monitor awareness.
+        context = user32.GetThreadDpiAwarenessContext
+        context.restype = ctypes.c_void_p
+        if user32.GetAwarenessFromDpiAwarenessContext(ctypes.c_void_p(context())) == 2:
+            _DPI_INITIALIZED = True
+            return
+    except (AttributeError, OSError, TypeError):
         pass
     try:
-        ctypes.windll.user32.SetProcessDPIAware()  # type: ignore[attr-defined]
-    except Exception:
+        if ctypes.windll.shcore.SetProcessDpiAwareness(2) == 0:  # S_OK
+            _DPI_INITIALIZED = True
+            return
+    except (AttributeError, OSError):
+        pass
+    try:
+        _DPI_INITIALIZED = bool(user32.SetProcessDPIAware())
+    except (AttributeError, OSError):
         pass
 
 
@@ -674,6 +730,21 @@ def get_windows_primary_bounds() -> tuple[int, int, int, int]:
 
 def get_windows_virtual_bounds() -> tuple[int, int, int, int]:
     """Return `(vx, vy, vw, vh)` across the entire Windows virtual desktop."""
+    sim_raw = os.environ.get("MINISKYDIVE_SIM_DISPLAYS", "").strip()
+    if sim_raw:
+        try:
+            import json as _json
+
+            mons = _json.loads(sim_raw)
+            if isinstance(mons, list) and mons:
+                min_x = min(int(m["left"]) for m in mons)
+                min_y = min(int(m["top"]) for m in mons)
+                max_x = max(int(m["left"]) + int(m["width"]) for m in mons)
+                max_y = max(int(m["top"]) + int(m["height"]) for m in mons)
+                if max_x > min_x and max_y > min_y:
+                    return (min_x, min_y, max_x - min_x, max_y - min_y)
+        except Exception:
+            pass
     if sys.platform != "win32":
         return (0, 0, 1920, 1080)
     enable_windows_dpi_awareness()
@@ -685,6 +756,184 @@ def get_windows_virtual_bounds() -> tuple[int, int, int, int]:
     if vw <= 0 or vh <= 0:
         return get_windows_primary_bounds()
     return (vx, vy, vw, vh)
+
+
+class _RECT(ctypes.Structure):
+    _fields_ = [
+        ("left", ctypes.c_long),
+        ("top", ctypes.c_long),
+        ("right", ctypes.c_long),
+        ("bottom", ctypes.c_long),
+    ]
+
+
+class _MONITORINFOEXW(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.c_uint32),
+        ("rcMonitor", _RECT),
+        ("rcWork", _RECT),
+        ("dwFlags", ctypes.c_uint32),
+        ("szDevice", ctypes.c_wchar * 32),
+    ]
+
+
+def _get_windows_cursor_pos() -> tuple[int, int] | None:
+    sim_cur = os.environ.get("MINISKYDIVE_SIM_CURSOR", "").strip()
+    if "," in sim_cur:
+        try:
+            cx, cy = (int(p.strip()) for p in sim_cur.split(",", 1))
+            return (cx, cy)
+        except Exception:
+            pass
+    if sys.platform != "win32":
+        return None
+    try:
+        pt = _POINT(0, 0)
+        if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):  # type: ignore[attr-defined]
+            return (int(pt.x), int(pt.y))
+    except Exception:
+        pass
+    return None
+
+
+def list_windows_displays() -> list[dict[str, Any]]:
+    """Enumerate all connected Windows monitors with virtual-desktop coordinates (supports negative origins)."""
+    cursor = _get_windows_cursor_pos()
+    raw_list: list[dict[str, Any]] = []
+
+    sim_raw = os.environ.get("MINISKYDIVE_SIM_DISPLAYS", "").strip()
+    if sim_raw:
+        try:
+            import json as _json
+
+            parsed = _json.loads(sim_raw)
+            if isinstance(parsed, list):
+                for idx, item in enumerate(parsed, start=1):
+                    lx, ty = int(item["left"]), int(item["top"])
+                    w, h = max(1, int(item["width"])), max(1, int(item["height"]))
+                    is_pri = bool(item.get("primary", lx == 0 and ty == 0))
+                    raw_list.append(
+                        {
+                            "id": str(item.get("id") or idx),
+                            "index": idx,
+                            "left": lx,
+                            "top": ty,
+                            "width": w,
+                            "height": h,
+                            "primary": is_pri,
+                            "device": str(item.get("device") or f"DISPLAY{idx}"),
+                        }
+                    )
+        except Exception:
+            raw_list = []
+
+    if not raw_list and sys.platform == "win32":
+        enable_windows_dpi_awareness()
+        user32 = getattr(ctypes.windll, "user32", None)  # type: ignore[attr-defined]
+        if user32 is not None and hasattr(user32, "EnumDisplayMonitors") and hasattr(user32, "GetMonitorInfoW"):
+            try:
+                collected: list[dict[str, Any]] = []
+                cb_type = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(_RECT), ctypes.c_void_p)  # type: ignore[attr-defined]
+
+                def _on_mon(hmon: int, _hdc: int, _lprect: Any, _lparam: int) -> int:
+                    mi = _MONITORINFOEXW()
+                    mi.cbSize = ctypes.sizeof(_MONITORINFOEXW)
+                    if user32.GetMonitorInfoW(ctypes.c_void_p(hmon), ctypes.byref(mi)):
+                        lx = int(mi.rcMonitor.left)
+                        ty = int(mi.rcMonitor.top)
+                        w = max(1, int(mi.rcMonitor.right - mi.rcMonitor.left))
+                        h = max(1, int(mi.rcMonitor.bottom - mi.rcMonitor.top))
+                        is_pri = bool(mi.dwFlags & 1)
+                        collected.append(
+                            {
+                                "left": lx,
+                                "top": ty,
+                                "width": w,
+                                "height": h,
+                                "primary": is_pri,
+                                "device": str(mi.szDevice or "").strip(),
+                            }
+                        )
+                    return 1
+
+                cb = cb_type(_on_mon)
+                user32.EnumDisplayMonitors(None, None, cb, 0)
+                # Sort primary first, then left-to-right, top-to-bottom for deterministic Display 1, 2, ...
+                collected.sort(key=lambda m: (0 if m["primary"] else 1, m["left"], m["top"]))
+                for idx, item in enumerate(collected, start=1):
+                    raw_list.append({"id": str(idx), "index": idx, **item})
+            except Exception:
+                raw_list = []
+
+    if not raw_list:
+        try:
+            import mss  # type: ignore[import-not-found]
+
+            with mss.mss() as sct:
+                for idx, m in enumerate(sct.monitors[1:], start=1):
+                    lx, ty = int(m["left"]), int(m["top"])
+                    w, h = max(1, int(m["width"])), max(1, int(m["height"]))
+                    raw_list.append(
+                        {
+                            "id": str(idx),
+                            "index": idx,
+                            "left": lx,
+                            "top": ty,
+                            "width": w,
+                            "height": h,
+                            "primary": (lx == 0 and ty == 0) or idx == 1,
+                            "device": f"DISPLAY{idx}",
+                        }
+                    )
+        except Exception:
+            pass
+
+    if not raw_list:
+        ox, oy, pw, ph = get_windows_primary_bounds()
+        raw_list = [{"id": "1", "index": 1, "left": ox, "top": oy, "width": pw, "height": ph, "primary": True, "device": "DISPLAY1"}]
+
+    out: list[dict[str, Any]] = []
+    any_active = False
+    for m in raw_list:
+        lx, ty, w, h = m["left"], m["top"], m["width"], m["height"]
+        is_act = bool(cursor is not None and lx <= cursor[0] < lx + w and ty <= cursor[1] < ty + h)
+        if is_act:
+            any_active = True
+        label = f"Display {m['index']}" + (" (Primary)" if m["primary"] else "") + f" · {w}×{h} @ ({lx},{ty})"
+        out.append({**m, "name": label, "active": is_act})
+    if not any_active and out:
+        for m in out:
+            if m["primary"]:
+                m["active"] = True
+                break
+        else:
+            out[0]["active"] = True
+    return out
+
+
+def resolve_windows_display(display_target: str = "auto") -> dict[str, Any]:
+    """Resolve `display_target` (`'auto'` cursor-active monitor, 1-based index `'1'`/`'2'`, or device name)."""
+    displays = list_windows_displays()
+    t = (display_target or "auto").strip().lower()
+    if t and t != "auto":
+        # Pass 1: exact 1-based index / logical ID match across all monitors first
+        # so primary monitor with adapter `\\.\DISPLAY2` never hijacks `display_target="2"`.
+        for d in displays:
+            if str(d["id"]).lower() == t or str(d["index"]) == t:
+                return d
+        # Pass 2: explicit Win32 device name match (e.g. `\\.\display2` or `display2`)
+        if not t.isdigit():
+            for d in displays:
+                dev = str(d.get("device", "")).lower()
+                if dev == t or dev.endswith("\\" + t):
+                    return d
+    for d in displays:
+        if d.get("active"):
+            return d
+    for d in displays:
+        if d.get("primary"):
+            return d
+    return displays[0]
 
 
 def check_windows_permissions() -> dict[str, Any]:
@@ -714,27 +963,62 @@ def recent_synthetic_esc(window_s: float = 0.20) -> bool:
     return (time.monotonic() - _LAST_SYNTHETIC_ESC_AT) <= window_s
 
 
-def capture_windows_screen(*, max_edge: int = 1280, jpeg_quality: int = 65, seq: int = 0) -> ScreenFrame:
-    """Capture the primary Windows display via `mss` (if installed) or native Win32 GDI `BitBlt`."""
+@dataclass(frozen=True, slots=True)
+class WindowsScreenImage:
+    """A scaled capture with the physical monitor bounds used to produce it."""
+
+    rgb: Image.Image
+    display_bounds: tuple[int, int, int, int]
+    display_id: str
+
+    def encode(self, *, jpeg_quality: int, seq: int = 0) -> ScreenFrame:
+        out = io.BytesIO()
+        self.rgb.save(out, format="JPEG", quality=max(20, min(95, int(jpeg_quality))), optimize=True)
+        return ScreenFrame(
+            jpeg_bytes=out.getvalue(), width=self.rgb.width, height=self.rgb.height, seq=seq,
+            display_bounds=self.display_bounds, display_id=self.display_id,
+        )
+
+
+def capture_windows_screen(
+    *,
+    max_edge: int = 1280,
+    jpeg_quality: int = 65,
+    seq: int = 0,
+    display_target: str = "auto",
+) -> ScreenFrame:
+    """Always return a JPEG for explicit screenshots, even on a static desktop."""
+    image = capture_windows_image(max_edge=max_edge, display_target=display_target)
+    return image.encode(jpeg_quality=jpeg_quality, seq=seq)
+
+
+def capture_windows_image(*, max_edge: int = 1280, display_target: str = "auto") -> WindowsScreenImage:
+    """Capture the selected or cursor-active Windows display via `mss` or native Win32 GDI `BitBlt`."""
     if sys.platform != "win32" and os.environ.get("MINISKYDIVE_ALLOW_MSS_SIM") != "1":
         raise RuntimeError("capture_windows_screen is only available on Windows")
     enable_windows_dpi_awareness()
+
+    mon_info = resolve_windows_display(display_target)
+    mon_left = int(mon_info["left"])
+    mon_top = int(mon_info["top"])
+    w = max(1, int(mon_info["width"]))
+    h = max(1, int(mon_info["height"]))
+    dbounds = (mon_left, mon_top, w, h)
+    did = str(mon_info["id"])
 
     rgb: Image.Image | None = None
     try:
         import mss  # type: ignore[import-not-found]
 
         with mss.mss() as sct:
-            mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
-            raw = sct.grab(mon)
+            region = {"left": mon_left, "top": mon_top, "width": w, "height": h}
+            raw = sct.grab(region)
             rgb = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
     except Exception:
         rgb = None
 
     if rgb is None:
-        _, _, w, h = get_windows_primary_bounds()
-        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
-        gdi32 = ctypes.windll.gdi32  # type: ignore[attr-defined]
+        user32, gdi32 = _get_gdi_dlls()
         hdc_screen = user32.GetDC(0)
         if not hdc_screen:
             raise RuntimeError("Win32 GetDC(0) failed (desktop may be locked / UAC secure desktop active)")
@@ -762,7 +1046,7 @@ def capture_windows_screen(*, max_edge: int = 1280, jpeg_quality: int = 65, seq:
             raise RuntimeError("Win32 CreateDIBSection failed")
         old_obj = gdi32.SelectObject(hdc_mem, hbmp)
         try:
-            ok = gdi32.BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, 0, 0, SRCCOPY | CAPTUREBLT)
+            ok = gdi32.BitBlt(hdc_mem, 0, 0, w, h, hdc_screen, mon_left, mon_top, SRCCOPY | CAPTUREBLT)
             if not ok:
                 raise RuntimeError("Win32 BitBlt failed")
             buf_bytes = ctypes.string_at(bits_ptr.value, w * h * 4)
@@ -780,12 +1064,7 @@ def capture_windows_screen(*, max_edge: int = 1280, jpeg_quality: int = 65, seq:
         out_w = max(2, int(round(pw * scale)))
         out_h = max(2, int(round(ph * scale)))
         rgb = rgb.resize((out_w, out_h), Image.Resampling.BILINEAR)
-    else:
-        out_w, out_h = pw, ph
-
-    out_buf = io.BytesIO()
-    rgb.save(out_buf, format="JPEG", quality=max(20, min(95, int(jpeg_quality))), optimize=True)
-    return ScreenFrame(jpeg_bytes=out_buf.getvalue(), width=out_w, height=out_h, seq=seq)
+    return WindowsScreenImage(rgb, dbounds, did)
 
 
 def map_windows_coords(
@@ -889,11 +1168,12 @@ def _find_windows_shortcut(name: str) -> str | None:
 
 
 class WindowsExecutor:
-    """Real Windows 10/11 desktop executor via Win32 `SendInput`."""
+    """Real Windows 10/11 desktop executor via Win32 `SendInput` (multi-monitor & negative-origin safe)."""
 
-    def __init__(self, *, app_open_wait_ms: int = 200, coord_space: str = "pixel") -> None:
+    def __init__(self, *, app_open_wait_ms: int = 200, coord_space: str = "pixel", display_target: str = "auto") -> None:
         self.app_open_wait_ms = app_open_wait_ms
         self.coord_space = coord_space
+        self.display_target = display_target
 
     def _send_inputs(self, items: list[_INPUT]) -> None:
         if not items or sys.platform != "win32":
@@ -970,10 +1250,33 @@ class WindowsExecutor:
         ax, ay = normalize_to_win32_absolute(px, py, get_windows_virtual_bounds())
         self._send_inputs([self._mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, ax, ay)])
 
-    def _exec_win32_sync(self, cmd: ActionCommand, frame: ScreenFrame | None) -> None:
+    def _resolve_target_bounds(self, frame: ScreenFrame | None) -> tuple[int, int, int, int]:
+        if frame is not None and frame.display_bounds is not None:
+            return frame.display_bounds
+        target = (self.display_target or "auto").strip()
+        mon = resolve_windows_display(target)
+        return (int(mon["left"]), int(mon["top"]), int(mon["width"]), int(mon["height"]))
+
+    def _map_xy(self, rx: Any, ry: Any, frame: ScreenFrame | None) -> tuple[int, int]:
+        pbounds = self._resolve_target_bounds(frame)
+        return map_windows_coords(rx, ry, frame=frame, primary_bounds=pbounds, coord_space=self.coord_space)
+
+    def _exec_win32_sync(
+        self, cmd: ActionCommand, frame: ScreenFrame | None, stop: threading.Event | None = None,
+    ) -> None:
+        stop = stop or threading.Event()
         enable_windows_dpi_awareness()
         verb = cmd.verb.lower()
-        pbounds = get_windows_primary_bounds()
+        pbounds = self._resolve_target_bounds(frame)
+        if verb not in ("type", "press", "hotkey") and frame and frame.display_id and frame.display_bounds:
+            # A monitor may have moved or disappeared since the referenced image was sent.
+            # Check once per action on this worker, including for a multi-point drag.
+            if not any(
+                str(m["id"]) == str(frame.display_id)
+                and (m["left"], m["top"], m["width"], m["height"]) == pbounds
+                for m in list_windows_displays()
+            ):
+                raise RuntimeError("display_mismatch")
         vbounds = get_windows_virtual_bounds()
 
         def _pt(rx: Any, ry: Any) -> tuple[int, int]:
@@ -983,6 +1286,17 @@ class WindowsExecutor:
             allowed, reason = check_windows_uipi_target(tx, ty)
             if not allowed:
                 raise WindowsUIPIError(reason)
+            if stop.is_set() and verb != "mouse_up":
+                raise asyncio.CancelledError
+
+        def _send(items: list[_INPUT]) -> None:
+            # Releases in finally blocks deliberately bypass this check.
+            if stop.is_set():
+                raise asyncio.CancelledError
+            self._send_inputs(items)
+
+        if stop.is_set() and verb != "mouse_up":
+            return
 
         if verb == "move":
             px, py = _pt(cmd.args["x"], cmd.args["y"])
@@ -993,7 +1307,7 @@ class WindowsExecutor:
             px, py = _pt(cmd.args["x"], cmd.args["y"])
             _guard_uipi(px, py)
             self._move_abs(px, py)
-            time.sleep(0.01)
+            stop.wait(0.01)
             btn = "right" if verb == "right_click" else str(cmd.args.get("button", "left")).lower()
             if btn == "right":
                 down_f, up_f = MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP
@@ -1001,17 +1315,17 @@ class WindowsExecutor:
                 down_f, up_f = MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP
             else:
                 down_f, up_f = MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP
-            self._send_inputs([self._mouse_input(down_f), self._mouse_input(up_f)])
+            _send([self._mouse_input(down_f), self._mouse_input(up_f)])
             if verb == "double_click":
-                time.sleep(0.035)
-                self._send_inputs([self._mouse_input(down_f), self._mouse_input(up_f)])
+                stop.wait(0.035)
+                _send([self._mouse_input(down_f), self._mouse_input(up_f)])
             return
 
         if verb == "mouse_down":
             px, py = _pt(cmd.args["x"], cmd.args["y"])
             _guard_uipi(px, py)
             self._move_abs(px, py)
-            self._send_inputs([self._mouse_input(MOUSEEVENTF_LEFTDOWN)])
+            _send([self._mouse_input(MOUSEEVENTF_LEFTDOWN)])
             return
 
         if verb == "mouse_up":
@@ -1026,8 +1340,8 @@ class WindowsExecutor:
             x2, y2 = _pt(cmd.args["x2"], cmd.args["y2"])
             _guard_uipi(x1, y1)
             self._move_abs(x1, y1)
-            time.sleep(0.015)
-            self._send_inputs([self._mouse_input(MOUSEEVENTF_LEFTDOWN)])
+            stop.wait(0.015)
+            _send([self._mouse_input(MOUSEEVENTF_LEFTDOWN)])
             try:
                 steps = 14
                 for i in range(1, steps + 1):
@@ -1035,8 +1349,8 @@ class WindowsExecutor:
                     ix = int(round(x1 + (x2 - x1) * t))
                     iy = int(round(y1 + (y2 - y1) * t))
                     ax, ay = normalize_to_win32_absolute(ix, iy, vbounds)
-                    self._send_inputs([self._mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, ax, ay)])
-                    time.sleep(0.01)
+                    _send([self._mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, ax, ay)])
+                    stop.wait(0.01)
             finally:
                 self._send_inputs([self._mouse_input(MOUSEEVENTF_LEFTUP)])
             return
@@ -1069,13 +1383,13 @@ class WindowsExecutor:
             if len(pts) >= 2:
                 _guard_uipi(int(round(pts[0][0])), int(round(pts[0][1])))
                 self._move_abs(int(round(pts[0][0])), int(round(pts[0][1])))
-                time.sleep(0.015)
-                self._send_inputs([self._mouse_input(MOUSEEVENTF_LEFTDOWN)])
+                stop.wait(0.015)
+                _send([self._mouse_input(MOUSEEVENTF_LEFTDOWN)])
                 try:
                     for fx, fy in pts[1:]:
                         ax, ay = normalize_to_win32_absolute(int(round(fx)), int(round(fy)), vbounds)
-                        self._send_inputs([self._mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, ax, ay)])
-                        time.sleep(0.006)
+                        _send([self._mouse_input(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, ax, ay)])
+                        stop.wait(0.006)
                 finally:
                     self._send_inputs([self._mouse_input(MOUSEEVENTF_LEFTUP)])
             return
@@ -1097,7 +1411,7 @@ class WindowsExecutor:
                 ticks = scroll_pixels_to_ticks(dx)
                 events.append(self._mouse_input(MOUSEEVENTF_HWHEEL, data=(ticks if dx > 0 else -ticks) * WHEEL_DELTA))
             if events:
-                self._send_inputs(events)
+                _send(events)
             return
 
         if verb == "type":
@@ -1106,9 +1420,9 @@ class WindowsExecutor:
             events = self._unicode_inputs(text)
             # Chunk into batches of 64 events so large text pastes never overflow UIPI input queue
             for idx in range(0, len(events), 64):
-                self._send_inputs(events[idx : idx + 64])
+                _send(events[idx : idx + 64])
                 if idx + 64 < len(events):
-                    time.sleep(0.008)
+                    stop.wait(0.008)
             return
 
         if verb in ("press", "hotkey"):
@@ -1123,14 +1437,14 @@ class WindowsExecutor:
                 if vk is not None:
                     vks.append(vk)
             if not vks and len(raw_keys) == 1:
-                self._send_inputs(self._unicode_inputs(raw_keys[0]))
+                _send(self._unicode_inputs(raw_keys[0]))
                 return
             pressed: list[int] = []
             try:
                 for vk in vks:
-                    self._send_inputs([self._vk_input(vk, up=False)])
+                    _send([self._vk_input(vk, up=False)])
                     pressed.append(vk)
-                    time.sleep(0.006)
+                    stop.wait(0.006)
             finally:
                 for vk in reversed(pressed):
                     self._send_inputs([self._vk_input(vk, up=True)])
@@ -1203,7 +1517,21 @@ class WindowsExecutor:
             if verb == "open_url":
                 await self._open_url(str(cmd.args.get("text", "")))
                 return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
-            await asyncio.to_thread(self._exec_win32_sync, cmd, frame)
+            # Cancelling to_thread only drops its waiter. Drain this action's worker
+            # (including mouse/key releases) before reporting cancellation to Stop.
+            stop = threading.Event()
+            worker = asyncio.create_task(asyncio.to_thread(self._exec_win32_sync, cmd, frame, stop))
+            try:
+                await asyncio.shield(worker)
+            except asyncio.CancelledError:
+                stop.set()
+                drained = asyncio.gather(worker, return_exceptions=True)
+                while not drained.done():
+                    try:
+                        await asyncio.shield(drained)
+                    except asyncio.CancelledError:
+                        continue  # A second Stop must not detach the worker either.
+                raise
             return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
         except Exception as exc:
             return ActionResult(

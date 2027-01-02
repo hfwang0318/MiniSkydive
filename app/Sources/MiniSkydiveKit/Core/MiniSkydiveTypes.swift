@@ -261,16 +261,63 @@ public struct InkDrawInstruction: Equatable, Sendable {
     }
 }
 
+public struct LocalASRProfileInfo: Equatable, Identifiable, Sendable {
+    public let id: String
+    public let title: String
+    public let description: String
+    public let approxMB: Int
+    public let installed: Bool
+    public let downloading: Bool
+    public let progress: Double
+
+    public init(
+        id: String,
+        title: String,
+        description: String = "",
+        approxMB: Int = 220,
+        installed: Bool = false,
+        downloading: Bool = false,
+        progress: Double = 0.0
+    ) {
+        self.id = id
+        self.title = title
+        self.description = description
+        self.approxMB = approxMB
+        self.installed = installed
+        self.downloading = downloading
+        self.progress = progress
+    }
+}
+
+public struct DisplayTargetChoice: Equatable, Identifiable, Sendable {
+    public let id: String
+    public let name: String
+
+    public init(id: String, name: String) {
+        self.id = id
+        self.name = name
+    }
+}
+
 public struct BackendRuntimeConfig: Equatable, Sendable {
     public var llmDialect: String
     public var llmBaseURL: String
     public var llmModel: String
     public var llmHasToken: Bool
     public var virtualCursor: Bool
+    public var displayTarget: String
     public var asrMode: String
+    public var asrLocalProfile: String
     public var asrEndpoint: String
     public var asrModel: String
     public var asrHasToken: Bool
+    public var ttsEnabled: Bool
+    public var ttsMode: String
+    public var ttsEndpoint: String
+    public var ttsModel: String
+    public var ttsVoice: String
+    public var ttsRate: Double
+    public var ttsHasToken: Bool
     public var captureMaxEdge: Int
     public var captureJpegQuality: Int
 
@@ -280,10 +327,19 @@ public struct BackendRuntimeConfig: Equatable, Sendable {
         llmModel: String = "",
         llmHasToken: Bool = false,
         virtualCursor: Bool = true,
+        displayTarget: String = "auto",
         asrMode: String = "local",
-        asrEndpoint: String = "https://api.siliconflow.cn/v1/audio/transcriptions",
-        asrModel: String = "FunAudioLLM/SenseVoiceSmall",
+        asrLocalProfile: String = "sensevoice-small",
+        asrEndpoint: String = "",
+        asrModel: String = "",
         asrHasToken: Bool = false,
+        ttsEnabled: Bool = false,
+        ttsMode: String = "native",
+        ttsEndpoint: String = "",
+        ttsModel: String = "",
+        ttsVoice: String = "",
+        ttsRate: Double = 1.0,
+        ttsHasToken: Bool = false,
         captureMaxEdge: Int = 1280,
         captureJpegQuality: Int = 58
     ) {
@@ -292,10 +348,19 @@ public struct BackendRuntimeConfig: Equatable, Sendable {
         self.llmModel = llmModel
         self.llmHasToken = llmHasToken
         self.virtualCursor = virtualCursor
+        self.displayTarget = displayTarget
         self.asrMode = asrMode
+        self.asrLocalProfile = asrLocalProfile
         self.asrEndpoint = asrEndpoint
         self.asrModel = asrModel
         self.asrHasToken = asrHasToken
+        self.ttsEnabled = ttsEnabled
+        self.ttsMode = ttsMode
+        self.ttsEndpoint = ttsEndpoint
+        self.ttsModel = ttsModel
+        self.ttsVoice = ttsVoice
+        self.ttsRate = ttsRate
+        self.ttsHasToken = ttsHasToken
         self.captureMaxEdge = captureMaxEdge
         self.captureJpegQuality = captureJpegQuality
     }

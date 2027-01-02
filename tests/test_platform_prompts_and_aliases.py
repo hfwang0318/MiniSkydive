@@ -25,6 +25,7 @@ class _PromptCapturingLLM:
     def __init__(self) -> None:
         self.fast_system_prompts: list[str] = []
         self.slow_system_prompts: list[str] = []
+        self.slow_turns: list[str] = []
         self.last_usage: dict[str, Any] = {}
         self.last_ttft_ms: float | None = None
 
@@ -34,6 +35,7 @@ class _PromptCapturingLLM:
 
     async def reflect_low_thinking(self, messages: list[dict[str, Any]]) -> LLMCallResult:
         self.slow_system_prompts.append(str(messages[0]["content"]))
+        self.slow_turns.append(str(messages[-1]["content"]))
         return LLMCallResult(
             content='{"task_completed": true, "should_continue": false, "next_action_plan": ""}',
             reasoning_content="",
@@ -273,3 +275,30 @@ def test_run_bash_cmd_exe_hint_only_on_windows_hosts() -> None:
             prompt = build_system_prompt(target, host_platform=host)
             assert "cmd.exe" not in prompt
             assert "__RUN_BASH_SHELL_HINT__" not in prompt
+
+
+def test_normalized_coords_survive_target_switch_and_reflection(tmp_path: Path) -> None:
+    cfg = AppConfig()
+    cfg.agent.coord_space = "normalized"
+    cfg.agent.device_target = "windows"
+    cfg.agent.auto_capture_screen = False
+    cfg.agent.reflect_mode = "always"
+    cfg.context.persistent_desktop_memory = False
+    llm = _PromptCapturingLLM()
+    rt = SkyDiveRuntime(
+        cfg, llm=llm, asr=MockASR(), executor=DryRunExecutor(),
+        history=HistoryStore(tmp_path / "runs", session_id="normalized-prompt"),
+    )
+    assert "1000 1000" in rt.memory.system_prompt
+    cfg.agent.device_target = "linux"
+    assert rt.sync_target_prompt()
+    expected = build_system_prompt("linux", coord_space="normalized")
+    assert "pixel coordinates" not in expected
+    assert "0..1000, 0..1000" in expected
+    assert "exact screenshot pixel coordinates" in build_system_prompt("linux")
+    asyncio.run(rt.submit_text("test", wait=True))
+    assert llm.fast_system_prompts == [expected]
+    assert llm.slow_system_prompts == [expected]
+
+    assert "pixel coordinates" not in llm.slow_turns[0]
+    assert "normalized coordinates (0..1000 on each axis)" in llm.slow_turns[0]

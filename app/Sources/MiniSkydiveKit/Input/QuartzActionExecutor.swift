@@ -120,6 +120,13 @@ public final class QuartzActionExecutor: @unchecked Sendable {
         return CGPoint(x: min(max(0.0, nx), 1.0), y: min(max(0.0, ny), 1.0))
     }
 
+    /// Convert wire scroll deltas (`dy > 0` scrolls down, `dx > 0` scrolls right, see `prompts.py`)
+    /// to Quartz wheel values, where positive `wheel1` scrolls up and positive `wheel2` scrolls left.
+    /// Mirrors `-dy, -dx` in the Python macOS executor (`actions/executor.py`).
+    public static func quartzWheelDeltas(dx: Int32, dy: Int32) -> (wheel1: Int32, wheel2: Int32) {
+        (-dy, -dx)
+    }
+
     public func execute(
         command: IncomingCommand,
         frameSize: CGSize,
@@ -218,7 +225,8 @@ public final class QuartzActionExecutor: @unchecked Sendable {
             let pt = Self.mapToDisplayPoint(x: x, y: y, frameSize: frameSize, displayBounds: bounds)
             postMouse(.mouseMoved, at: pt, button: .left)
             usleep(10_000)
-            if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) {
+            let wheel = Self.quartzWheelDeltas(dx: dx, dy: dy)
+            if let ev = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 2, wheel1: wheel.wheel1, wheel2: wheel.wheel2, wheel3: 0) {
                 ev.setIntegerValueField(.eventSourceUserData, value: MiniSkydiveConstants.syntheticEventTag)
                 ev.post(tap: .cghidEventTap)
             }

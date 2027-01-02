@@ -27,6 +27,7 @@ from .actions.executor import (
     normalize_device_target,
 )
 from .actions.parser import parse_action_line
+from .config import ensure_loopback_no_proxy
 from .types import ScreenFrame
 
 SERVER_NAME = "skydive-computer-use"
@@ -262,8 +263,8 @@ class SkydiveMCPServer:
                 if not lines:
                     return {"content": [{"type": "text", "text": "No commands provided."}], "isError": True}
 
-                parsed = [c for ln in lines if (c := parse_action_line(ln)) is not None]
-                if not parsed:
+                parsed = [(ln, parse_action_line(ln)) for ln in lines if not ln.lstrip().startswith("#")]
+                if not any(cmd is not None for _, cmd in parsed):
                     return {
                         "content": [{"type": "text", "text": f"Could not parse any valid command from: {lines!r}"}],
                         "isError": True,
@@ -279,7 +280,11 @@ class SkydiveMCPServer:
 
                 results_summary: list[str] = []
                 all_ok = True
-                for cmd in parsed:
+                for line, cmd in parsed:
+                    if cmd is None:
+                        results_summary.append(f"{line} -> ERR(invalid command)")
+                        all_ok = False
+                        continue
                     res = await exe.execute(cmd, self._latest_frame)
                     if not res.ok:
                         all_ok = False
@@ -291,7 +296,11 @@ class SkydiveMCPServer:
 
                 summary_text = "\n".join(results_summary)
                 if args.get("return_screenshot", True) and not use_dry:
-                    frame = self._capture(max_edge=int(args.get("max_edge", 1470)), target=eff_target, adb_serial=eff_serial)
+                    try:
+                        frame = self._capture(max_edge=int(args.get("max_edge", 1470)), target=eff_target, adb_serial=eff_serial)
+                    except Exception as exc:
+                        summary_text += f"\nPost-action screenshot failed: {exc}. Call computer_screenshot to check the current screen."
+                        return {"content": [{"type": "text", "text": summary_text}], "isError": True}
                     return {"content": self._frame_content(frame, summary_text), "isError": not all_ok}
                 return {"content": [{"type": "text", "text": summary_text}], "isError": not all_ok}
 
@@ -320,12 +329,19 @@ class SkydiveMCPServer:
                 base = str(args.get("brain_url") or "http://127.0.0.1:8790").rstrip("/")
                 timeout_s = float(args.get("timeout_s", 60.0))
                 goal = str(args.get("goal") or "").strip()
+                ensure_loopback_no_proxy()
                 async with httpx.AsyncClient(timeout=timeout_s) as client:
                     if not goal:
                         resp = await client.get(f"{base}/health")
                         return {"content": [{"type": "text", "text": resp.text}], "isError": resp.status_code >= 400}
                     resp = await client.post(f"{base}/v1/input/text", json={"text": goal, "wait": True})
-                    return {"content": [{"type": "text", "text": resp.text}], "isError": resp.status_code >= 400}
+                    # The daemon can return a task error inside a successful HTTP response.
+                    try:
+                        result = resp.json()
+                    except ValueError:
+                        result = None
+                    failed = isinstance(result, dict) and result.get("status") == "error"
+                    return {"content": [{"type": "text", "text": resp.text}], "isError": resp.status_code >= 400 or failed}
 
             return {"content": [{"type": "text", "text": f"Unknown tool: {name}"}], "isError": True}
         except Exception as exc:

@@ -231,13 +231,15 @@ def list_android_devices(adb_path: str = "adb") -> list[dict[str, str]]:
     return devices
 
 
+def _requested_android_serial(serial: str) -> str:
+    return serial.strip() or os.environ.get("ANDROID_SERIAL", "").strip()
+
+
 def pick_android_serial(serial: str = "", adb_path: str = "adb") -> str | None:
-    """Resolve an active (`state == 'device'`) ADB serial."""
-    if serial.strip():
-        return serial.strip()
-    env_serial = os.environ.get("ANDROID_SERIAL", "").strip()
-    if env_serial:
-        return env_serial
+    """Use the requested serial, or the first online device when none was specified."""
+    requested = _requested_android_serial(serial)
+    if requested:
+        return requested
     for d in list_android_devices(adb_path):
         if d["state"] == "device":
             return d["serial"]
@@ -276,19 +278,20 @@ def check_android_permissions(serial: str = "", adb_path: str = "adb") -> dict[s
     """Inspect ADB availability, authorized phone status, and physical screen dimensions."""
     adb = resolve_adb_binary(adb_path)
     devices = list_android_devices(adb or adb_path) if adb else []
-    ready_devices = [d for d in devices if d["state"] == "device"]
-    chosen = serial.strip() or (ready_devices[0]["serial"] if ready_devices else None)
-    dims = (_DEVICE_DIMENSIONS.get(chosen) if chosen else None) or (
-        query_android_display_size(chosen or "", adb or adb_path) if chosen else None
-    )
+    ready_serials = [d["serial"] for d in devices if d["state"] == "device"]
+    chosen = _requested_android_serial(serial) or (ready_serials[0] if ready_serials else None)
+    chosen_ready = chosen in ready_serials
+    dims = None
+    if chosen and chosen_ready:
+        dims = _DEVICE_DIMENSIONS.get(chosen) or query_android_display_size(chosen, adb or adb_path)
     return {
         "platform": "android",
         "adb_available": bool(adb),
         "adb_binary": adb,
         "devices": devices,
         "serial": chosen,
-        "screen_recording": bool(chosen and ready_devices),
-        "accessibility": bool(chosen and ready_devices),
+        "screen_recording": chosen_ready,
+        "accessibility": chosen_ready,
         "logical_width": float(dims[0]) if dims else None,
         "logical_height": float(dims[1]) if dims else None,
     }
@@ -459,6 +462,13 @@ class AndroidExecutor:
             (err_b or b"").decode("utf-8", errors="replace").strip(),
         )
 
+    async def _checked_input(self, adb: str, target: str, shell_cmd: str, *, timeout: float = 8.0) -> None:
+        """Check the final input attempt. Probes and retryable commands use _adb_shell directly."""
+        rc, out, err = await self._adb_shell(adb, target, shell_cmd, timeout=timeout)
+        if rc != 0:
+            detail = err or out or "no diagnostic output"
+            raise RuntimeError(f"ADB input failed (rc={rc}): {detail}")
+
     async def _has_adb_keyboard(self, adb: str, target: str) -> bool:
         if target in self._adb_keyboard_checked:
             return self._adb_keyboard_checked[target]
@@ -481,7 +491,7 @@ class AndroidExecutor:
                     if rc != 0:
                         raise RuntimeError(f"ADB ASCII input failed: {err}")
                 elif await self._has_adb_keyboard(adb, target):
-                    await self._adb_shell(adb, target, "ime enable com.android.adbkeyboard/.AdbIME && ime set com.android.adbkeyboard/.AdbIME")
+                    await self._checked_input(adb, target, "ime enable com.android.adbkeyboard/.AdbIME && ime set com.android.adbkeyboard/.AdbIME")
                     b64 = base64.b64encode(seg.encode("utf-8")).decode("ascii")
                     rc, _, err = await self._adb_shell(
                         adb,
@@ -503,7 +513,7 @@ class AndroidExecutor:
                             "(install ADBKeyboard.apk or type via on-screen keyboard)."
                         )
             if idx < len(lines) - 1:
-                await self._adb_shell(adb, target, "input keyevent 66")
+                await self._checked_input(adb, target, "input keyevent 66")
 
     async def _press_keys(self, adb: str, target: str, raw_keys: list[str]) -> None:
         keys = [str(k).strip().lower() for k in raw_keys if str(k).strip()]
@@ -512,36 +522,36 @@ class AndroidExecutor:
         combo = "+".join(keys)
         # Common cross-platform modifier shortcuts mapped cleanly to Android system intents/keyevents
         if combo in ("cmd+h", "win+d", "meta+h"):
-            await self._adb_shell(adb, target, "input keyevent 3")
+            await self._checked_input(adb, target, "input keyevent 3")
             return
         if combo in ("alt+tab", "cmd+tab"):
-            await self._adb_shell(adb, target, "input keyevent 187")
+            await self._checked_input(adb, target, "input keyevent 187")
             return
         if combo in ("ctrl+c", "cmd+c"):
-            await self._adb_shell(adb, target, "input keyevent 278")
+            await self._checked_input(adb, target, "input keyevent 278")
             return
         if combo in ("ctrl+v", "cmd+v"):
-            await self._adb_shell(adb, target, "input keyevent 279")
+            await self._checked_input(adb, target, "input keyevent 279")
             return
         if combo in ("ctrl+x", "cmd+x"):
-            await self._adb_shell(adb, target, "input keyevent 277")
+            await self._checked_input(adb, target, "input keyevent 277")
             return
         if combo in ("ctrl+a", "cmd+a"):
             rc, _, _ = await self._adb_shell(adb, target, "input keycombination 113 29")
             if rc != 0:
-                await self._adb_shell(adb, target, "input keyevent --meta 4096 29")
+                await self._checked_input(adb, target, "input keyevent --meta 4096 29")
             return
 
         if len(keys) == 1:
             k = keys[0]
             if k in ANDROID_KEYCODES:
-                await self._adb_shell(adb, target, f"input keyevent {ANDROID_KEYCODES[k]}")
+                await self._checked_input(adb, target, f"input keyevent {ANDROID_KEYCODES[k]}")
                 return
             if len(k) == 1 and "a" <= k <= "z":
-                await self._adb_shell(adb, target, f"input keyevent {29 + (ord(k) - ord('a'))}")
+                await self._checked_input(adb, target, f"input keyevent {29 + (ord(k) - ord('a'))}")
                 return
             if len(k) == 1 and "0" <= k <= "9":
-                await self._adb_shell(adb, target, f"input keyevent {7 + (ord(k) - ord('0'))}")
+                await self._checked_input(adb, target, f"input keyevent {7 + (ord(k) - ord('0'))}")
                 return
             await self._type_text(adb, target, k)
             return
@@ -560,7 +570,7 @@ class AndroidExecutor:
                 codes.append(7 + (ord(k) - ord("0")))
         if len(codes) >= 2:
             joined = " ".join(str(c) for c in codes)
-            await self._adb_shell(adb, target, f"input keycombination {joined}")
+            await self._checked_input(adb, target, f"input keycombination {joined}")
 
     async def _resolve_package(self, adb: str, target: str, app_query: str) -> str | None:
         q = app_query.strip().strip('"').strip("'")
@@ -650,21 +660,21 @@ class AndroidExecutor:
                 self._last_xy = (px, py)
                 btn = str(cmd.args.get("button", "left")).lower()
                 if btn == "right":
-                    await self._adb_shell(adb, target, f"input swipe {px} {py} {px} {py} 650")
+                    await self._checked_input(adb, target, f"input swipe {px} {py} {px} {py} 650")
                 else:
-                    await self._adb_shell(adb, target, f"input tap {px} {py}")
+                    await self._checked_input(adb, target, f"input tap {px} {py}")
                 return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
 
             if verb == "right_click":
                 px, py = self.map_coords(cmd.args["x"], cmd.args["y"], frame=frame, device_size=dev_size)
                 self._last_xy = (px, py)
-                await self._adb_shell(adb, target, f"input swipe {px} {py} {px} {py} 650")
+                await self._checked_input(adb, target, f"input swipe {px} {py} {px} {py} 650")
                 return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
 
             if verb == "double_click":
                 px, py = self.map_coords(cmd.args["x"], cmd.args["y"], frame=frame, device_size=dev_size)
                 self._last_xy = (px, py)
-                await self._adb_shell(adb, target, f"input tap {px} {py} && input tap {px} {py}")
+                await self._checked_input(adb, target, f"input tap {px} {py} && input tap {px} {py}")
                 return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
 
             if verb == "drag":
@@ -673,7 +683,7 @@ class AndroidExecutor:
                 self._last_xy = (x2, y2)
                 dist = ((x2 - x1) ** 2 + (y2 - y1) ** 2) ** 0.5
                 dur_ms = max(220, min(700, int(round(180 + dist * 0.25))))
-                await self._adb_shell(adb, target, f"input swipe {x1} {y1} {x2} {y2} {dur_ms}")
+                await self._checked_input(adb, target, f"input swipe {x1} {y1} {x2} {y2} {dur_ms}")
                 return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
 
             if verb == "scroll":
@@ -692,7 +702,7 @@ class AndroidExecutor:
                 ey = sy + (-step_y if dy > 0 else step_y)
                 ex = max(int(dw * 0.08), min(int(dw * 0.92), ex))
                 ey = max(int(dh * 0.10), min(int(dh * 0.90), ey))
-                await self._adb_shell(adb, target, f"input swipe {sx} {sy} {ex} {ey} 280")
+                await self._checked_input(adb, target, f"input swipe {sx} {sy} {ex} {ey} 280")
                 return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
 
             if verb in ("stroke", "circle", "ellipse"):
@@ -727,7 +737,7 @@ class AndroidExecutor:
                     rc, _, _ = await self._adb_shell(adb, target, " && ".join(parts), timeout=12.0)
                     if rc != 0:
                         swipes = [f"input swipe {a[0]} {a[1]} {b[0]} {b[1]} 45" for a, b in zip(pts, pts[1:])]
-                        await self._adb_shell(adb, target, " && ".join(swipes[:24]), timeout=12.0)
+                        await self._checked_input(adb, target, " && ".join(swipes[:24]), timeout=12.0)
                 return ActionResult(command=cmd, ok=True, elapsed_ms=(time.perf_counter() - t0) * 1000.0)
 
             if verb == "type":

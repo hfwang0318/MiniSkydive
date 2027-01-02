@@ -28,6 +28,8 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.provider.Settings
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
@@ -39,6 +41,8 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.content.ContextCompat
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
 class FloatingCompanionService : Service(), ExecutorBridge {
@@ -49,6 +53,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
     private val transport = OpenAICompatibleClient()
     private lateinit var brain: SkydiveMobileBrain
     private lateinit var voiceController: VoiceInputController
+    private var microphoneForeground = false
 
     private var inkView: InkOverlayView? = null
     private var rootContainer: LinearLayout? = null
@@ -56,18 +61,22 @@ class FloatingCompanionService : Service(), ExecutorBridge {
     private var bubbleCard: TextView? = null
     private var statusBadge: TextView? = null
     private var stopButton: TextView? = null
+    private var ttsToggleBtn: TextView? = null
     private var inputDrawer: LinearLayout? = null
     private var promptInput: EditText? = null
     private var hideBubbleRunnable: Runnable? = null
+    private var ttsEngine: TextToSpeech? = null
+    private val ttsReady = AtomicBoolean(false)
+    private val ttsSpeaking = AtomicBoolean(false)
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
-        isRunningService = true
         prefs = AppPreferences(this)
         windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
 
+        initTtsEngine()
         brain = SkydiveMobileBrain(
             bridge = this,
             settingsProvider = { prefs.load() },
@@ -77,15 +86,18 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             context = this,
             settingsProvider = { prefs.load() },
             transport = transport,
+            isTtsSpeaking = { ttsSpeaking.get() || (ttsEngine?.isSpeaking == true) },
             onSpeechStart = {
                 mainHandler.post {
                     if (!isRunningService || !brain.isLiveListening()) return@post
+                    stopTts()
                     brain.onVoiceSpeechDetected()
                 }
             },
             onTranscript = { text, isPartial ->
                 mainHandler.post {
                     if (!isRunningService || !brain.isLiveListening()) return@post
+                    stopTts()
                     showFloatingBubble("语音: $text", autoHideMs = 4500L)
                     brain.onUserUtterance(text, isPartial = isPartial)
                 }
@@ -97,9 +109,33 @@ class FloatingCompanionService : Service(), ExecutorBridge {
                 }
             }
         )
+    }
 
-        promoteToForeground()
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP_SERVICE -> {
+                shutdownAndExit()
+                return START_NOT_STICKY
+            }
+            ACTION_INTERRUPT_TASK -> {
+                closeInputDrawer()
+                stopTts()
+                brain.interrupt("notification_stop")
+            }
+            else -> {
+                if (!isRunningService) {
+                    startCompanion()
+                } else if (!microphoneForeground && hasMicPermission()) {
+                    microphoneForeground = promoteToForeground()
+                    if (microphoneForeground) setVoiceLive(true)
+                }
+            }
+        }
+        return START_NOT_STICKY
+    }
 
+    private fun startCompanion() {
+        microphoneForeground = promoteToForeground()
         if (Settings.canDrawOverlays(this)) {
             installOverlayWindows()
         }
@@ -112,28 +148,16 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             }
         }
 
-        voiceController.prewarmAsync()
-        setVoiceLive(hasMicPermission())
-    }
-
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
-            ACTION_STOP_SERVICE -> {
-                shutdownAndExit()
-                return START_NOT_STICKY
-            }
-            ACTION_INTERRUPT_TASK -> {
-                closeInputDrawer()
-                brain.interrupt("notification_stop")
-            }
-        }
-        return START_NOT_STICKY
+        isRunningService = true
+        if (microphoneForeground) voiceController.prewarmAsync()
+        setVoiceLive(microphoneForeground)
     }
 
     private fun shutdownAndExit() {
         isRunningService = false
         MiniSkydiveAccessibilityService.overlayVisibilityHook = null
         mainHandler.removeCallbacksAndMessages(null)
+        shutdownTts()
         voiceController.release()
         brain.shutdown()
         removeOverlayWindows()
@@ -148,6 +172,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         isRunningService = false
         MiniSkydiveAccessibilityService.overlayVisibilityHook = null
         mainHandler.removeCallbacksAndMessages(null)
+        shutdownTts()
         voiceController.release()
         brain.shutdown()
         removeOverlayWindows()
@@ -161,7 +186,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
     private fun hasMicPermission(): Boolean =
         ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
-    private fun promoteToForeground() {
+    private fun promoteToForeground(): Boolean {
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val channel = NotificationChannel(
             CHANNEL_ID,
@@ -199,20 +224,32 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             .setOngoing(true)
             .build()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && hasMicPermission()) {
+        if (hasMicPermission()) {
             try {
                 startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-                return
-            } catch (_: Exception) {
+                return true
+            } catch (_: SecurityException) {
+                // The app may have left the foreground before Android granted microphone access.
             }
         }
-        startForeground(NOTIF_ID, notif)
+        @Suppress("DEPRECATION") // NONE is allowed for a non-recording service on Android 13 and earlier.
+        val overlayType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+        } else {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_NONE
+        }
+        startForeground(NOTIF_ID, notif, overlayType)
+        return false
     }
 
     private fun setVoiceLive(enable: Boolean) {
         if (enable && !hasMicPermission()) {
             brain.setLiveListening(false)
             showFloatingBubble("请先在 MiniSkydive 主界面授予麦克风权限", autoHideMs = 5000L)
+            return
+        }
+        if (enable && !microphoneForeground) {
+            showFloatingBubble("请回到 MiniSkydive 主界面点击「保存并启动」以开启语音", autoHideMs = 5000L)
             return
         }
         brain.setLiveListening(enable)
@@ -299,6 +336,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             setPadding(dp(10), dp(5), dp(10), dp(5))
             background = roundedBg("#2610B981", "#10B981", radiusDp = 18f, strokeDp = 1f)
             setOnClickListener {
+                stopTts()
                 if (brain.isRunning()) {
                     closeInputDrawer()
                     brain.interrupt("capsule_badge_stop")
@@ -324,6 +362,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             background = roundedBg("#E11D48", "#FB7185", radiusDp = 16f, strokeDp = 1f)
             setOnClickListener {
                 closeInputDrawer()
+                stopTts()
                 brain.interrupt("floating_stop_btn")
             }
         }
@@ -334,6 +373,15 @@ class FloatingCompanionService : Service(), ExecutorBridge {
         capsule.addView(stopBtn, stopLp)
         stopButton = stopBtn
 
+        val ttsBtn = pillIconButton(if (prefs.load().ttsEnabled) "🔊" else "🔇") {
+            val cur = prefs.load()
+            val next = !cur.ttsEnabled
+            prefs.save(cur.copy(ttsEnabled = next))
+            if (!next) stopTts()
+            ttsToggleBtn?.text = if (next) "🔊" else "🔇"
+            showFloatingBubble(if (next) "已开启语音输出" else "已静音语音输出", autoHideMs = 2500L)
+        }
+        ttsToggleBtn = ttsBtn
         val kbdBtn = pillIconButton("⌨") {
             toggleInputDrawer()
         }
@@ -353,7 +401,8 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             background = roundedBg("#2AE11D48", "#FB7185", radiusDp = 15f, strokeDp = 1f)
             setOnClickListener { shutdownAndExit() }
         }
-        capsule.addView(kbdBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(6) })
+        capsule.addView(ttsBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(6) })
+        capsule.addView(kbdBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(5) })
         capsule.addView(setBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(5) })
         capsule.addView(closeBtn, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { leftMargin = dp(5) })
 
@@ -399,6 +448,7 @@ class FloatingCompanionService : Service(), ExecutorBridge {
             if (txt.isNotEmpty()) {
                 input.setText("")
                 closeInputDrawer()
+                stopTts()
                 brain.onUserUtterance(txt, isPartial = false)
             }
         }
@@ -541,7 +591,81 @@ class FloatingCompanionService : Service(), ExecutorBridge {
     override fun onAssistantSay(text: String) {
         mainHandler.post {
             showFloatingBubble(text, autoHideMs = 10_000L)
+            speakAssistantReply(text)
         }
+    }
+
+    private fun initTtsEngine() {
+        try {
+            ttsEngine = TextToSpeech(applicationContext) { status ->
+                if (status == TextToSpeech.SUCCESS) {
+                    ttsReady.set(true)
+                    ttsEngine?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                        override fun onStart(utteranceId: String?) {
+                            ttsSpeaking.set(true)
+                        }
+
+                        override fun onDone(utteranceId: String?) {
+                            ttsSpeaking.set(false)
+                        }
+
+                        @Deprecated("Deprecated in Java")
+                        override fun onError(utteranceId: String?) {
+                            ttsSpeaking.set(false)
+                        }
+
+                        override fun onStop(utteranceId: String?, interrupted: Boolean) {
+                            ttsSpeaking.set(false)
+                        }
+                    })
+                }
+            }
+        } catch (_: Throwable) {
+            ttsReady.set(false)
+        }
+    }
+
+    private fun speakAssistantReply(rawText: String) {
+        val cfg = prefs.load()
+        ttsToggleBtn?.text = if (cfg.ttsEnabled) "🔊" else "🔇"
+        if (!cfg.ttsEnabled || !ttsReady.get()) return
+        val engine = ttsEngine ?: return
+        val cleaned = rawText
+            .replace(Regex("```[\\s\\S]*?```"), " ")
+            .replace(Regex("[`*_#]+"), "")
+            .replace(Regex("\\s+"), " ")
+            .trim()
+            .take(320)
+        if (cleaned.isEmpty()) return
+        val hasCjk = cleaned.any { it.code in 0x4E00..0x9FFF }
+        try {
+            engine.language = if (hasCjk) Locale.SIMPLIFIED_CHINESE else Locale.US
+        } catch (_: Exception) {
+        }
+        try {
+            ttsSpeaking.set(true)
+            engine.speak(cleaned, TextToSpeech.QUEUE_FLUSH, null, "skydive_${System.nanoTime()}")
+        } catch (_: Exception) {
+            ttsSpeaking.set(false)
+        }
+    }
+
+    private fun stopTts() {
+        ttsSpeaking.set(false)
+        try {
+            ttsEngine?.stop()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun shutdownTts() {
+        stopTts()
+        ttsReady.set(false)
+        try {
+            ttsEngine?.shutdown()
+        } catch (_: Exception) {
+        }
+        ttsEngine = null
     }
 
     override fun onStateChanged(state: BrainState, detail: String) {

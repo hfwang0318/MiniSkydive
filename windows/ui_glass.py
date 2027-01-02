@@ -8,12 +8,104 @@ from __future__ import annotations
 
 import atexit
 import ctypes as ct
+import logging
 import sys
 import threading
 from ctypes import wintypes as wt
+from functools import lru_cache
 from uuid import UUID
 
 P, F, U = ct.c_void_p, ct.c_float, ct.c_uint32
+
+
+class _DispatcherQueueOptions(ct.Structure):
+    _fields_ = [("dwSize", U), ("threadType", ct.c_int), ("apartmentType", ct.c_int)]
+
+
+@lru_cache(maxsize=3)
+def _native(name):
+    """Private DLLs avoid changing ctypes.windll prototypes in other modules."""
+    dll = ct.WinDLL(name, use_last_error=True)
+    H, D, I, B = wt.HWND, wt.DWORD, ct.c_int, wt.BOOL
+
+    def bind(symbol, result, *args):
+        fn = getattr(dll, symbol)
+        fn.argtypes, fn.restype = list(args), result
+
+    if name == "user32":
+        bind("GetAncestor", H, H, wt.UINT)
+        bind("IsWindow", B, H)
+        bind("GetWindowLongW", wt.LONG, H, I)
+        bind("SetWindowLongW", wt.LONG, H, I, wt.LONG)
+        bind("SetWindowPos", B, H, H, I, I, I, I, wt.UINT)
+        bind("SetWindowDisplayAffinity", B, H, D)
+        bind("GetWindowDisplayAffinity", B, H, ct.POINTER(D))
+        bind("SetLayeredWindowAttributes", B, H, wt.COLORREF, ct.c_ubyte, D)
+        bind("CreateWindowExW", H, D, wt.LPCWSTR, wt.LPCWSTR, D, I, I, I, I, H, wt.HMENU, wt.HINSTANCE, P)
+        for fn in ("IsWindowVisible", "IsIconic", "DestroyWindow"):
+            bind(fn, B, H)
+        for fn in ("GetWindowRect", "GetClientRect"):
+            bind(fn, B, H, ct.POINTER(wt.RECT))
+        bind("ClientToScreen", B, H, ct.POINTER(wt.POINT))
+        bind("GetWindowTextW", I, H, wt.LPWSTR, I)
+        bind("GetDC", wt.HDC, H)
+        bind("ReleaseDC", I, H, wt.HDC)
+        bind("PrintWindow", B, H, wt.HDC, wt.UINT)
+        bind("UpdateLayeredWindow", B, H, wt.HDC, P, P, wt.HDC, P, wt.COLORREF, P, D)
+        bind("SystemParametersInfoW", B, wt.UINT, wt.UINT, P, wt.UINT)
+        bind("SetWindowRgn", I, H, wt.HRGN, B)
+        if hasattr(dll, "GetDpiForWindow"):
+            bind("GetDpiForWindow", wt.UINT, H)
+        if hasattr(dll, "GetDpiForSystem"):
+            bind("GetDpiForSystem", wt.UINT)
+    elif name == "gdi32":
+        bind("CreateCompatibleDC", wt.HDC, wt.HDC)
+        bind("CreateDIBSection", P, wt.HDC, P, wt.UINT, ct.POINTER(P), wt.HANDLE, D)
+        bind("SelectObject", P, wt.HDC, P)
+        bind("BitBlt", B, wt.HDC, I, I, I, I, wt.HDC, I, I, D)
+        bind("GdiFlush", B)
+        bind("DeleteDC", B, wt.HDC)
+        bind("DeleteObject", B, P)
+        bind("CreateRoundRectRgn", wt.HRGN, I, I, I, I, I, I)
+    else:
+        bind("DwmSetWindowAttribute", wt.LONG, H, D, P, D)
+        bind("DwmGetWindowAttribute", wt.LONG, H, D, P, D)
+    return dll
+
+
+def user32():
+    # Non-Windows test hosts supply a simulated user32 without WinDLL.
+    if isinstance(ct.windll, ct.LibraryLoader):
+        return _native("user32")
+    return ct.windll.user32
+
+
+def hwnd_of(win):
+    """GA_ROOT finds Tk's wrapper without following an owned popup to the bar."""
+    child = win.winfo_id()
+    if not child:
+        return 0
+    user = user32()
+    owner = user.GetAncestor(child, 2)
+    if not isinstance(owner, (int, type(None))):  # legacy test doubles
+        owner = user.GetParent(child)
+    return owner if owner and user.IsWindow(owner) else 0
+
+
+def add_window_styles(hwnd, required):
+    user = user32()
+    if hasattr(ct, "set_last_error"):
+        ct.set_last_error(0)
+    style = user.GetWindowLongW(hwnd, -20)
+    if not style and hasattr(ct, "get_last_error") and ct.get_last_error():
+        raise ct.WinError(ct.get_last_error())
+    if hasattr(ct, "set_last_error"):
+        ct.set_last_error(0)
+    previous = user.SetWindowLongW(hwnd, -20, style | required)
+    if not previous and hasattr(ct, "get_last_error") and ct.get_last_error():
+        raise ct.WinError(ct.get_last_error())
+    if user.GetWindowLongW(hwnd, -20) & required != required:
+        raise OSError("Window style verification failed")
 
 
 class _Size(ct.Structure):
@@ -68,7 +160,7 @@ class _Engine:
         self.refs = refs = _Refs()
         try:
             self._start(refs)
-        except (OSError, AttributeError):
+        except (OSError, AttributeError, ct.ArgumentError):
             refs.close()
             raise
 
@@ -79,7 +171,8 @@ class _Engine:
         atexit.register(native.RoUninitialize)
         controller = ct.WinDLL("CoreMessaging").CreateDispatcherQueueController
         controller.restype = ct.HRESULT
-        options = (U * 3)(12, 2, 2)  # current thread, STA
+        controller.argtypes = [_DispatcherQueueOptions, ct.POINTER(P)]
+        options = _DispatcherQueueOptions(ct.sizeof(_DispatcherQueueOptions), 2, 2)  # current thread, STA
         controller(options, refs.out())
         name = "Windows.UI.Composition.Compositor"
         string = P()
@@ -245,26 +338,24 @@ class _Ink:
         self.owner = owner
         self.size = self.previous = self.bitmap = self.hwnd = None
         self.bits = P()
-        user, gdi = ct.WinDLL("user32", use_last_error=True), ct.WinDLL("gdi32")
+        user, gdi = user32(), _native("gdi32")
         self.user, self.gdi = user, gdi
-        user.CreateWindowExW.restype = user.GetDC.restype = P
-        gdi.CreateCompatibleDC.restype = gdi.CreateDIBSection.restype = gdi.SelectObject.restype = P
         self.dc = P(gdi.CreateCompatibleDC(None))
         if not self.dc:
-            raise ct.WinError()
+            raise ct.WinError(ct.get_last_error())
         # WS_EX_LAYERED | TRANSPARENT | TOOLWINDOW | NOACTIVATE | TOPMOST
         self.hwnd = user.CreateWindowExW(0x080800A8, "Static", "", 0x80000000,
                                          0, 0, 1, 1, None, None, None, None)
         if not self.hwnd or (exclude and not user.SetWindowDisplayAffinity(P(self.hwnd), 0x11)):
             self.close()
-            raise ct.WinError()
+            raise ct.WinError(ct.get_last_error())
 
     def sync(self, x, y, w, h):
         rect, point = wt.RECT(), wt.POINT()
         if not self.user.GetWindowRect(P(self.owner), ct.byref(rect)):
-            raise ct.WinError()
+            raise ct.WinError(ct.get_last_error())
         if not self.user.ClientToScreen(P(self.owner), ct.byref(point)):
-            raise ct.WinError()
+            raise ct.WinError(ct.get_last_error())
         self.client = point.x - rect.left, point.y - rect.top
         self.origin = wt.POINT(x - rect.left, y - rect.top)
         self.visible = wt.SIZE(w, h)
@@ -273,18 +364,18 @@ class _Ink:
             header = (ct.c_int32 * 10)(40, width, -height, 0x200001)  # top-down, 32 bpp
             bitmap = P(self.gdi.CreateDIBSection(self.dc, ct.byref(header), 0, ct.byref(self.bits), None, 0))
             if not bitmap:
-                raise ct.WinError()
+                raise ct.WinError(ct.get_last_error())
             old = self.gdi.SelectObject(self.dc, bitmap)
             if not old:
                 self.gdi.DeleteObject(bitmap)
-                raise ct.WinError()
+                raise ct.WinError(ct.get_last_error())
             if self.bitmap:
                 self.gdi.DeleteObject(P(old))
             self.bitmap = bitmap
             self.size = width, height
             self.previous = None
         if not self.user.SetWindowPos(P(self.hwnd), P(self.owner), x, y, w, h, 0x50):
-            raise ct.WinError()
+            raise ct.WinError(ct.get_last_error())
 
     def title_changed(self):
         title = ct.create_unicode_buffer(256)
@@ -299,25 +390,26 @@ class _Ink:
         user, gdi = self.user, self.gdi
         owner = P(self.owner)
         if not owner or not user.IsWindowVisible(owner) or user.IsIconic(owner):
-            return
+            raise OSError("Clear glass owner is not visible")
         if not user.GetWindowLongW(owner, -20) & 0x80000:  # Only read our redirected, layered client.
             raise OSError("Window is not layered")
         if self.framed and (self.title_changed() or self.previous is None):
             # PW_RENDERFULLCONTENT includes the native caption controls. Keep
             # the frame cached, and refresh only the Tk client on subsequent ticks.
             if not self.user.PrintWindow(P(self.owner), self.dc, 2):
-                raise ct.WinError()
+                raise ct.WinError(ct.get_last_error())
         client = wt.RECT()
         if not user.GetClientRect(owner, ct.byref(client)):
-            return
+            raise ct.WinError(ct.get_last_error())
         source = P(user.GetDC(owner))
         if not source:
-            raise ct.WinError()
+            raise ct.WinError(ct.get_last_error())
         w, h = self.size
         try:
             if not gdi.BitBlt(self.dc, *self.client, client.right, client.bottom, source, 0, 0, 0x00CC0020):
-                raise ct.WinError()
-            gdi.GdiFlush()
+                raise ct.WinError(ct.get_last_error())
+            if not gdi.GdiFlush():
+                raise ct.WinError(ct.get_last_error())
         finally:
             user.ReleaseDC(owner, source)
         pixels = ct.string_at(self.bits, w * h * 4)
@@ -326,12 +418,15 @@ class _Ink:
         self.previous = pixels
         # The channels are already premultiplied on black. Preserve DIB order.
         layer = Image.frombytes("RGBA", (w, h), pixels)
-        layer.putalpha(_ink_alpha(layer))
+        alpha = _ink_alpha(layer)
+        if alpha.getextrema()[1] < 32 or alpha.getextrema()[0] == 255:
+            raise OSError("Clear glass controls are blank")
+        layer.putalpha(alpha)
         ct.memmove(self.bits, layer.tobytes(), len(pixels))
         mix = (ct.c_ubyte * 4)(0, 0, 255, 1)
         if not user.UpdateLayeredWindow(P(self.hwnd), None, None, ct.byref(self.visible),
                                         self.dc, ct.byref(self.origin), 0, ct.byref(mix), 2):
-            raise ct.WinError()
+            raise ct.WinError(ct.get_last_error())
         if self.framed:
             # Preserve the original frame bytes for the next dirty check.
             ct.memmove(self.bits, pixels, len(pixels))
@@ -355,8 +450,7 @@ class _Surface:
         self.radius = radius
         self.pad = pad
         self.refs = refs = _Refs()
-        user = ct.WinDLL("user32", use_last_error=True)
-        user.CreateWindowExW.restype = wt.HWND
+        user = user32()
         # NOREDIRECTIONBITMAP, NOACTIVATE, TOOLWINDOW, TRANSPARENT, TOPMOST.
         self.hwnd = user.CreateWindowExW(0x082000A8, "Static", "", 0x80000000, 0, 0, 1, 1,
                                          None, None, None, None)
@@ -364,13 +458,12 @@ class _Surface:
             raise ct.WinError(ct.get_last_error())
         try:
             # Hit testing must also pass through the area outside the rounded clip.
-            user.SetWindowLongW(P(self.hwnd), -20, user.GetWindowLongW(P(self.hwnd), -20) | 0x80000)
+            add_window_styles(self.hwnd, 0x80020)
             if not user.SetLayeredWindowAttributes(P(self.hwnd), 0, 255, 2):
                 raise ct.WinError(ct.get_last_error())
             enable = wt.BOOL(1)
-            dwm = ct.WinDLL("dwmapi").DwmSetWindowAttribute
-            dwm.restype = ct.HRESULT
-            dwm(P(self.hwnd), 17, ct.byref(enable), 4)  # DWMWA_USE_HOSTBACKDROPBRUSH
+            if _native("dwmapi").DwmSetWindowAttribute(self.hwnd, 17, ct.byref(enable), 4):
+                raise OSError("DWMWA_USE_HOSTBACKDROPBRUSH failed")
             # CreateDesktopWindowTarget and its child sprite on the Tk message loop.
             desktop_target = refs.create(engine.desktop, 3, P(self.hwnd), wt.BOOL(0))
             self.target = refs.query(desktop_target, "a1bea8ba-d726-4663-8129-6b5e7927ffa6")
@@ -404,7 +497,7 @@ class _Surface:
                     refs.query(shadow, "329e52e2-4335-49cc-b14a-37782d10f0c4"))
             _invoke(self.target, 7, self.root)  # ICompositionTarget.Root
             self.size = None
-        except (OSError, AttributeError):
+        except (OSError, AttributeError, ct.ArgumentError):
             self.close()
             raise
 
@@ -492,9 +585,9 @@ class _Surface:
         self.refresh()
         p = self.pad
         # Directly below the matching foreground, without activating or raising it.
-        if not ct.windll.user32.SetWindowPos(P(self.hwnd), P(self.ink.hwnd if self.ink else self.owner), x - p, y - p,
+        if not user32().SetWindowPos(P(self.hwnd), P(self.ink.hwnd if self.ink else self.owner), x - p, y - p,
                                              w + 2*p, h + 2*p, 0x50):
-            raise ct.WinError()
+            raise ct.WinError(ct.get_last_error())
 
     def close(self):
         if self.ink:
@@ -502,7 +595,7 @@ class _Surface:
             self.ink = None
         self.refs.close()
         if self.hwnd:
-            ct.windll.user32.DestroyWindow(P(self.hwnd))
+            user32().DestroyWindow(P(self.hwnd))
             self.hwnd = None
 
 
@@ -510,7 +603,9 @@ _local = threading.local()
 
 
 def _enabled():
-    if sys.platform != "win32" or sys.getwindowsversion().build < 22000 or ct.sizeof(P) != 8:
+    if sys.platform != "win32" or not hasattr(sys, "getwindowsversion"):
+        return False
+    if sys.getwindowsversion().build < 22000 or ct.sizeof(P) != 8:
         return False
     import winreg
 
@@ -523,7 +618,7 @@ def _enabled():
         pass
     # SPI_GETHIGHCONTRAST. Do not soften text when high contrast is requested.
     contrast = (U * 4)(16)
-    ct.windll.user32.SystemParametersInfoW(0x42, 16, ct.byref(contrast), 0)
+    user32().SystemParametersInfoW(0x42, 16, ct.byref(contrast), 0)
     return not (contrast[1] & 1)
 
 
@@ -532,7 +627,7 @@ def motion_enabled():
         return False
     enabled = wt.BOOL()
     # SPI_GETCLIENTAREAANIMATION respects the system's reduced-motion setting.
-    return bool(ct.windll.user32.SystemParametersInfoW(0x1042, 0, ct.byref(enabled), 0) and enabled.value)
+    return bool(user32().SystemParametersInfoW(0x1042, 0, ct.byref(enabled), 0) and enabled.value)
 
 
 def tint(win, fill, *, clear=False, opacity=None):
@@ -546,22 +641,38 @@ def tint(win, fill, *, clear=False, opacity=None):
         win.glass_sync()
 
 
-def attach(win, radius, pad, opacity, *, framed=False, exclude=False, fill=None, clear=False):
-    """Keep the native glass and optional ink layer in step with a Tk window."""
-    if not _enabled():
-        return
-    if not hasattr(_local, "engine"):
+def _exclude_tk_window(win):
+    """Keep the interactive Tk owner out of captures even without glass."""
+    def apply(event=None):
+        if event is not None and event.widget is not win:
+            return
         try:
-            _local.engine = _Engine()
-            atexit.register(_local.engine.refs.close)
-        except (OSError, AttributeError):
-            _local.engine = None
-    if _local.engine is None:
+            owner = hwnd_of(win)
+            if not owner:
+                return
+            # WDA_EXCLUDEFROMCAPTURE leaves normal input and focus intact.
+            user32().SetWindowDisplayAffinity(P(owner), 0x11)
+        except (AttributeError, OSError):
+            pass  # Best effort on systems without display affinity.
+
+    win.bind("<Map>", apply, add="+")
+    if win.winfo_ismapped():
+        apply()
+
+
+def attach(win, radius, pad, opacity, *, framed=False, exclude=False, fill=None, clear=False, native=True, on_fallback=None):
+    """Keep the native glass and optional ink layer in step with a Tk window."""
+    if exclude and sys.platform == "win32":
+        _exclude_tk_window(win)
+    if not native or not _enabled():
+        if on_fallback:
+            on_fallback()
         return
-    user = ct.windll.user32
+    user = user32()
     win.glass_surface = None
     win.glass_fill, win.glass_clear, win.glass_opacity = fill, clear, opacity
     disabled = False
+    owner = None
     timer = None
 
     def release(event=None):
@@ -572,14 +683,34 @@ def attach(win, radius, pad, opacity, *, framed=False, exclude=False, fill=None,
             win.after_cancel(timer)
             timer = None
         if win.glass_surface:
-            win.glass_surface.close()
-            win.glass_surface = None
+            surface, win.glass_surface = win.glass_surface, None
+            if event is not None and getattr(event, "type", None) == "18":  # Unmap
+                win.attributes("-alpha", 1.0)
+            surface.close()
 
-    def fallback():
+    def fallback(exc):
         nonlocal disabled
+        if disabled:
+            return
         disabled = True
-        release()
+        logging.getLogger(__name__).warning("Native glass disabled (HWND %s): %s", owner, exc)
         win.attributes("-alpha", 1.0)
+        release()
+        if on_fallback:
+            on_fallback()
+
+    if not hasattr(_local, "engine"):
+        try:
+            _local.engine = _Engine()
+            atexit.register(_local.engine.refs.close)
+        except (OSError, AttributeError, ct.ArgumentError) as exc:
+            _local.engine = None
+            fallback(exc)
+            return
+    if _local.engine is None:
+        if on_fallback:
+            on_fallback()
+        return
 
     def refresh():
         nonlocal timer
@@ -588,35 +719,41 @@ def attach(win, radius, pad, opacity, *, framed=False, exclude=False, fill=None,
         if not surface:
             return
         try:
+            if hwnd_of(win) != owner:
+                raise OSError("Tk wrapper changed")
             surface.refresh()
             if win.glass_clear:
                 surface.ink.paint()
             if win.glass_fill or win.glass_clear:
                 interval = 60 if framed else 32
                 timer = win.after(interval if win.glass_clear else 96, refresh)
-        except (OSError, AttributeError):
-            fallback()
+        except (OSError, AttributeError, ct.ArgumentError) as exc:
+            fallback(exc)
 
     def align(event=None):
-        nonlocal timer
+        nonlocal timer, owner
         if disabled or (event is not None and event.widget is not win) or not win.winfo_ismapped():
             return
-        owner = user.GetParent(win.winfo_id()) or win.winfo_id()
-        bounds = wt.RECT()
-        if framed:
-            # DWMWA_EXTENDED_FRAME_BOUNDS includes the caption but not invisible resize borders.
-            if ct.windll.dwmapi.DwmGetWindowAttribute(P(owner), 9, ct.byref(bounds), ct.sizeof(bounds)):
-                return
-        elif not user.GetWindowRect(P(owner), ct.byref(bounds)):
-            return
-        w, h = bounds.right - bounds.left, bounds.bottom - bounds.top
-        if min(w, h) < 2:
-            return
         try:
+            current = hwnd_of(win)
+            if not current or (win.glass_surface is not None and owner != current):
+                raise OSError("Invalid or replaced Tk wrapper")
+            owner = current
+            bounds = wt.RECT()
+            if framed:
+                if _native("dwmapi").DwmGetWindowAttribute(owner, 9, ct.byref(bounds), ct.sizeof(bounds)):
+                    raise OSError("DWM frame bounds unavailable")
+            elif not user.GetWindowRect(owner, ct.byref(bounds)):
+                raise OSError("GetWindowRect failed")
+            w, h = bounds.right - bounds.left, bounds.bottom - bounds.top
+            if min(w, h) < 2:
+                if win.glass_surface:
+                    raise OSError("Empty Tk window bounds")
+                return
             if win.glass_surface is None:
                 win.glass_surface = _Surface(_local.engine, owner, radius, pad, refract=bool(win.glass_fill))
-                if exclude:
-                    user.SetWindowDisplayAffinity(P(win.glass_surface.hwnd), 0x11)
+                if exclude and not user.SetWindowDisplayAffinity(win.glass_surface.hwnd, 0x11):
+                    raise OSError("Display affinity unavailable")
             surface = win.glass_surface
             alpha = .055 if win.glass_clear else win.glass_opacity
             if win.glass_fill and (surface.fill != win.glass_fill or surface.opacity != alpha):
@@ -627,17 +764,19 @@ def attach(win, radius, pad, opacity, *, framed=False, exclude=False, fill=None,
             elif not win.glass_clear and surface.ink is not None:
                 surface.ink.close()
                 surface.ink = None
+            surface.sync(bounds.left, bounds.top, w, h)
+            if win.glass_clear and surface.opacity != alpha:
+                surface.ink.paint()
             if surface.opacity != alpha:
                 surface.opacity = alpha
                 win.attributes("-alpha", alpha)
                 if timer is not None:
                     win.after_cancel(timer)
                     timer = None
-            surface.sync(bounds.left, bounds.top, w, h)
             if timer is None and (win.glass_fill or win.glass_clear):
                 refresh()
-        except (OSError, AttributeError):
-            fallback()
+        except (OSError, AttributeError, ct.ArgumentError) as exc:
+            fallback(exc)
 
     win.glass_sync = align
     for sequence in ("<Map>", "<Configure>", "<FocusIn>"):

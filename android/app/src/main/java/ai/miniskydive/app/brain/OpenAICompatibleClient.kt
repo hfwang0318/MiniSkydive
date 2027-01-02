@@ -199,14 +199,23 @@ class OpenAICompatibleClient(
                 throw IOException("ASR HTTP ${resp.code}: $errBody")
             }
             val raw = resp.body?.string()?.trim() ?: return ""
-            if (!raw.startsWith("{")) return raw
+            if (!raw.startsWith("{")) return cleanAsrTranscript(raw)
             val obj = JSONObject(raw)
-            return if (!obj.isNull("text")) obj.optString("text", "").trim() else ""
+            return if (!obj.isNull("text")) cleanAsrTranscript(obj.optString("text", "")) else ""
         }
     }
 
     companion object {
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+        private val QWEN_ASR_PREFIX = Regex("^(?:language\\s+[^<\\r\\n]{1,32})?<asr_text>", RegexOption.IGNORE_CASE)
+        private val SPECIAL_ASR_TAGS = Regex("<\\|[^|>]{1,24}\\|>")
+
+        fun cleanAsrTranscript(raw: String): String =
+            raw.trim()
+                .replace(QWEN_ASR_PREFIX, "")
+                .replace(Regex("</asr_text>$", RegexOption.IGNORE_CASE), "")
+                .replace(SPECIAL_ASR_TAGS, "")
+                .trim()
 
         fun defaultHttpClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(12, TimeUnit.SECONDS)

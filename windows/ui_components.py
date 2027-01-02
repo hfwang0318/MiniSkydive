@@ -7,6 +7,7 @@ import math
 import sys
 import threading
 import time
+import unicodedata
 import urllib.request
 import webbrowser
 from typing import Any
@@ -25,7 +26,7 @@ from skydive_agent.actions.windows_executor import is_windows_admin_or_high_inte
 
 KEY_COLOR = "#010203"
 DIALECTS = {
-    "deepseek": ("http://127.0.0.1:8000/v1", ""),
+    "deepseek": ("", ""),
     "openai_realtime": ("wss://api.openai.com/v1/realtime", "gpt-4o-realtime-preview"),
     "gemini_live": ("wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent", "gemini-2.0-flash-live-001"),
 }
@@ -76,6 +77,9 @@ class _Spring:
 
 
 class RichWindowsUIMixin:
+    safe_ui = False
+    _plain_bar = False
+
     def _palette(self) -> dict[str, str]:
         self._appearance = theme.resolve_theme(self.theme_pref)
         # Keep a white center over dark desktops, with refraction at the perimeter.
@@ -86,7 +90,7 @@ class RichWindowsUIMixin:
 
     @property
     def _clear_glass(self):
-        return self.theme_pref == "glass"
+        return not self.safe_ui and self.theme_pref == "glass"
 
     def _lang(self) -> str:
         return resolve_language(self.ui_language_pref)
@@ -94,8 +98,10 @@ class RichWindowsUIMixin:
     def _t(self, key: str, **fmt: Any) -> str:
         return tr(self._lang(), key, **fmt)
 
-    def _font(self, px: float = 13, *, bold: bool = False, mono: bool = False) -> tuple:
-        if mono:
+    def _font(self, px: float = 13, *, bold: bool = False, mono: bool = False, text: str = "") -> tuple:
+        if self._korean_face and theme.has_hangul(text):
+            face = self._korean_face
+        elif mono:
             face = "Cascadia Mono"
         elif self._lang() == "zh-CN":
             face = self._chinese_medium if self._clear_glass and not bold else self._chinese_face
@@ -108,7 +114,8 @@ class RichWindowsUIMixin:
         return theme.typography(text, self._sp(size), color, bold=bold, mono=mono, appearance=self._appearance)
 
     def _label(self, parent, text="", size=13, *, color="fg", bold=False, mono=False, **kw):
-        label = self.tk.Label(parent, text=text, font=self._font(size, bold=bold, mono=mono),
+        text = unicodedata.normalize("NFC", text)
+        label = self.tk.Label(parent, text=text, font=self._font(size, bold=bold, mono=mono, text=text),
                              bg=parent["bg"], fg=self.p.get(color, color), bd=0, padx=0, pady=0,
                              highlightthickness=0, **kw)
         if text and len(text) <= 96 and "compound" not in kw and "\n" not in text:
@@ -261,6 +268,14 @@ class RichWindowsUIMixin:
                     self._clear_virtual_cursor()
                 self._save_settings_fn({"virtual_cursor": value})
                 self._post_config({"virtual_cursor": value})
+            elif attr == "tts_enabled":
+                if not value and hasattr(self, "tts_player"):
+                    self.tts_player.stop()
+                    self._post_net("json", {"type": "tts.state", "data": {"speaking": False}})
+                if hasattr(self, "_apply_tts_btn_style"):
+                    self._apply_tts_btn_style()
+                self._save_settings_fn({"tts_enabled": value})
+                self._post_config({"tts": {"enabled": value}})
             else:
                 self._save_settings_fn({attr: value})
                 self._clear_rich_caption()
@@ -280,6 +295,11 @@ class RichWindowsUIMixin:
             low = "working"
         if not self.live_on and low in ("idle", "live", "listening", "paused"):
             low = "paused"
+        mic = getattr(self, "microphone", None)
+        if mic and self.live_on and low in ("idle", "live", "listening", "hearing") and not busy:
+            if mic.busy or mic.muted or mic.status == "mic_retry":
+                key = "mic_local" if mic.busy else "mic_off" if mic.muted else "mic_wait"
+                return self._t(key), p["amber"], False, False
         text = status_label_text(self._lang(), low)
         if low == "paused":
             return text, p["secondary"], False, False
@@ -292,18 +312,26 @@ class RichWindowsUIMixin:
         return text, p["cyan_text" if busy else "emerald"], busy, self.live_on
 
     def _hwnd_of(self, win):
-        wid = win.winfo_id()
-        if sys.platform == "win32":
-            return ctypes.windll.user32.GetParent(wid) or wid
-        return wid
+        return ui_glass.hwnd_of(win) if sys.platform == "win32" else win.winfo_id()
 
     def _work_area(self):
         if sys.platform == "win32":
             from ctypes.wintypes import RECT
             rect = RECT()
-            if ctypes.windll.user32.SystemParametersInfoW(48, 0, ctypes.byref(rect), 0):
+            if ui_glass.user32().SystemParametersInfoW(48, 0, ctypes.byref(rect), 0):
                 return rect.left, rect.top, rect.right, rect.bottom
         return 0, 0, self.screen_w, self.screen_h
+
+    def _use_plain_bar(self):
+        self._plain_bar = True
+        self.root.attributes("-alpha", 1.0)
+        if sys.platform == "win32" and not self.safe_ui:
+            self.root.wm_attributes("-transparentcolor", "")
+        self.root.configure(bg=self.p["bar_bg"])
+        self.bar_canvas.configure(bg=self.p["bar_bg"])
+        if self._last_bar is not None:
+            self._last_bar = None
+            self.root.after_idle(self._redraw_rich_bar)
 
     def _build_rich_floating_bar(self):
         from tkinter import font
@@ -323,13 +351,15 @@ class RichWindowsUIMixin:
         left, top, right, bottom = self._area
         self._bar_w, self._bar_h = min(sp(560), right - left - sp(16)), sp(52)
         self._bar_xy = ((right + left - self._bar_w) // 2, bottom - self._bar_h - sp(24))
-        root.configure(bg=KEY_COLOR)
-        if sys.platform == "win32":
+        background = self.p["bar_bg"] if self.safe_ui else KEY_COLOR
+        root.configure(bg=background)
+        if sys.platform == "win32" and not self.safe_ui:
             root.wm_attributes("-transparentcolor", KEY_COLOR)
         root.geometry(f"{self._bar_w}x{self._bar_h}+{self._bar_xy[0]}+{self._bar_xy[1]}")
+        self.bar_canvas = tk.Canvas(root, highlightthickness=0, bd=0, bg=background)
         ui_glass.attach(root, self._bar_h / 2, sp(24), self._bar_opacity,
-                        fill=self.p["bar_bg"], clear=self._clear_glass)
-        self.bar_canvas = tk.Canvas(root, highlightthickness=0, bd=0, bg=KEY_COLOR)
+                        exclude=True, fill=self.p["bar_bg"], clear=self._clear_glass,
+                        native=not self.safe_ui, on_fallback=self._use_plain_bar)
         self.bar_canvas.pack(fill="both", expand=True)
         self.bar_canvas.bind("<ButtonPress-1>", self._on_drag_start)
         self.bar_canvas.bind("<B1-Motion>", self._on_drag_move)
@@ -344,7 +374,7 @@ class RichWindowsUIMixin:
         self.entry.bind("<FocusOut>", lambda _e: self._redraw_rich_bar())
         self._draft.trace_add("write", lambda *_: self._redraw_rich_bar())
         self._glint_timer = None
-        self._motion = ui_glass.motion_enabled()
+        self._motion = not self.safe_ui and ui_glass.motion_enabled()
         self._glint_x, self._glint_y, self._glint_power = _Spring(.5), _Spring(), _Spring()
         self._tool_x, self._tool_size = _Spring(), _Spring()
         self._hover_tool = None
@@ -454,22 +484,32 @@ class RichWindowsUIMixin:
         self.task_active = busy
         key = (text, accent, busy, wave, focused, filled, bool(self._draft.get()), self._lang(),
                self.live_on, self._active_drawer, self.root.focus_get() == self._mic, p["bar_bg"])
+        entry_font = self._font(15, text=self._draft.get())
+        if getattr(self, "_last_entry_font", None) != entry_font:
+            self.entry.configure(font=entry_font)
+            self._last_entry_font = entry_font
         if key == self._last_bar:
             return
         self._last_bar = key
         mic_focused = self.root.focus_get() == self._mic
         hot = focused or self.status_label.lower() == "hearing"
-        ui_glass.tint(self.root, p["bar_bg"], clear=self._clear_glass, opacity=self._bar_opacity)
-        strength = (1.36 if hot else 1.1) * (.42 if self._clear_glass else 1.)
-        bar = theme.glass(w, h, h / 2, p["bar_bg"], scale=self.dpi_scale,
-                          strength=strength, tint=p["sky"] if hot else None)
         canvas = self.bar_canvas
+        if not self._plain_bar:
+            ui_glass.tint(self.root, p["bar_bg"], clear=self._clear_glass, opacity=self._bar_opacity)
+        if self._plain_bar:
+            self.root.configure(bg=p["bar_bg"])
+            canvas.configure(bg=p["bar_bg"])
+            bar = Image.new("RGBA", (w, h), p["bar_bg"])
+        else:
+            strength = (1.36 if hot else 1.1) * (.42 if self._clear_glass else 1.)
+            bar = theme.glass(w, h, h / 2, p["bar_bg"], scale=self.dpi_scale,
+                              strength=strength, tint=p["sky"] if hot else None)
         canvas.delete("all")
         self._bar_material = bar
-        if self._glint_power.value > 0:
+        if not self._plain_bar and self._glint_power.value > 0:
             bar = theme.reflection(bar, self._glint_x.value * w, self.dpi_scale,
                                    self._glint_power.value, self._glint_y.value)
-        canvas.photo = _photo(bar, keyed=True)
+        canvas.photo = _photo(bar, keyed=not self._plain_bar)
         self._bar_image_id = canvas.create_image(0, 0, anchor="nw", image=canvas.photo)
         divider = w - sp(146)
         canvas.create_line(divider, sp(16), divider, h - sp(16), fill=theme.blend_hex(p["fg"], p["bar_bg"], .14))
@@ -490,7 +530,7 @@ class RichWindowsUIMixin:
         pill = bar.crop((sp(9), (h - mh) // 2, sp(9) + mw, (h - mh) // 2 + mh))
         pill.alpha_composite(theme.rounded(mw, mh, mh // 2, fill))
         if not wave:
-            icon = "mic_off" if not self.live_on else "rerun"
+            icon = "mic_off" if not self.live_on or text == self._t("mic_off") else "rerun"
             glyph = theme.render_icon(icon, sp(17), accent)
             pill.alpha_composite(glyph, (sp(10), (mh - glyph.height) // 2))
         pill.alpha_composite(title, (sp(40), (mh - title.height) // 2))
@@ -523,7 +563,7 @@ class RichWindowsUIMixin:
             self._action.place_forget()
         start = mw + sp(20)
         position = dict(x=start, y=h // 2, anchor="w", width=max(1, end - start), height=sp(28))
-        self.entry.configure(font=self._font(15), bg=p["bar_bg"], fg=p["fg"], insertbackground=p["action"],
+        self.entry.configure(bg=p["bar_bg"], fg=p["fg"], insertbackground=p["action"],
                              selectbackground=p["accent"], selectforeground="white")
         self.entry.place(**position)
         if self._draft.get() or focused:
@@ -572,7 +612,7 @@ class RichWindowsUIMixin:
         tools = [s.advance(dt) for s in (self._tool_x, self._tool_size)]
         if any(tools):
             self._paint_tools()
-        if any(light):
+        if any(light) and not self._plain_bar:
             bar = self._bar_material
             power = max(0., self._glint_power.value)
             x, y = self._glint_x.value, self._glint_y.value
@@ -607,6 +647,8 @@ class RichWindowsUIMixin:
             self._draft.set("")
 
     def _send_task(self, text):
+        if hasattr(self, "tts_player") and self.tts_player is not None:
+            self.tts_player.stop()
         if self._post_net("json", {"type": "input.text.append", "data": {"text": text}}):
             return True
         self._show_reply_card(self._t("msg_not_sent"), is_warning=True)
@@ -633,8 +675,8 @@ class RichWindowsUIMixin:
         win.withdraw()
         win.overrideredirect(True)
         win.attributes("-topmost", True)
-        win.configure(bg=KEY_COLOR)
-        if sys.platform == "win32":
+        win.configure(bg=self.p["bar_bg"] if self.safe_ui else KEY_COLOR)
+        if sys.platform == "win32" and not self.safe_ui:
             win.wm_attributes("-transparentcolor", KEY_COLOR)
         return win
 
@@ -749,7 +791,8 @@ class RichWindowsUIMixin:
     def _show_reply_card(self, text, *, is_warning=False):
         self._clear_reply()
         self._clear_rich_caption()
-        if not text.strip():
+        message = unicodedata.normalize("NFC", text.removeprefix("🎙").strip())
+        if not message:
             return
         sp, p = self._sp, self.p
         win = self._reply_win = self._floating_window()
@@ -759,11 +802,11 @@ class RichWindowsUIMixin:
         title = "card_warning" if is_warning else "card_voice_kicker" if voice else "card_reply_kicker"
         card = self._panel(win, 22, surface="bar_bg", inset=19, top=13, edge=p[accent])
         self._card_header(card, self._t(title), self._clear_reply, accent)
-        body = self.tk.Text(card, height=1, width=50, wrap="word", font=self._font(15),
+        body = self.tk.Text(card, height=1, width=50, wrap="word", font=self._font(15, text=message),
                             fg=p["fg"], bg=card["bg"], relief="flat", bd=0, highlightthickness=0,
                             spacing2=sp(2), spacing3=sp(3), padx=0, pady=0, selectbackground=p["accent"])
         body.pack(fill="x")
-        body.insert("1.0", text.removeprefix("🎙").strip())
+        body.insert("1.0", message)
         body.configure(state="disabled")
         def fit_reply(event):
             if event.width <= 1:
@@ -777,7 +820,7 @@ class RichWindowsUIMixin:
 
         body.bind("<Configure>", fit_reply)
         self._show_card(win)
-        self._reply_expiry = time.monotonic() + max(8, min(40, len(text) / 10))
+        self._reply_expiry = time.monotonic() + max(8, min(40, len(message) / 10))
 
     def _clear_rich_caption(self):
         if self._caption_win:
@@ -786,7 +829,7 @@ class RichWindowsUIMixin:
 
     def _show_rich_caption(self, text, ttl_ms=6500):
         self._clear_reply()
-        clean = text.removeprefix("🎙").strip()
+        clean = unicodedata.normalize("NFC", text.removeprefix("🎙").strip())
         if not clean:
             self._clear_rich_caption()
             return
@@ -800,7 +843,7 @@ class RichWindowsUIMixin:
             # layer sets its alpha, never on subsequent subtitle updates.
             if sys.platform == "win32":
                 win.bind("<Map>", lambda e: self._set_click_through(self._hwnd_of(win))
-                         if e.widget is win else None)
+                         if e.widget is win else None, add="+")
             inner = self._panel(win, radius=22, surface="caption_bg", inset=16, top=11)
             waveform = self._label(inner)
             waveform.pack(side="left", padx=(0, sp(10)))
@@ -889,7 +932,7 @@ class RichWindowsUIMixin:
 
     @staticmethod
     def _short_title(title):
-        title = " ".join(title.split())
+        title = unicodedata.normalize("NFC", " ".join(title.split()))
         return title if len(title) <= 31 else title[:19] + "…" + title[-10:]
 
     def _window(self, title, width, height):
@@ -903,11 +946,13 @@ class RichWindowsUIMixin:
         win.title(title)
         win.configure(bg=self.p["win_bg"])
         win.attributes("-topmost", True)
-        ui_glass.attach(win, sp(8), sp(18), self._window_opacity, framed=True, clear=self._clear_glass)
+        if not self.safe_ui:
+            ui_glass.attach(win, sp(8), sp(18), self._window_opacity, framed=True, clear=self._clear_glass)
         win.logo = _photo(theme.load_brand_logo(sp(32)))
         win.iconphoto(False, win.logo)
         win.update_idletasks()
-        theme.apply_win32_window_chrome(self._hwnd_of(win), dark=theme.resolve_theme(self.theme_pref) != "light")
+        if not self.safe_ui:
+            theme.apply_win32_window_chrome(self._hwnd_of(win), dark=theme.resolve_theme(self.theme_pref) != "light")
         return win
 
     def _scroll_body(self, parent):
@@ -1024,13 +1069,15 @@ class RichWindowsUIMixin:
         saved = self._load_settings_fn()
         values = {
             "dialect": "deepseek", "url": "", "model": "", "token": "",
-            "asr_mode": "local", "asr_endpoint": "", "asr_model": "", "asr_api_key": "",
+            "asr_mode": "local", "asr_profile": "sensevoice-small",
+            "asr_endpoint": "", "asr_model": "", "asr_api_key": "",
             "capture_max_edge": self.max_edge, "capture_jpeg_quality": self.jpeg_quality,
-            "device_target": "windows",
+            "device_target": "windows", "display_target": getattr(self, "display_target", "auto") or "auto",
         }
         f = self._form = {k: self.tk.StringVar(master=self.root, value=saved.get(k, v)
                           if k not in ("token", "asr_api_key") else "") for k, v in values.items()}
         initial = {k: var.get() for k, var in f.items()}
+        initial_tts = self.tts_enabled
         self._has_secret = {k: bool(saved.get(k)) for k in ("token", "asr_api_key")}
         self._notice = ""
         self._reachable = self.out_queue is not None
@@ -1043,13 +1090,16 @@ class RichWindowsUIMixin:
                     cfg = json.loads(response.read())
                 with self._opener_ref.open(base + "/v1/device", timeout=1.8) as response:
                     device = json.loads(response.read())
-                llm, asr, capture = (cfg.get(key) or {} for key in ("llm", "asr", "capture"))
+                llm, asr, tts_c, capture = (cfg.get(key) or {} for key in ("llm", "asr", "tts", "capture"))
+                tts_enabled = tts_c.get("enabled") if isinstance(tts_c, dict) else None
                 live = {
                     "dialect": llm.get("dialect"), "url": llm.get("base_url", cfg.get("url")),
                     "model": llm.get("model", cfg.get("model")), "asr_mode": asr.get("mode"),
+                    "asr_profile": asr.get("local_profile") or "sensevoice-small",
                     "asr_endpoint": asr.get("endpoint"), "asr_model": asr.get("model"),
                     "capture_max_edge": capture.get("max_edge"), "capture_jpeg_quality": capture.get("jpeg_quality"),
                     "device_target": "android" if device.get("configured_target") == "android" else "windows",
+                    "display_target": cfg.get("display_target") or getattr(self, "display_target", "auto") or "auto",
                 }
             except (OSError, ValueError, AttributeError):
                 return
@@ -1060,14 +1110,19 @@ class RichWindowsUIMixin:
                 self._reachable = True
                 if self._settings_win:
                     self._update_connection()
-                if any(f[k].get() != val for k, val in initial.items()):
-                    return
+                # TTS is an immediate switch, separate from the editable StringVars.
+                if self.tts_enabled == initial_tts and isinstance(tts_enabled, bool):
+                    self.tts_enabled = tts_enabled
+                # Keep edits made during the fetch, but sync untouched fields before saving.
+                edited = {key for key, value in initial.items() if f[key].get() != value}
                 for key, value in live.items():
-                    if value is not None:
+                    if value is not None and key not in edited:
                         f[key].set(value)
                 self._has_secret.update(token=bool(cfg.get("has_token") or llm.get("has_api_key")),
                                         asr_api_key=bool(cfg.get("asr_has_token") or asr.get("has_api_key")))
-                self._refresh_form()
+                # Redrawing would destroy the entry the user is typing in.
+                if not edited:
+                    self._refresh_form()
 
             self.ui_queue.put(("ui_callback", populate))
 
@@ -1116,12 +1171,21 @@ class RichWindowsUIMixin:
             record.update(capture_max_edge=edge, capture_jpeg_quality=quality)
             self.max_edge, self.jpeg_quality = edge, quality
         else:
-            for k in ("capture_max_edge", "capture_jpeg_quality", "device_target"):
+            for k in ("capture_max_edge", "capture_jpeg_quality", "device_target", "display_target"):
                 record.pop(k, None)
         payload = {k: record[k] for k in ("url", "model", "dialect", "token") if k in record}
-        payload["asr"] = {k[4:]: v for k, v in record.items() if k.startswith("asr_") and (v or k == "asr_mode")}
+        asr_payload = {k[4:]: v for k, v in record.items()
+                       if k.startswith("asr_") and k != "asr_profile" and (v or k == "asr_mode")}
+        if record.get("asr_profile"):
+            asr_payload["local_profile"] = record["asr_profile"]
+        payload["asr"] = asr_payload
         if not quick:
             payload["capture"] = {"max_edge": edge, "jpeg_quality": quality}
+            if record.get("display_target"):
+                payload["display_target"] = record["display_target"]
+                self.display_target = record["display_target"]
+                if hasattr(self, "executor"):
+                    self.executor.display_target = self.display_target
         self._save_settings_fn(record)
         for k in self._has_secret:
             if record.get(k):
@@ -1146,7 +1210,7 @@ class RichWindowsUIMixin:
         self.p = self._palette()
         self._redraw_rich_bar()
         for win in (self._settings_win, self._history_win):
-            if win:
+            if win and not self.safe_ui:
                 theme.apply_win32_window_chrome(self._hwnd_of(win), dark=theme.resolve_theme(self.theme_pref) != "light")
                 ui_glass.tint(win, None, clear=self._clear_glass, opacity=self._window_opacity)
         if self._settings_win:
@@ -1267,6 +1331,19 @@ class RichWindowsUIMixin:
         self._segmented(row, [("local", t("asr_local")), ("http", t("asr_remote"))],
                         f["asr_mode"].get(), select_asr)
         if f["asr_mode"].get() == "local":
+            if not quick:
+                def select_asr_profile(val):
+                    f["asr_profile"].set(val)
+                    self._notice = ""
+                    self._refresh_form()
+
+                prow = self._row(asr, "lbl_asr_profile", 41)
+                self._segmented(
+                    prow,
+                    [("sensevoice-small", "SenseVoice"), ("paraformer-zh", "Paraformer"), ("whisper-small", "Whisper")],
+                    f["asr_profile"].get() or "sensevoice-small",
+                    select_asr_profile,
+                )
             self._label(asr, t("desc_asr_local"), 12, color="secondary").pack(anchor="w", pady=(0, sp(7)))
         else:
             field(asr, "lbl_asr_endpoint", "asr_endpoint", "https://…")
@@ -1346,6 +1423,7 @@ class RichWindowsUIMixin:
                 self._draw_settings()
 
         for tab, glyph, badge in (("api", "key", "#0DAAC4"), ("general", "gear", "#81818A"),
+                                  ("microphone", "waveform", "#E65943"),
                                   ("permissions", "lock", "#10B981"), ("shortcuts", "keyboard", "#85858E")):
             active = self._settings_tab == tab
             nav = self._frame(sidebar, height=sp(35), takefocus=True)
@@ -1403,6 +1481,12 @@ class RichWindowsUIMixin:
             self._api_fields(body)
         elif self._settings_tab == "general":
             self._general_fields(body)
+        elif self._settings_tab == "microphone":
+            if __package__:
+                from .microphones import add_controls
+            else:
+                from microphones import add_controls
+            add_controls(self, body)
         elif self._settings_tab == "permissions":
             self._permissions(body)
         else:
@@ -1439,6 +1523,25 @@ class RichWindowsUIMixin:
         self._segmented(self._row(group, "lbl_target", 43),
                         [("windows", t("opt_windows")), ("android", t("opt_android"))],
                         self._form["device_target"].get(), target)
+        if self._form["device_target"].get() == "windows":
+            from skydive_agent.actions.windows_executor import list_windows_displays
+
+            disps = list_windows_displays()
+            disp_opts = [("auto", t("opt_disp_auto"))] + [(str(d.get("id", idx + 1)), f"#{d.get('id', idx + 1)}") for idx, d in enumerate(disps[:4])]
+
+            def select_disp(val):
+                self._form["display_target"].set(val)
+                self.display_target = val
+                if hasattr(self, "executor"):
+                    self.executor.display_target = val
+                self._save_settings_fn({"display_target": val})
+                self._post_config({"display_target": val})
+                self._draw_settings()
+
+            cur_dt = self._form["display_target"].get() or "auto"
+            if cur_dt not in {k for k, _ in disp_opts}:
+                cur_dt = "auto"
+            self._segmented(self._row(group, "lbl_display", 43), disp_opts, cur_dt, select_disp)
         row = self._row(group, height=46)
         self._button(row, t("btn_web_mirror"), lambda: webbrowser.open(self._http_base() + "/console")).pack(side="right")
         self._label(row, self.ws_url.split("?")[0], 12, color="secondary", mono=True, anchor="w",
@@ -1446,14 +1549,18 @@ class RichWindowsUIMixin:
         group = self._group(body, "grp_behavior")
         self._switch(self._row(group, "sw_cursor", 42), "virtual_cursor_enabled")
         self._switch(self._row(group, "sw_caption", 42), "route_replies_to_captions")
+        self._switch(self._row(group, "sw_tts", 42), "tts_enabled")
 
     def _permissions(self, body):
         sp, t = self._sp, self._t
         group = self._group(body, "perm_group")
         elevated = sys.platform == "win32" and is_windows_admin_or_high_integrity()
-        affinity = ctypes.c_uint()
-        if sys.platform == "win32":
-            ctypes.windll.user32.GetWindowDisplayAffinity(self._hwnd_of(self.overlay_win), ctypes.byref(affinity))
+        affinity = ctypes.wintypes.DWORD()
+        protected = False
+        if sys.platform == "win32" and self.overlay_win is not None:
+            hwnd = self._hwnd_of(self.overlay_win)
+            protected = (hwnd and ui_glass.user32().GetWindowDisplayAffinity(hwnd, ctypes.byref(affinity))
+                         and affinity.value == 0x11)
 
         def row(key, detail):
             holder = self._row(group, height=88)
@@ -1467,13 +1574,13 @@ class RichWindowsUIMixin:
         mic = row("perm_mic", "perm_mic_desc")
         self._button(mic, t("btn_open_privacy"), lambda: webbrowser.open("ms-settings:privacy-microphone")).pack(side="right")
         screen = row("perm_screen", "perm_screen_desc")
-        protected = affinity.value == 0x11
         self._label(screen, t("st_enabled" if protected else "st_unknown"), 12,
                     color="emerald" if protected else "secondary").pack(side="right")
         admin = row("perm_uipi", "perm_uipi_elev" if elevated else "perm_uipi_std")
 
         def restart():
             if relaunch_windows_as_admin():
+                self.owns_backend = False
                 self._quit_app()
             else:
                 notice.configure(text=t("uac_failed"))

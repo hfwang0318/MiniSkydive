@@ -228,7 +228,9 @@ function showGuide(agent){
  const d=$('#settings'),id=selected;
  d.className='sheet';
  const headings=t(['过关条件','分数计算'],['To pass','Scoring']);
- d.innerHTML='<div class="set-head"><h3>'+ (agent?t('Skydive 提示词','Skydive prompt'):t('规则与计分','Rules & scoring'))+'</h3><button id="close">'+t('完成','Done')+'</button></div><div class="guideBody">'+
+ const heading=agent?t('Skydive 提示词','Skydive prompt'):t('规则与计分','Rules & scoring');
+ d.setAttribute('aria-label',heading);
+ d.innerHTML='<div class="set-head"><h3>'+heading+'</h3><button id="close">'+t('完成','Done')+'</button></div><div class="guideBody">'+
   (agent?'<p class="hint">'+t('复制后会切换到模型记分。请自行启动 Skydive，并确保声音能传入。','Copying sets the player to Agent. Start Skydive separately and share the game audio.')+'</p><textarea id="prompt" readonly></textarea>'+btn('copy',t('复制并切换为模型','Copy & select Agent'),'primary')+'<div class="hint" id="copyState" role="status"></div>':
   '<div class="guide">'+scoring(id).map((s,i)=>(i<2?'<h3>'+headings[i]+'</h3>':'')+'<p>'+s+'</p>').join('')+'<h3>'+formatPlan()+'</h3><p>'+flowText()+'</p></div>')+'</div>';
  $('#close').onclick=()=>d.close();
@@ -276,10 +278,21 @@ $('#btnSound').onclick=()=>{
  if($('#copyNote'))$('#copyNote').textContent='';
 };
 $('#btnRecords').onclick=()=>{
- const d=$('#settings'),history=read('history',[]).filter(r=>r.id===selected);
+ const d=$('#settings'),[id,code,name]=title(),history=read('history',[]).filter(r=>r.id===id);
+ const heading=t('本机记录','Local records');
  d.className='';
- d.innerHTML='<div class="line"><h2>'+t('本机记录','Local records')+'</h2><button id="close">'+t('完成','Done')+'</button></div>'+
+ d.setAttribute('aria-label',heading);
+ d.innerHTML='<div class="line"><h2>'+heading+'</h2><button id="close">'+t('完成','Done')+'</button></div>'+
+ (history.length?'<div class="line hint"><span>'+code+' · '+esc(name)+'</span><button id="exportSummaries">'+t('导出摘要','Export summaries')+' ('+history.length+') ↓</button></div>':'')+
  (history.length?history.map(r=>'<div class="metric"><span>'+esc(r.name||(r.role==='agent'?t('AI 代理','AI Agent'):t('人类','Human')))+' · '+esc(r.plan)+'<br>'+esc(new Date(r.date).toLocaleString(lang==='zh'?'zh-CN':'en'))+'</span><b>'+esc(r.score)+'</b></div>').join(''):'<p class="hint">'+t('还没有记录。','No runs yet.')+'</p>');
+ if(history.length)$('#exportSummaries').onclick=()=>{
+  const summaries=history.map(r=>({
+   date:r.date,role:r.role,name:r.name,plan:r.plan,score:r.score,
+   version:r.version??null,lang:r.lang??null,edition:r.edition??null,mode:r.mode??null,seed:r.seed??null,
+   initialLevel:r.initialLevel??null,level:r.level??null,roundCount:r.roundCount??null
+  }));
+  download({id,exportedAt:new Date().toISOString(),summaries},'summaries');
+ };
  $('#close').onclick=()=>d.close();d.showModal();
 };
 function btn(id,label,style=''){return '<button class="bt '+style+'" id="'+id+'">'+label+'</button>'}
@@ -402,9 +415,9 @@ function begin(){
  }catch{output=null}
  start();
 }
-function download(data){
+function download(data,suffix=data.role){
  const link=document.createElement('a');
- link.download='SkyDive-Arena-'+data.id+'-'+data.role+'.json';
+ link.download='SkyDive-Arena-'+data.id+'-'+suffix+'.json';
  link.href=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));
  link.click();setTimeout(()=>URL.revokeObjectURL(link.href),1500);
 }
@@ -523,7 +536,9 @@ function result(interrupted=false){
  const records=read('best',{}),best=records[runKey]??{};
  if(complete){
   const plan=modeName()+' · L'+initialLevel+(level!==initialLevel?'–'+level:'');
-  const rec={id,role,name:nickname,plan,score:total,date:report.date};
+  const rec={id,role:player,name:report.nickname,plan,score:total,date:report.date,
+   version:report.version,lang:report.lang,edition:report.edition,mode:report.mode,seed:report.seed,
+   initialLevel,level:report.level,roundCount:rounds.length};
   write('history',[rec,...read('history',[])].slice(0,150));
   best[player]=Math.max(total,best[player]??0);records[runKey]=best;write('best',records)}
  const details=m=>Object.entries(m).map(([k,v])=>'<div class="metric"><span>'+esc(k)+'</span><b>'+esc(v)+'</b></div>').join('');

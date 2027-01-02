@@ -32,6 +32,7 @@ class VoiceInputController(
     context: Context,
     private val settingsProvider: () -> AgentSettings,
     private val transport: LlmTransport,
+    private val isTtsSpeaking: () -> Boolean = { false },
     private val onSpeechStart: () -> Unit,
     private val onTranscript: (text: String, isPartial: Boolean) -> Unit,
     private val onStatusError: (String) -> Unit,
@@ -193,10 +194,11 @@ class VoiceInputController(
                         consecutiveZeroWindows = 0
 
                         val winDbfs = rmsDbfsFromMeanSq(sumSq / 512.0)
-                        val mediaPlaying = audioManager.isMusicActive
-                        // During video playback, require closer/louder user speech to barge-in and interrupt tasks
-                        val bargeInThreshold = if (mediaPlaying) -30.0 else -44.0
-                        val segmentThreshold = if (mediaPlaying) -38.0 else -44.0
+                        val ttsActive = isTtsSpeaking()
+                        val mediaPlaying = audioManager.isMusicActive || ttsActive
+                        // During video or assistant TTS playback, require closer/louder user speech to barge-in and avoid self-echo
+                        val bargeInThreshold = if (ttsActive) -27.0 else if (mediaPlaying) -30.0 else -44.0
+                        val segmentThreshold = if (ttsActive) -34.0 else if (mediaPlaying) -38.0 else -44.0
 
                         val (speaking, completedSegments) = localSpeech.feedWindow(floatWin)
                         if (speaking && winDbfs >= bargeInThreshold) {

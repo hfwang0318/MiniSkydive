@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import sys
+import unicodedata
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -200,6 +203,88 @@ def test_reconnect_ends_stale_tasks_and_keeps_sessions_apart():
     assert not busy()
     assert miniskydive_win._session_task_id({"task_id": 3}) == "3"
     assert miniskydive_win._session_task_id({"task_id": ""}) is None
+
+
+def _rich_settings_client(config):
+    import io
+    import json
+    import queue
+    import threading
+    from unittest.mock import Mock
+
+    client = miniskydive_win.MiniSkydiveWindowsClient.__new__(miniskydive_win.MiniSkydiveWindowsClient)
+    client.root, client.tk = Mock(), Mock()
+    client.tk.StringVar.side_effect = lambda master, value: miniskydive_win._HeadlessTkStub.StringVar(value)
+    client._rich_ui = True
+    client._form = client._settings_win = None
+    client._load_settings_fn = lambda: {}
+    client._http_base = lambda: "http://test.invalid"
+    client._opener_ref = Mock()
+    client._opener_ref.open.side_effect = [
+        io.BytesIO(json.dumps(config).encode()), io.BytesIO(b'{"configured_target":"android"}')]
+    client.max_edge, client.jpeg_quality = 1280, 58
+    client.tts_enabled = False
+    client._refresh_form, client._apply_status_badge = Mock(), Mock()
+    client._tick_rich_waveform, client._refresh_overlay_platform_mask = Mock(), Mock()
+    client._ink_items, client._caption_ids, client._cursor_item_ids = [], [], []
+    client.stop_flag = threading.Event()
+    client.ui_queue, client.out_queue = queue.Queue(), None
+    return client
+
+
+@pytest.mark.parametrize("enabled,toggle", [(True, False), (False, False), (None, False), (False, True)])
+def test_rich_settings_sync_keeps_tts_boolean_and_ui_queue_alive(enabled, toggle):
+    config = {"tts": {} if enabled is None else {"enabled": enabled},
+              "capture": {"max_edge": 1536}, "display_target": "2"}
+    client = _rich_settings_client(config)
+    client.tts_enabled = False if toggle else not enabled
+
+    client._start_form()
+    callback = client.ui_queue.get(timeout=2)
+    if toggle:
+        client.tts_enabled = True  # User changed the immediate switch while the request was pending.
+    client.ui_queue.put(callback)
+    client.ui_queue.put(("status", "Listening"))
+    client._ui_tick()
+    assert client.tts_enabled is (toggle or enabled is not False)
+    assert "tts_enabled" not in client._form
+    assert int(client._form["capture_max_edge"].get()) == 1536
+    assert client._form["device_target"].get() == "android"
+    assert client._form["display_target"].get() == "2"
+    client._refresh_form.assert_called_once()
+    client._apply_status_badge.assert_called_once_with("Listening", "Listening")
+    client.root.after.assert_called_once_with(40, client._ui_tick)
+
+
+@pytest.mark.parametrize("quick", [True, False])
+@pytest.mark.parametrize("edit_before_sync", [True, False])
+def test_settings_sync_preserves_model_edit_and_live_asr_mode(quick, edit_before_sync):
+    from unittest.mock import Mock
+
+    client = _rich_settings_client({
+        "llm": {"model": "server-model"}, "asr": {"mode": "http"},
+        "capture": {"max_edge": 1536}, "display_target": "2",
+    })
+    client._save_settings_fn, client._post_config = Mock(), Mock()
+    client._clean_ascii_fn = str
+    client._start_form()
+    _, populate = client.ui_queue.get(timeout=2)
+    if edit_before_sync:
+        client._form["model"].set("edited-model")
+    populate()
+    if edit_before_sync:
+        client._refresh_form.assert_not_called()
+    else:
+        client._form["model"].set("edited-model")
+
+    client._save_form(quick=quick)
+    payload, target = client._post_config.call_args.args
+    assert payload["model"] == "edited-model"
+    assert payload["asr"]["mode"] == "http"
+    if not quick:
+        assert payload["capture"]["max_edge"] == 1536
+        assert payload["display_target"] == "2"
+        assert target == "android"
 
 
 def test_config_validation_and_secret_placeholders():
@@ -529,6 +614,44 @@ def test_typography_uses_static_fallback_without_variation_axes(monkeypatch):
         fallback.assert_called_with(52, bold=True, mono=mono, latin=latin)
 
 
+def test_caption_typography_composes_hangul_before_wrapping(monkeypatch):
+    expected = "MiniSkydive 응답: 한글 자막"
+    observed = []
+    original = ui_theme._caption_lines
+
+    def record_text(text, font, limit):
+        observed.append(text)
+        return original(text, font, limit)
+
+    monkeypatch.setattr(ui_theme, "_caption_lines", record_text)
+    precomposed = ui_theme.typography(expected, 16, "#FFFFFF", max_width=160)
+    decomposed = ui_theme.typography(unicodedata.normalize("NFD", expected), 16, "#FFFFFF", max_width=160)
+
+    assert observed == [expected, expected]
+    assert precomposed.size == decomposed.size
+    assert precomposed.tobytes() == decomposed.tobytes()
+
+
+def test_windows_hangul_uses_malgun_gothic():
+    if not (ui_theme._WINDOWS_FONTS / "malgun.ttf").is_file():
+        pytest.skip("Malgun Gothic is not installed on this runner")
+
+    font = ui_theme._text_face(64, 445, False, False, hangul=True)
+    assert font.getname()[0] == "Malgun Gothic"
+    assert bytes(font.getmask("가")) != bytes(font.getmask("힣"))
+    assert ui_theme.typography("한", 16, "#FFFFFF").tobytes() != ui_theme.typography("글", 16, "#FFFFFF").tobytes()
+
+
+def test_windows_tk_accepts_the_localized_malgun_gothic_name(monkeypatch):
+    if sys.platform != "win32":
+        pytest.skip("Windows Tk font enumeration")
+    tkfont = pytest.importorskip("tkinter.font")
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(tkfont, "families", lambda _root: ("Segoe UI", "맑은 고딕"))
+    assert ui_theme.tk_hangul_family(SimpleNamespace(tk=object())) == "맑은 고딕"
+
+
 def test_glass_text_shadow_is_local_and_does_not_wrap():
     from PIL import Image
 
@@ -540,3 +663,139 @@ def test_glass_text_shadow_is_local_and_does_not_wrap():
     assert alpha.getpixel((25, 17)) == 255
     assert alpha.getpixel((25, 32)) > alpha.getpixel((25, 9)) > 0
     assert alpha.getpixel((18, 17)) == 0
+
+
+def test_excluded_tk_owner_without_glass_survives_remap(monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    user, win = Mock(), Mock()
+    monkeypatch.setattr(ui_glass.sys, "platform", "win32")
+    monkeypatch.setattr(ui_glass.ct, "windll", SimpleNamespace(user32=user), raising=False)
+    monkeypatch.setattr(ui_glass, "_enabled", lambda: False)
+    win.winfo_id.return_value = 100
+    user.GetParent.side_effect = [101, 102]
+    ui_glass.attach(win, 26, 24, .7, exclude=True)
+    win.bind.assert_called_once_with("<Map>", win.bind.call_args.args[1], add="+")
+    on_map = win.bind.call_args.args[1]
+    on_map(SimpleNamespace(widget=object()))
+    on_map(SimpleNamespace(widget=win))
+    calls = user.SetWindowDisplayAffinity.call_args_list
+    assert [(c.args[0].value, c.args[1]) for c in calls] == [(101, 0x11), (102, 0x11)]
+    user.SetWindowLongW.assert_not_called()
+
+
+def test_hangul_bitmaps_are_distinct_with_installed_fonts():
+    candidates = [
+        ui_theme._WINDOWS_FONTS / "malgun.ttf", ui_theme._WINDOWS_FONTS / "gulim.ttc",
+        Path("/System/Library/Fonts/AppleSDGothicNeo.ttc"),
+        Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+        Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"),
+        Path("/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc"),
+        Path("/usr/share/fonts/truetype/nanum/NanumGothic.ttf"),
+    ]
+    if not any(path.is_file() for path in candidates):
+        pytest.skip("No Korean font available")
+    for bold in (True, False):
+        first, second = [ui_theme.typography(c, 20, "#FFFFFF", bold=bold) for c in "한글"]
+        assert first.getbbox() and second.getbbox()
+        assert first.tobytes() != second.tobytes()
+
+
+def test_mixed_cjk_uses_both_faces_during_wrapping_and_drawing(monkeypatch):
+    chinese = ui_theme._text_face(64, 445, False, False, hangul=False)
+    korean = ui_theme._text_face(64, 445, False, False, True)
+    if not all(isinstance(face, ui_theme.ImageFont.FreeTypeFont) for face in (chinese, korean)):
+        pytest.skip("Mixed-script runs require two FreeType faces")
+    original = ui_theme.ImageDraw.ImageDraw.text
+    calls = []
+
+    def record(draw, xy, text, **kw):
+        calls.append((text, kw["font"]))
+        return original(draw, xy, text, **kw)
+
+    monkeypatch.setattr(ui_theme.ImageDraw.ImageDraw, "text", record)
+    image = ui_theme.typography("简体한글", 16, "#FFFFFF", max_width=42)
+    assert image.width <= 42
+    assert "".join(run for run, _ in calls) == "简体한글"
+    for run, face in calls:
+        assert face is (korean if ui_theme.has_hangul(run) else chinese)
+
+
+def test_entry_font_switches_even_when_bar_cache_key_is_unchanged():
+    from unittest.mock import Mock
+
+    client = miniskydive_win.MiniSkydiveWindowsClient.__new__(miniskydive_win.MiniSkydiveWindowsClient)
+    client.p = ui_theme.get_palette("light")
+    client._sp = round
+    client._bar_w, client._bar_h = 560, 52
+    client._korean_face = "Malgun Gothic"
+    client.ui_language_pref = "en"
+    client.live_on = True
+    client.status_label = "Listening"
+    client._active_drawer = None
+    client.root, client.entry, client._mic, client._draft = Mock(), Mock(), Mock(), Mock()
+    client.root.focus_get.return_value = client.entry
+    client._status_visual = Mock(return_value=("Listening", "sky", False, True))
+    client._last_bar = ("Listening", "sky", False, True, True, True, True, "en", True, None, False, client.p["bar_bg"])
+    for text in ("abc", "中文", "中文한", "글", "abc"):
+        client._draft.get.return_value = text
+        client._redraw_rich_bar()
+    assert [c.kwargs["font"][0] for c in client.entry.configure.call_args_list] == [
+        "Segoe UI", "Malgun Gothic", "Segoe UI",
+    ]
+
+
+def test_short_title_composes_before_truncation():
+    title = "한글" * 18
+    short = miniskydive_win.MiniSkydiveWindowsClient._short_title
+    assert short(unicodedata.normalize("NFD", title)) == title[:19] + "…" + title[-10:]
+
+
+def test_legacy_entry_switches_on_focus_and_key_release(monkeypatch):
+    class TkStub(miniskydive_win._HeadlessTkStub):
+        class Entry(miniskydive_win._HeadlessTkStub._Widget):
+            def bind(self, event, handler):
+                self.config_kwargs[event] = handler
+
+    monkeypatch.setattr(miniskydive_win, "tk_hangul_family", lambda root: "Malgun Gothic")
+    monkeypatch.setattr(miniskydive_win, "_load_saved_win_settings", lambda: {})
+    client = miniskydive_win.MiniSkydiveWindowsClient("ws://127.0.0.1:8790/v1/session", tk_module=TkStub, safe_ui=True)
+    try:
+        entry = client.entry
+        assert entry.config_kwargs["font"] == ("Segoe UI", 10)
+        entry.insert(0, "한글")
+        entry.config_kwargs["<FocusIn>"](None)
+        assert entry.config_kwargs["font"] == ("Malgun Gothic", 10)
+        entry.insert(0, "中文")
+        entry.config_kwargs["<KeyRelease>"](None)
+        assert entry.config_kwargs["font"] == ("Segoe UI", 10)
+    finally:
+        client._quit_app()
+
+
+def test_mixed_cjk_with_legacy_latin1_bitmap(monkeypatch):
+    from PIL import ImageFont
+
+    bitmap = getattr(ImageFont, "load_default_imagefont", ImageFont.load_default)()
+    assert not isinstance(bitmap, ImageFont.FreeTypeFont)
+    monkeypatch.setattr(ui_theme, "_text_face", lambda *args, **kwargs: bitmap)
+    actual = ui_theme.typography("中한", 16, "#FFFFFF", max_width=48)
+    expected = ui_theme.typography("??", 16, "#FFFFFF", max_width=48)
+    assert actual.getbbox() and actual.tobytes() == expected.tobytes()
+
+
+def test_windows_ui_tick_reschedules_after_callback_failure():
+    import queue
+    import threading
+    from unittest.mock import Mock
+
+    client = miniskydive_win.MiniSkydiveWindowsClient.__new__(miniskydive_win.MiniSkydiveWindowsClient)
+    client.root = Mock()
+    client.stop_flag = threading.Event()
+    client.ui_queue = queue.Queue()
+    client.ui_queue.put(("ui_callback", Mock(side_effect=RuntimeError("callback failed"))))
+    with pytest.raises(RuntimeError, match="callback failed"):
+        client._ui_tick()
+    client.root.after.assert_called_once_with(40, client._ui_tick)
+    assert client._tick_after_id is client.root.after.return_value

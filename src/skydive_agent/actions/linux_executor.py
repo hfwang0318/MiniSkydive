@@ -17,6 +17,7 @@ import math
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -129,9 +130,89 @@ X11_KEYSYM_MAP: dict[str, str] = {
     "`": "grave",
 }
 
+# Linux evdev keycodes (`linux/input-event-codes.h`) for `ydotool key`
+LINUX_EVDEV_KEYCODES: dict[str, int] = {
+    "Escape": 1, "1": 2, "2": 3, "3": 4, "4": 5, "5": 6, "6": 7, "7": 8, "8": 9, "9": 10, "0": 11,
+    "minus": 12, "equal": 13, "BackSpace": 14, "Tab": 15,
+    "q": 16, "w": 17, "e": 18, "r": 19, "t": 20, "y": 21, "u": 22, "i": 23, "o": 24, "p": 25,
+    "bracketleft": 26, "bracketright": 27, "Return": 28, "ctrl": 29,
+    "a": 30, "s": 31, "d": 32, "f": 33, "g": 34, "h": 35, "j": 36, "k": 37, "l": 38,
+    "semicolon": 39, "apostrophe": 40, "grave": 41, "shift": 42, "backslash": 43,
+    "z": 44, "x": 45, "c": 46, "v": 47, "b": 48, "n": 49, "m": 50,
+    "comma": 51, "period": 52, "slash": 53, "alt": 56, "space": 57, "Caps_Lock": 58,
+    "F1": 59, "F2": 60, "F3": 61, "F4": 62, "F5": 63, "F6": 64, "F7": 65, "F8": 66, "F9": 67, "F10": 68,
+    "F11": 87, "F12": 88, "Home": 102, "Up": 103, "Prior": 104, "Left": 105, "Right": 106,
+    "End": 107, "Down": 108, "Next": 109, "Insert": 110, "Delete": 111, "super": 125,
+}
+
+
+def keys_to_evdev_keycodes(norm_keys: list[str]) -> list[int] | None:
+    """Convert normalized Linux key names to evdev keycodes, or ``None`` if any key is unmapped."""
+    codes: list[int] = []
+    for k in norm_keys:
+        if k == "plus":
+            for kc in (LINUX_EVDEV_KEYCODES["shift"], LINUX_EVDEV_KEYCODES["equal"]):
+                if kc not in codes:
+                    codes.append(kc)
+            continue
+        kc = LINUX_EVDEV_KEYCODES.get(k)
+        if kc is None:
+            kc = LINUX_EVDEV_KEYCODES.get(k.lower())
+        if kc is None:
+            return None
+        if kc not in codes:
+            codes.append(kc)
+    return codes
+
+
+def _linux_ime_active() -> bool:
+    """Return True when a composing Linux IME (Fcitx5/Fcitx/IBus) is active and may intercept ASCII typing."""
+    if not sys.platform.startswith("linux"):
+        return False
+    for tool in ("fcitx5-remote", "fcitx-remote"):
+        if shutil.which(tool):
+            try:
+                res = subprocess.run([tool], capture_output=True, text=True, timeout=0.3)
+                if res.returncode == 0:
+                    return res.stdout.strip() == "2"
+            except Exception:
+                pass
+    if shutil.which("ibus"):
+        try:
+            res = subprocess.run(["ibus", "engine"], capture_output=True, text=True, timeout=0.3)
+            eng = res.stdout.strip().lower()
+            if res.returncode == 0 and eng and not eng.startswith("xkb:"):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _ydotool_socket_available(env: dict[str, str] | None = None) -> bool:
+    """Return True only when a live `ydotoold` Unix socket exists."""
+    e = env if env is not None else os.environ
+    explicit = (e.get("YDOTOOL_SOCKET") or "").strip()
+    candidates: list[str] = [explicit] if explicit else []
+    if not candidates:
+        runtime_dir = (e.get("XDG_RUNTIME_DIR") or "").strip()
+        if runtime_dir:
+            candidates.append(os.path.join(runtime_dir, ".ydotool_socket"))
+        elif hasattr(os, "getuid"):
+            candidates.append(f"/run/user/{os.getuid()}/.ydotool_socket")
+        candidates.append("/tmp/.ydotool_socket")
+    for path in candidates:
+        try:
+            if stat.S_ISSOCK(os.stat(path).st_mode):
+                return True
+        except OSError:
+            continue
+    return False
+
 _XRANDR_CUR_RE = re.compile(r"current\s+(\d+)\s*x\s*(\d+)", re.IGNORECASE)
 _XRANDR_PRI_RE = re.compile(r"connected(?:\s+primary)?\s+(\d+)x(\d+)\+(-?\d+)\+(-?\d+)")
+_XRANDR_OUT_RE = re.compile(r"^(\S+)\s+connected(\s+primary)?\s+(\d+)x(\d+)\+(-?\d+)\+(-?\d+)", re.MULTILINE)
 _XDPY_DIM_RE = re.compile(r"dimensions:\s+(\d+)x(\d+)\s+pixels")
+_XDOTOOL_LOC_RE = re.compile(r"x:(-?\d+)\s+y:(-?\d+)")
 
 
 def detect_linux_session_type(env: dict[str, str] | None = None) -> str:
@@ -144,6 +225,143 @@ def detect_linux_session_type(env: dict[str, str] | None = None) -> str:
     if e.get("DISPLAY"):
         return "x11"
     return "headless"
+
+
+def _get_linux_cursor_pos() -> tuple[int, int] | None:
+    sim_cur = os.environ.get("MINISKYDIVE_SIM_CURSOR", "").strip()
+    if "," in sim_cur:
+        try:
+            cx, cy = (int(p.strip()) for p in sim_cur.split(",", 1))
+            return (cx, cy)
+        except Exception:
+            pass
+    if not sys.platform.startswith("linux") or not os.environ.get("DISPLAY"):
+        return None
+    if shutil.which("xdotool"):
+        try:
+            out = subprocess.check_output(["xdotool", "getmouselocation"], stderr=subprocess.DEVNULL, text=True, timeout=1.0)
+            m = _XDOTOOL_LOC_RE.search(out)
+            if m:
+                return (int(m.group(1)), int(m.group(2)))
+        except Exception:
+            pass
+    return None
+
+
+def list_linux_displays() -> list[dict[str, Any]]:
+    """Enumerate Linux X11/RandR/MSS displays with virtual desktop offsets and cursor-active flag."""
+    cursor = _get_linux_cursor_pos()
+    raw_list: list[dict[str, Any]] = []
+
+    sim_raw = os.environ.get("MINISKYDIVE_SIM_DISPLAYS", "").strip()
+    if sim_raw:
+        try:
+            import json as _json
+
+            parsed = _json.loads(sim_raw)
+            if isinstance(parsed, list):
+                for idx, item in enumerate(parsed, start=1):
+                    lx, ty = int(item["left"]), int(item["top"])
+                    w, h = max(1, int(item["width"])), max(1, int(item["height"]))
+                    raw_list.append(
+                        {
+                            "id": str(item.get("id") or idx),
+                            "index": idx,
+                            "output": str(item.get("output") or f"HDMI-{idx}"),
+                            "left": lx,
+                            "top": ty,
+                            "width": w,
+                            "height": h,
+                            "primary": bool(item.get("primary", idx == 1)),
+                        }
+                    )
+        except Exception:
+            raw_list = []
+
+    if not raw_list and sys.platform.startswith("linux") and shutil.which("xrandr") and os.environ.get("DISPLAY"):
+        try:
+            out = subprocess.check_output(["xrandr", "--current"], stderr=subprocess.DEVNULL, text=True, timeout=1.5)
+            matches = list(_XRANDR_OUT_RE.finditer(out))
+            for idx, m in enumerate(matches, start=1):
+                out_name = m.group(1)
+                is_pri = bool(m.group(2)) or (idx == 1 and not any(bool(x.group(2)) for x in matches))
+                w, h = max(1, int(m.group(3))), max(1, int(m.group(4)))
+                lx, ty = int(m.group(5)), int(m.group(6))
+                raw_list.append(
+                    {
+                        "id": str(idx),
+                        "index": idx,
+                        "output": out_name,
+                        "left": lx,
+                        "top": ty,
+                        "width": w,
+                        "height": h,
+                        "primary": is_pri,
+                    }
+                )
+        except Exception:
+            raw_list = []
+
+    if not raw_list and sys.platform.startswith("linux"):
+        try:
+            import mss  # type: ignore[import-not-found]
+
+            with mss.mss() as sct:
+                for idx, m in enumerate(sct.monitors[1:], start=1):
+                    lx, ty = int(m["left"]), int(m["top"])
+                    w, h = max(1, int(m["width"])), max(1, int(m["height"]))
+                    raw_list.append(
+                        {
+                            "id": str(idx),
+                            "index": idx,
+                            "output": f"X11-{idx}",
+                            "left": lx,
+                            "top": ty,
+                            "width": w,
+                            "height": h,
+                            "primary": idx == 1,
+                        }
+                    )
+        except Exception:
+            pass
+
+    if not raw_list:
+        ox, oy, pw, ph = get_linux_primary_bounds()
+        raw_list = [{"id": "1", "index": 1, "output": "X11-1", "left": ox, "top": oy, "width": pw, "height": ph, "primary": True}]
+
+    out_list: list[dict[str, Any]] = []
+    any_active = False
+    for m in raw_list:
+        lx, ty, w, h = m["left"], m["top"], m["width"], m["height"]
+        is_act = bool(cursor is not None and lx <= cursor[0] < lx + w and ty <= cursor[1] < ty + h)
+        if is_act:
+            any_active = True
+        label = f"Display {m['index']} ({m['output']})" + (" · Primary" if m["primary"] else "") + f" · {w}×{h} @ ({lx},{ty})"
+        out_list.append({**m, "name": label, "active": is_act})
+    if not any_active and out_list:
+        for m in out_list:
+            if m["primary"]:
+                m["active"] = True
+                break
+        else:
+            out_list[0]["active"] = True
+    return out_list
+
+
+def resolve_linux_display(display_target: str = "auto") -> dict[str, Any]:
+    displays = list_linux_displays()
+    t = (display_target or "auto").strip().lower()
+    if t and t != "auto":
+        for d in displays:
+            if str(d["id"]).lower() == t or str(d["index"]) == t or str(d.get("output", "")).lower() == t:
+                return d
+    for d in displays:
+        if d.get("active"):
+            return d
+    for d in displays:
+        if d.get("primary"):
+            return d
+    return displays[0]
 
 
 def get_linux_primary_bounds() -> tuple[int, int, int, int]:
@@ -235,7 +453,15 @@ def normalize_linux_keys(keys: list[str]) -> list[str]:
     return out
 
 
-def _encode_pil_to_frame(im: Image.Image, *, max_edge: int, jpeg_quality: int, seq: int) -> ScreenFrame:
+def _encode_pil_to_frame(
+    im: Image.Image,
+    *,
+    max_edge: int,
+    jpeg_quality: int,
+    seq: int,
+    display_bounds: tuple[int, int, int, int] | None = None,
+    display_id: str | int | None = None,
+) -> ScreenFrame:
     rgb = im.convert("RGB")
     w, h = rgb.size
     if max(w, h) > max_edge:
@@ -243,7 +469,21 @@ def _encode_pil_to_frame(im: Image.Image, *, max_edge: int, jpeg_quality: int, s
         rgb = rgb.resize((max(1, int(round(w * scale))), max(1, int(round(h * scale)))), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
     rgb.save(buf, format="JPEG", quality=jpeg_quality)
-    return ScreenFrame(jpeg_bytes=buf.getvalue(), width=rgb.width, height=rgb.height, seq=seq)
+    return ScreenFrame(
+        jpeg_bytes=buf.getvalue(),
+        width=rgb.width,
+        height=rgb.height,
+        seq=seq,
+        display_bounds=display_bounds,
+        display_id=display_id,
+    )
+
+
+def _crop_linux_full_desktop(full_im: Image.Image, dbounds: tuple[int, int, int, int]) -> Image.Image:
+    lx, ty, w, h = dbounds
+    if lx >= 0 and ty >= 0 and full_im.width >= lx + w and full_im.height >= ty + h and (full_im.width > w or full_im.height > h):
+        return full_im.crop((lx, ty, lx + w, ty + h))
+    return full_im
 
 
 def capture_linux_screen(
@@ -251,18 +491,23 @@ def capture_linux_screen(
     max_edge: int = 1280,
     jpeg_quality: int = 65,
     seq: int = 0,
+    display_target: str = "auto",
 ) -> ScreenFrame:
-    """Capture primary Linux desktop screen across X11, Wayland, and Xvfb."""
+    """Capture selected or cursor-active Linux desktop monitor across X11, Wayland, and Xvfb."""
+    mon_info = resolve_linux_display(display_target)
+    dbounds = (int(mon_info["left"]), int(mon_info["top"]), max(1, int(mon_info["width"])), max(1, int(mon_info["height"])))
+    did = str(mon_info["id"])
+
     # 1. Fast XShm capture via `mss` if installed (works on X11 & XWayland & Xvfb)
     if os.environ.get("DISPLAY") and detect_linux_session_type() != "wayland":
         try:
             import mss  # type: ignore[import-not-found]
 
             with mss.mss() as sct:
-                mon = sct.monitors[1] if len(sct.monitors) >= 2 else sct.monitors[0]
-                shot = sct.grab(mon)
+                region = {"left": dbounds[0], "top": dbounds[1], "width": dbounds[2], "height": dbounds[3]}
+                shot = sct.grab(region)
                 im = Image.frombytes("RGB", shot.size, shot.rgb)
-                return _encode_pil_to_frame(im, max_edge=max_edge, jpeg_quality=jpeg_quality, seq=seq)
+                return _encode_pil_to_frame(im, max_edge=max_edge, jpeg_quality=jpeg_quality, seq=seq, display_bounds=dbounds, display_id=did)
         except Exception:
             pass
 
@@ -272,7 +517,8 @@ def capture_linux_screen(
 
         im = ImageGrab.grab()
         if im and im.width > 0 and im.height > 0:
-            return _encode_pil_to_frame(im, max_edge=max_edge, jpeg_quality=jpeg_quality, seq=seq)
+            im = _crop_linux_full_desktop(im, dbounds)
+            return _encode_pil_to_frame(im, max_edge=max_edge, jpeg_quality=jpeg_quality, seq=seq, display_bounds=dbounds, display_id=did)
     except Exception:
         pass
 
@@ -283,6 +529,9 @@ def capture_linux_screen(
         candidates: list[list[str]] = []
         if detect_linux_session_type() == "wayland":
             if shutil.which("grim"):
+                out_name = str(mon_info.get("output") or "")
+                if out_name and not out_name.startswith("X11-"):
+                    candidates.append(["grim", "-o", out_name, str(tmp_path)])
                 candidates.append(["grim", str(tmp_path)])
             if shutil.which("gnome-screenshot"):
                 candidates.append(["gnome-screenshot", "-f", str(tmp_path)])
@@ -301,7 +550,8 @@ def capture_linux_screen(
                 res = subprocess.run(cmd, capture_output=True, text=True, timeout=3.5)
                 if res.returncode == 0 and tmp_path.is_file() and tmp_path.stat().st_size > 0:
                     with Image.open(tmp_path) as im:
-                        return _encode_pil_to_frame(im, max_edge=max_edge, jpeg_quality=jpeg_quality, seq=seq)
+                        cropped = _crop_linux_full_desktop(im, dbounds)
+                        return _encode_pil_to_frame(cropped, max_edge=max_edge, jpeg_quality=jpeg_quality, seq=seq, display_bounds=dbounds, display_id=did)
                 last_err = (res.stderr or res.stdout or f"{cmd[0]} rc={res.returncode}").strip()
             except Exception as exc:
                 last_err = str(exc)
@@ -314,7 +564,7 @@ def check_linux_permissions() -> dict[str, Any]:
     session_type = detect_linux_session_type()
     ox, oy, sw, sh = get_linux_primary_bounds()
     has_xdotool = bool(shutil.which("xdotool"))
-    has_ydotool = bool(shutil.which("ydotool"))
+    has_ydotoold = bool(shutil.which("ydotool")) and _ydotool_socket_available()
     has_wtype = bool(shutil.which("wtype"))
     has_xtest = False
     if sys.platform.startswith("linux"):
@@ -341,11 +591,14 @@ def check_linux_permissions() -> dict[str, Any]:
             "pil_imagegrab",
         )
     )
-    input_backend = (
-        "xdotool"
-        if (session_type != "wayland" and has_xdotool)
-        else ("ydotool" if has_ydotool else ("xtest_ctypes" if has_xtest else "none"))
-    )
+    if session_type == "wayland":
+        input_backend = "ydotool" if has_ydotoold else ("wtype" if has_wtype else "none")
+    else:
+        input_backend = (
+            "xdotool"
+            if has_xdotool
+            else ("xtest_ctypes" if has_xtest else ("ydotool" if has_ydotoold else "none"))
+        )
     return {
         "platform": sys.platform,
         "session_type": session_type,
@@ -353,8 +606,9 @@ def check_linux_permissions() -> dict[str, Any]:
         "wayland_display": os.environ.get("WAYLAND_DISPLAY", ""),
         "capture_backend": capture_tool,
         "input_backend": input_backend,
+        "ydotool_daemon_running": has_ydotoold,
         "screen_recording": session_type in ("x11", "wayland") and (has_mss or capture_tool != "none"),
-        "accessibility": input_backend != "none" or has_wtype,
+        "accessibility": input_backend != "none",
         "origin_x": ox,
         "origin_y": oy,
         "width": sw,
@@ -551,10 +805,13 @@ class LinuxExecutor:
         self,
         *,
         coord_space: str = "pixel",
+        display_target: str = "auto",
         bounds_provider: Callable[[], tuple[int, int, int, int]] | None = None,
         runner: Callable[[list[str], bytes | None], subprocess.CompletedProcess[bytes]] | None = None,
     ) -> None:
         self.coord_space = coord_space
+        self.display_target = display_target
+        self._custom_bounds_provider = bounds_provider is not None
         self._bounds_provider = bounds_provider or get_linux_primary_bounds
         self._runner = runner
         self._xtest: _XTestFallback | None = None
@@ -582,16 +839,46 @@ class LinuxExecutor:
         if self._runner is not None:
             # In injected test runner mode, treat xdotool/xdg-open/xclip as available unless overridden
             return name in ("xdotool", "xdg-open", "xclip")
+        if name == "ydotool":
+            return bool(shutil.which("ydotool")) and _ydotool_socket_available()
         return bool(shutil.which(name))
 
-    def _map_xy(self, x: float, y: float, frame: ScreenFrame | None) -> tuple[int, int]:
+    def _display_bounds(self, frame: ScreenFrame | None) -> tuple[int, int, int, int]:
+        if frame is not None and frame.display_bounds is not None:
+            bounds = frame.display_bounds
+        elif self._custom_bounds_provider:
+            bounds = self._bounds_provider()
+        else:
+            mon = resolve_linux_display(self.display_target)
+            bounds = (int(mon["left"]), int(mon["top"]), max(1, int(mon["width"])), max(1, int(mon["height"])))
+        return bounds
+
+    def _map_xy(self, x: float, y: float, frame: ScreenFrame | None, *,
+                bounds: tuple[int, int, int, int] | None = None) -> tuple[int, int]:
         return coords_to_linux_screen(
             x,
             y,
             frame=frame,
-            bounds=self._bounds_provider(),
+            bounds=bounds if bounds is not None else self._display_bounds(frame),
             coord_space=self.coord_space,
         )
+
+    def _radius_scale(self, frame: ScreenFrame | None, *,
+                      bounds: tuple[int, int, int, int] | None = None) -> tuple[float, float]:
+        """Screen pixels per input unit, unclamped (same scale as `coords_to_linux_screen`)."""
+        _, _, sw, sh = bounds if bounds is not None else self._display_bounds(frame)
+        sw, sh = max(1, int(sw)), max(1, int(sh))
+        if self.coord_space != "pixel":
+            return (sw - 1) / 1000.0, (sh - 1) / 1000.0
+        if frame is not None and frame.width > 0 and frame.height > 0:
+            return sw / frame.width, sh / frame.height
+        return 1.0, 1.0
+
+    def _clamp_to_screen(self, pts: list[tuple[int, int]], frame: ScreenFrame | None, *,
+                         bounds: tuple[int, int, int, int] | None = None) -> list[tuple[int, int]]:
+        ox, oy, sw, sh = bounds if bounds is not None else self._display_bounds(frame)
+        right, bottom = ox + max(1, int(sw)) - 1, oy + max(1, int(sh)) - 1
+        return [(max(ox, min(right, x)), max(oy, min(bottom, y))) for x, y in pts]
 
     @staticmethod
     def _btn_num(btn_name: str) -> int:
@@ -602,8 +889,15 @@ class LinuxExecutor:
             return 2
         return 1
 
+    def _run_ydotool_checked(self, argv: list[str]) -> None:
+        res = self._run_cmd(argv)
+        if res.returncode != 0:
+            detail = (res.stderr or res.stdout or b"").decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"ydotool failed ({' '.join(argv)}): {detail or f'rc={res.returncode}'}")
+
     def _pointer_sync(self, ops: list[tuple[str, int, int]]) -> None:
-        if self._has_tool("xdotool") and detect_linux_session_type() != "wayland":
+        is_wayland = detect_linux_session_type() == "wayland"
+        if self._has_tool("xdotool") and not is_wayland:
             args = ["xdotool"]
             for kind, a, b in ops:
                 if kind in ("move", "move_fast"):
@@ -618,6 +912,13 @@ class LinuxExecutor:
                     args.extend(["mousedown", str(a)])
                 elif kind == "up":
                     args.extend(["mouseup", str(a)])
+                elif kind == "scroll":
+                    # X11 wheel buttons: 4=up, 5=down, 6=left, 7=right
+                    for ticks, neg_btn, pos_btn in ((int(b), 4, 5), (int(a), 6, 7)):
+                        if ticks != 0:
+                            btn = neg_btn if ticks < 0 else pos_btn
+                            cnt = abs(ticks)
+                            args.extend(["click", "--repeat", str(cnt), "--delay", "55", str(btn)] if cnt > 1 else ["click", str(btn)])
             res = self._run_cmd(args)
             if res.returncode != 0:
                 raise RuntimeError(f"xdotool failed: {res.stderr.decode('utf-8', errors='replace').strip()}")
@@ -626,21 +927,30 @@ class LinuxExecutor:
         if self._has_tool("ydotool"):
             for kind, a, b in ops:
                 if kind in ("move", "move_fast"):
-                    self._run_cmd(["ydotool", "mousemove", "--absolute", "-x", str(a), "-y", str(b)])
+                    self._run_ydotool_checked(["ydotool", "mousemove", "--absolute", "-x", str(a), "-y", str(b)])
                 elif kind == "click":
                     code = "0xC0" if a == 1 else ("0xC1" if a == 3 else "0xC2")
                     for _ in range(max(1, b)):
-                        self._run_cmd(["ydotool", "click", code])
+                        self._run_ydotool_checked(["ydotool", "click", code])
                 elif kind == "down":
                     code = "0x40" if a == 1 else ("0x41" if a == 3 else "0x42")
-                    self._run_cmd(["ydotool", "click", code])
+                    self._run_ydotool_checked(["ydotool", "click", code])
                 elif kind == "up":
                     code = "0x80" if a == 1 else ("0x81" if a == 3 else "0x82")
-                    self._run_cmd(["ydotool", "click", code])
+                    self._run_ydotool_checked(["ydotool", "click", code])
+                elif kind == "scroll":
+                    # `ydotool mousemove -w`: positive y scrolls up, negative y scrolls down.
+                    # Pass the deltas as `-x`/`-y` options: after `--`, ydotool reads every token as a
+                    # positional value, so `-- -x 0 -y -3` is four values and exits 1 with help text.
+                    dx_ticks, dy_ticks = int(a), int(b)
+                    if dx_ticks != 0 or dy_ticks != 0:
+                        self._run_ydotool_checked(
+                            ["ydotool", "mousemove", "-w", "-x", str(dx_ticks), "-y", str(-dy_ticks)]
+                        )
             return
 
         # Zero-CLI X11 fallback via libX11 + libXtst
-        if sys.platform.startswith("linux") and os.environ.get("DISPLAY"):
+        if not is_wayland and sys.platform.startswith("linux") and os.environ.get("DISPLAY"):
             if self._xtest is None:
                 self._xtest = _XTestFallback()
             expanded: list[tuple[str, int, int]] = []
@@ -651,12 +961,24 @@ class LinuxExecutor:
                     for _ in range(max(1, b)):
                         expanded.append(("down", a, 0))
                         expanded.append(("up", a, 0))
+                elif kind == "scroll":
+                    for ticks, neg_btn, pos_btn in ((int(b), 4, 5), (int(a), 6, 7)):
+                        if ticks != 0:
+                            btn = neg_btn if ticks < 0 else pos_btn
+                            for _ in range(abs(ticks)):
+                                expanded.append(("down", btn, 0))
+                                expanded.append(("up", btn, 0))
                 else:
                     expanded.append((kind, a, b))
             self._xtest.pointer_op(expanded)
             return
 
-        raise RuntimeError("No Linux pointer backend available (install `xdotool` for X11 or `ydotool` for Wayland)")
+        raise RuntimeError(
+            "No Linux pointer backend available (install `xdotool` on X11, or run `ydotoold` + `ydotool` on Wayland)"
+        )
+
+    def _ime_active(self) -> bool:
+        return self._runner is None and _linux_ime_active()
 
     def _type_text_sync(self, text: str) -> None:
         if not text:
@@ -670,8 +992,8 @@ class LinuxExecutor:
                 return
 
         if not is_wayland and self._has_tool("xdotool"):
-            # For CJK / Unicode text, clipboard paste via xclip/xsel is both faster and avoids X11 keymap drop
-            if has_non_ascii and self._has_tool("xclip"):
+            # For CJK / Unicode text (or when a composing IME is active), clipboard paste avoids preedit hijack
+            if (has_non_ascii or self._ime_active()) and self._has_tool("xclip"):
                 c_res = self._run_cmd(["xclip", "-selection", "clipboard"], stdin_bytes=text.encode("utf-8"))
                 if c_res.returncode == 0:
                     p_res = self._run_cmd(["xdotool", "key", "--clearmodifiers", "ctrl+v"])
@@ -684,19 +1006,20 @@ class LinuxExecutor:
         if is_wayland and self._has_tool("wl-copy") and self._has_tool("ydotool"):
             c_res = self._run_cmd(["wl-copy"], stdin_bytes=text.encode("utf-8"))
             if c_res.returncode == 0:
-                self._run_cmd(["ydotool", "key", "29:1", "47:1", "47:0", "29:0"])  # Ctrl+V
+                if self._runner is None:
+                    time.sleep(0.03)
+                self._run_ydotool_checked(["ydotool", "key", "29:1", "47:1", "47:0", "29:0"])  # Ctrl+V
                 return
 
         if not has_non_ascii and self._has_tool("ydotool"):
-            res = self._run_cmd(["ydotool", "type", "--", text])
-            if res.returncode == 0:
-                return
+            self._run_ydotool_checked(["ydotool", "type", "--", text])
+            return
 
         # Zero-dependency X11 XTest fallback when `xdotool` is not installed on vanilla Ubuntu/Linux
         if not is_wayland and sys.platform.startswith("linux") and os.environ.get("DISPLAY"):
             if self._xtest is None:
                 self._xtest = _XTestFallback()
-            if has_non_ascii and self._has_tool("xclip"):
+            if (has_non_ascii or self._ime_active()) and self._has_tool("xclip"):
                 c_res = self._run_cmd(["xclip", "-selection", "clipboard"], stdin_bytes=text.encode("utf-8"))
                 if c_res.returncode == 0:
                     self._xtest.press_keys(["ctrl", "v"])
@@ -730,6 +1053,12 @@ class LinuxExecutor:
                 w_args.extend(["-m", mod_name_map[m]])
             res = self._run_cmd(w_args)
             if res.returncode == 0:
+                return
+        if is_wayland and self._has_tool("ydotool"):
+            keycodes = keys_to_evdev_keycodes(norm)
+            if keycodes:
+                seq = [f"{kc}:1" for kc in keycodes] + [f"{kc}:0" for kc in reversed(keycodes)]
+                self._run_ydotool_checked(["ydotool", "key", *seq])
                 return
         if not is_wayland and sys.platform.startswith("linux") and os.environ.get("DISPLAY"):
             if self._xtest is None:
@@ -825,31 +1154,29 @@ class LinuxExecutor:
                 ops.append(("up", 1, 0))
                 await asyncio.to_thread(self._pointer_sync, ops)
             elif v in ("stroke", "circle", "ellipse"):
+                bounds = self._display_bounds(frame)
                 if v == "stroke":
-                    raw_pts = [self._map_xy(p[0], p[1], frame) for p in (a.get("points") or []) if len(p) >= 2]
+                    raw_pts = [self._map_xy(p[0], p[1], frame, bounds=bounds)
+                               for p in (a.get("points") or []) if len(p) >= 2]
                     curve = _catmull_rom_points([(float(px), float(py)) for px, py in raw_pts], samples_per_seg=8)
-                elif v == "circle":
-                    cx, cy = self._map_xy(a["cx"], a["cy"], frame)
-                    rx_pt, _ = self._map_xy(float(a["cx"]) + float(a["r"]), a["cy"], frame)
-                    r = max(2.0, abs(float(rx_pt - cx)))
-                    segs = max(20, min(64, int(a.get("segments", 36))))
-                    curve = [
-                        (int(round(cx + r * math.cos(2 * math.pi * i / segs))), int(round(cy + r * math.sin(2 * math.pi * i / segs))))
-                        for i in range(segs + 1)
-                    ]
                 else:
-                    cx, cy = self._map_xy(a["cx"], a["cy"], frame)
-                    rx_pt, _ = self._map_xy(float(a["cx"]) + float(a["rx"]), a["cy"], frame)
-                    _, ry_pt = self._map_xy(a["cx"], float(a["cy"]) + float(a["ry"]), frame)
-                    rx, ry = max(2.0, abs(float(rx_pt - cx))), max(2.0, abs(float(ry_pt - cy)))
-                    rad = math.radians(float(a.get("angle", 0.0)))
+                    sx, sy = self._radius_scale(frame, bounds=bounds)
+                    cx_f = bounds[0] + float(a["cx"]) * sx
+                    cy_f = bounds[1] + float(a["cy"]) * sy
+                    if v == "circle":
+                        rx = ry = max(2.0, abs(float(a["r"]) * sx))
+                        rad = 0.0
+                    else:
+                        rx, ry = max(2.0, abs(float(a["rx"]) * sx)), max(2.0, abs(float(a["ry"]) * sy))
+                        rad = math.radians(float(a.get("angle", 0.0)))
                     ca, sa = math.cos(rad), math.sin(rad)
                     segs = max(20, min(64, int(a.get("segments", 36))))
                     curve = []
                     for i in range(segs + 1):
                         th = 2 * math.pi * i / segs
                         lx, ly = rx * math.cos(th), ry * math.sin(th)
-                        curve.append((int(round(cx + lx * ca - ly * sa)), int(round(cy + lx * sa + ly * ca))))
+                        curve.append((round(cx_f + lx * ca - ly * sa), round(cy_f + lx * sa + ly * ca)))
+                curve = self._clamp_to_screen(curve, frame, bounds=bounds)
                 if len(curve) >= 2:
                     ops = [("move", curve[0][0], curve[0][1]), ("down", 1, 0)]
                     for pt in curve[1:]:
@@ -860,14 +1187,17 @@ class LinuxExecutor:
                 px, py = self._map_xy(a["x"], a["y"], frame)
                 dx = int(a.get("dx", 0))
                 dy = int(a.get("dy", 0))
-                ops = [("move", px, py)]
-                # X11 wheel buttons: 4=up, 5=down, 6=left, 7=right
+                dx_ticks = 0
+                dy_ticks = 0
                 if dy != 0:
-                    ticks = max(1, min(20, abs(dy) if abs(dy) <= 20 else max(1, abs(dy) // 60)))
-                    ops.append(("click", 4 if dy < 0 else 5, ticks))
+                    mag_y = max(1, min(20, abs(dy) if abs(dy) <= 20 else max(1, abs(dy) // 60)))
+                    dy_ticks = mag_y if dy > 0 else -mag_y
                 if dx != 0:
-                    ticks_x = max(1, min(20, abs(dx) if abs(dx) <= 20 else max(1, abs(dx) // 60)))
-                    ops.append(("click", 6 if dx < 0 else 7, ticks_x))
+                    mag_x = max(1, min(20, abs(dx) if abs(dx) <= 20 else max(1, abs(dx) // 60)))
+                    dx_ticks = mag_x if dx > 0 else -mag_x
+                ops = [("move", px, py)]
+                if dx_ticks != 0 or dy_ticks != 0:
+                    ops.append(("scroll", dx_ticks, dy_ticks))
                 await asyncio.to_thread(self._pointer_sync, ops)
             elif v == "type":
                 await asyncio.to_thread(self._type_text_sync, str(a.get("text", "")))

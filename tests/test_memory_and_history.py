@@ -565,6 +565,24 @@ def test_history_store_events_jsonl_and_time_or_index_range_recall(tmp_path: Pat
     assert "click 1266 256" in "\n".join(res_seq.lines)
 
 
+def test_recall_seq_keeps_nearby_actions_but_only_the_requested_images(tmp_path):
+    store = HistoryStore(tmp_path, session_id="dense")
+    start = datetime(2026, 1, 1, 9).timestamp()
+    for seq in range(1, 10):
+        store.save_frame(ScreenFrame(_jpeg((seq, 0, 0)), 320, 180, seq=seq, ts=start + seq * 0.18))
+    store.log_user_input("nearby action", source="text", ts=start + 1.7)
+
+    exact = store.recall_window(range_kind="seq", range_start=5, range_end=5)
+    assert [frame.seq for frame in exact.frames] == [5]
+    assert exact.total_matched_frames == 1
+    assert "nearby action" in "\n".join(exact.lines)
+    assert not any("seq=6 " in line for line in exact.lines)
+    span = store.recall_window(range_kind="seq", range_start=3, range_end=7, max_images=2)
+    assert [frame.seq for frame in span.frames] == [3, 7]
+    assert span.total_matched_frames == 5
+    assert not store.recall_window(range_kind="seq", range_start=10, range_end=10).frames
+
+
 def test_run_safe_bash_blocks_dangerous_commands(tmp_path: Path) -> None:
     import sys
 

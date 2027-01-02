@@ -3,40 +3,80 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import shutil
 import subprocess
 import sys
 import wave
+from contextlib import aclosing
 from pathlib import Path
-from typing import AsyncIterator
+from typing import AsyncGenerator
 
 import websockets
 
 
-async def iter_wav_pcm16(wav_path: str | Path, *, chunk_ms: int = 30, realtime: bool = True) -> AsyncIterator[bytes]:
+async def iter_wav_pcm16(wav_path: str | Path, *, chunk_ms: int = 30, realtime: bool = True) -> AsyncGenerator[bytes, None]:
     with wave.open(str(wav_path), "rb") as w:
         rate, channels, width = w.getframerate(), w.getnchannels(), w.getsampwidth()
         if width != 2:
             raise ValueError(f"WAV must be 16-bit PCM, got {width * 8}-bit")
-        raw = w.readframes(w.getnframes())
-    if channels != 1 or rate != 16000:
-        import numpy as np
+        frames = w.getnframes()
+        if not frames:
+            return
+        resample = rate != 16000
+        convert = channels != 1 or resample
+        if convert:
+            import numpy as np
 
-        arr = np.frombuffer(raw, dtype=np.int16)
-        if channels != 1:
-            arr = arr.reshape(-1, channels).mean(axis=1)
-        if rate != 16000 and len(arr) > 0:
-            new_len = max(1, int(round(len(arr) * 16000.0 / rate)))
-            arr = np.interp(np.linspace(0, len(arr) - 1, new_len), np.arange(len(arr)), arr)
-        raw = arr.astype(np.int16).tobytes()
-    step = max(2, int(16000 * chunk_ms / 1000.0) * 2)
-    for i in range(0, len(raw), step):
-        yield raw[i : i + step]
-        if realtime:
-            await asyncio.sleep(chunk_ms / 1000.0)
+        chunk_frames = max(1, int(16000 * chunk_ms / 1000.0))
+        output_frames = max(1, round(frames * 16000.0 / rate))
+        stride = (frames - 1) / max(1, output_frames - 1)
+        frame_bytes = channels * width
+        overlap = b""
+        for start in range(0, output_frames, chunk_frames):
+            stop = min(start + chunk_frames, output_frames)
+            source_stop = stop
+            if resample:
+                # Use the whole-file linspace grid so the phase doesn't reset at chunk boundaries.
+                positions = np.arange(start, stop, dtype=np.float64)
+                positions *= stride
+                if stop == output_frames and output_frames > 1:
+                    positions[-1] = frames - 1
+                source_stop = math.ceil(positions[-1]) + 1
+
+            count = source_stop - w.tell()
+            raw = w.readframes(count)
+            if len(raw) != count * frame_bytes:
+                raise ValueError("Truncated WAV data")
+            if convert:
+                raw = overlap + raw
+                samples = np.frombuffer(raw, dtype=np.int16)
+                if channels != 1:
+                    # Keep each channel contiguous for the downmix.
+                    samples = np.asfortranarray(samples.reshape(-1, channels)).mean(axis=1)
+                if resample:
+                    # The next output sample can lie between the same two input frames.
+                    overlap = raw[-2 * frame_bytes :]
+                    indices = np.arange(source_stop - len(samples), source_stop, dtype=np.float64)
+                    samples = np.interp(positions, indices, samples)
+                raw = samples.astype(np.int16).tobytes()
+            yield raw
+            if realtime:
+                await asyncio.sleep(chunk_ms / 1000.0)
 
 
-async def iter_microphone_pcm16(*, sample_rate: int = 16000, chunk_ms: int = 30, device: int | str | None = None) -> AsyncIterator[bytes]:
+def enqueue_audio_chunk(q: asyncio.Queue[bytes], chunk: bytes) -> None:
+    """Queue a microphone chunk, or drop it if the consumer is too far behind.
+
+    Runs on the event loop: `call_soon_threadsafe` only schedules the call, so the audio thread can't catch `QueueFull`.
+    """
+    try:
+        q.put_nowait(chunk)
+    except asyncio.QueueFull:
+        pass
+
+
+async def iter_microphone_pcm16(*, sample_rate: int = 16000, chunk_ms: int = 30, device: int | str | None = None) -> AsyncGenerator[bytes, None]:
     blocksize = int(sample_rate * chunk_ms / 1000)
     try:
         import sounddevice as sd
@@ -46,7 +86,7 @@ async def iter_microphone_pcm16(*, sample_rate: int = 16000, chunk_ms: int = 30,
 
         def cb(indata, frames, time_info, status) -> None:
             try:
-                loop.call_soon_threadsafe(q.put_nowait, bytes(indata))
+                loop.call_soon_threadsafe(enqueue_audio_chunk, q, bytes(indata))
             except Exception:
                 pass
 
@@ -109,8 +149,9 @@ async def run_voice_client(ws_url: str = "ws://127.0.0.1:8790/v1/stream", *, wav
         task = asyncio.create_task(recv())
         try:
             src = iter_wav_pcm16(wav_path, realtime=realtime) if wav_path else iter_microphone_pcm16(device=device)
-            async for chunk in src:
-                await ws.send(chunk)
+            async with aclosing(src):
+                async for chunk in src:
+                    await ws.send(chunk)
             if wav_path:
                 await ws.send(json.dumps({"type": "audio_flush"}))
                 await asyncio.sleep(2.0)

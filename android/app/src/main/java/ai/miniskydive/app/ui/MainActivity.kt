@@ -20,6 +20,7 @@ import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -52,6 +53,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var asrUrlField: EditText
     private lateinit var asrModelField: EditText
     private lateinit var asrKeyField: EditText
+    private lateinit var ttsEnabledCheck: CheckBox
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -196,8 +198,8 @@ class MainActivity : AppCompatActivity() {
             visibility = View.GONE
             setPadding(0, dp(8), 0, 0)
         }
-        asrUrlField = inputBox("https://api.siliconflow.cn/v1/audio/transcriptions")
-        asrModelField = inputBox("FunAudioLLM/SenseVoiceSmall")
+        asrUrlField = inputBox("https://api.example.com/v1/audio/transcriptions")
+        asrModelField = inputBox("输入 ASR 模型名称")
         asrKeyField = inputBox("独立 ASR Key (留空则复用 LLM Key)", secret = true)
         remoteAsrBox.addView(labeledInputRow("ASR URL", asrUrlField))
         remoteAsrBox.addView(labeledInputRow("ASR Model", asrModelField))
@@ -208,6 +210,17 @@ class MainActivity : AppCompatActivity() {
             remoteAsrBox.visibility = if (checkedId == asrRemoteRadio.id) View.VISIBLE else View.GONE
         }
         root.addView(asrCard, cardParams())
+
+        // 3b. Voice Output (TTS) Card
+        val ttsCard = sectionCard("语音输出 (TTS)")
+        ttsEnabledCheck = CheckBox(this).apply {
+            text = "启用助手语音播报（说话或点击停止可立即打断）"
+            setTextColor(Color.parseColor("#E2E8F0"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+            isChecked = true
+        }
+        ttsCard.addView(ttsEnabledCheck)
+        root.addView(ttsCard, cardParams())
 
         // 4. Launch / Stop Buttons
         val launchBtn = primaryButton("保存并启动", "#4F46E5", "#06B6D4") {
@@ -241,6 +254,7 @@ class MainActivity : AppCompatActivity() {
             asrLocalRadio.isChecked = true
             remoteAsrBox.visibility = View.GONE
         }
+        ttsEnabledCheck.isChecked = s.ttsEnabled
     }
 
     private fun collectSettings(): AgentSettings = AgentSettings(
@@ -251,6 +265,7 @@ class MainActivity : AppCompatActivity() {
         asrEndpoint = AppPreferences.sanitizeAsciiField(asrUrlField.text?.toString().orEmpty()),
         asrModel = AppPreferences.sanitizeAsciiField(asrModelField.text?.toString().orEmpty()),
         asrApiKey = AppPreferences.sanitizeAsciiField(asrKeyField.text?.toString().orEmpty()),
+        ttsEnabled = ttsEnabledCheck.isChecked,
     )
 
     private fun saveAndLaunchCompanion() {

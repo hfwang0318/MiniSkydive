@@ -15,15 +15,18 @@ import asyncio
 import ctypes
 import io
 import json
+import math
 import os
 import queue
 import re
+import signal
 import struct
 import sys
 import threading
 import time
 import urllib.request
 import webbrowser
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -34,9 +37,14 @@ from skydive_agent.actions.linux_executor import (
     LinuxExecutor,
     capture_linux_screen,
     get_linux_primary_bounds,
+    list_linux_displays,
+    resolve_linux_display,
 )
 from skydive_agent.actions.parser import parse_action_line
+from skydive_agent.audio.tts import LocalDesktopTTSPlayer
 from skydive_agent.api.skydive_session import resample_pcm16
+from skydive_agent.audio.mic import enqueue_audio_chunk
+from skydive_agent.config import ensure_loopback_no_proxy as _ensure_loopback_no_proxy
 from skydive_agent.types import ScreenFrame
 
 MEDIA_HEADER = struct.Struct(">BdI")
@@ -68,19 +76,6 @@ def _detect_dpi_scale(root: Any) -> float:
     except Exception:
         pass
     return 1.0
-
-
-def _ensure_loopback_no_proxy() -> None:
-    for key in ("NO_PROXY", "no_proxy"):
-        cur = os.environ.get(key, "")
-        items = [x.strip() for x in cur.split(",") if x.strip()]
-        changed = False
-        for host in ("127.0.0.1", "localhost", "::1"):
-            if host not in items:
-                items.append(host)
-                changed = True
-        if changed:
-            os.environ[key] = ",".join(items)
 
 
 def _linux_settings_path() -> Path:
@@ -122,6 +117,23 @@ def _compute_masked_screen_diff(prev_gray: np.ndarray | None, gray: np.ndarray) 
     mask[max(1, int(h * 0.76)) :, int(w * 0.20) : int(w * 0.80)] = False  # floating bar & caption zone
     changed = (np.abs(gray - prev_gray) >= 14) & mask
     return float(np.sum(changed)) / float(max(1, int(np.sum(mask))))
+
+
+def _compute_screen_frame_change(
+    jpeg_bytes: bytes,
+    prev_jpeg_bytes: bytes | None,
+    prev_gray: np.ndarray | None,
+    *,
+    live_on: bool,
+) -> tuple[np.ndarray | None, float]:
+    """Compute masked screen diff ratio, skipping JPEG decode when frame bytes are unchanged."""
+    if not live_on:
+        return None, 0.0
+    if prev_gray is not None and prev_jpeg_bytes is not None and jpeg_bytes == prev_jpeg_bytes:
+        return prev_gray, 0.0
+    with Image.open(io.BytesIO(jpeg_bytes)) as im:
+        gray = np.asarray(im.convert("L").resize((64, 36)), dtype=np.int16)
+    return gray, _compute_masked_screen_diff(prev_gray, gray)
 
 
 _X11_ERR_HANDLER_TYPE = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
@@ -204,9 +216,105 @@ def _set_x11_borderless_managed(xid: int) -> None:
         pass
 
 
-def _try_make_x11_window_click_through(xid: int) -> None:
+def _try_make_x11_window_click_through(xid: int) -> bool:
     """Apply empty XShape input region (`ShapeInput = 2`) on X11 (including outer Tk wrapper window) so overlay widgets never intercept clicks."""
     if not sys.platform.startswith("linux") or not xid or not os.environ.get("DISPLAY"):
+        return False
+    try:
+        x11 = ctypes.cdll.LoadLibrary("libX11.so.6")
+        xext = ctypes.cdll.LoadLibrary("libXext.so.6")
+        x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+        x11.XOpenDisplay.restype = ctypes.c_void_p
+        x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+        x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        x11.XSetErrorHandler.argtypes = [ctypes.c_void_p]
+        x11.XSetErrorHandler.restype = ctypes.c_void_p
+        xext.XShapeQueryExtension.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int),
+        ]
+        xext.XShapeQueryExtension.restype = ctypes.c_int
+        xext.XShapeCombineRectangles.restype = None
+        x11.XQueryTree.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.c_ulong),
+            ctypes.POINTER(ctypes.POINTER(ctypes.c_ulong)),
+            ctypes.POINTER(ctypes.c_uint),
+        ]
+        x11.XQueryTree.restype = ctypes.c_int
+        x11.XFree.argtypes = [ctypes.c_void_p]
+        xext.XShapeCombineRectangles.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_ulong,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+        ]
+        dpy = x11.XOpenDisplay(None)
+        if not dpy:
+            return False
+        try:
+            if not xext.XShapeQueryExtension(dpy, ctypes.byref(ctypes.c_int()), ctypes.byref(ctypes.c_int())):
+                return False
+            # XShapeCombineRectangles is asynchronous and returns void. Keep the
+            # callback alive until XSync has delivered errors for this display.
+            failed = False
+
+            @_X11_ERR_HANDLER_TYPE
+            def record_error(display, _event):
+                nonlocal failed
+                if display == dpy:
+                    failed = True
+                return 0
+
+            prev_h = x11.XSetErrorHandler(ctypes.cast(record_error, ctypes.c_void_p))
+            try:
+                chain = [int(xid)]
+                cur = int(xid)
+                for _ in range(6):
+                    rw = ctypes.c_ulong(0)
+                    pw = ctypes.c_ulong(0)
+                    ch = ctypes.POINTER(ctypes.c_ulong)()
+                    nc = ctypes.c_uint(0)
+                    if not x11.XQueryTree(dpy, cur, ctypes.byref(rw), ctypes.byref(pw), ctypes.byref(ch), ctypes.byref(nc)):
+                        return False
+                    if ch:
+                        x11.XFree(ch)
+                    pval = int(pw.value)
+                    if not pval or pval == int(rw.value) or pval in chain:
+                        break
+                    chain.append(pval)
+                    cur = pval
+                for target_xid in chain:
+                    # destKind=2 (ShapeInput), op=0 (ShapeSet), n_rects=0 -> 100% click-through
+                    xext.XShapeCombineRectangles(dpy, target_xid, 2, 0, 0, None, 0, 0, 0)
+                x11.XSync(dpy, 0)
+                return not failed
+            finally:
+                x11.XSetErrorHandler(prev_h)
+        finally:
+            x11.XCloseDisplay(dpy)
+    except Exception:
+        return False
+
+
+class _XRectangle(ctypes.Structure):
+    _fields_ = [
+        ("x", ctypes.c_short),
+        ("y", ctypes.c_short),
+        ("width", ctypes.c_ushort),
+        ("height", ctypes.c_ushort),
+    ]
+
+
+def _apply_x11_rounded_shape(xid: int, width: int, height: int, radius: int = 16, *, click_through: bool = False) -> None:
+    """Apply smooth circular-arc corner clipping (`ShapeBounding = 0`) and optional `ShapeInput = 2` click-through on X11."""
+    if not sys.platform.startswith("linux") or not xid or not os.environ.get("DISPLAY") or width <= 4 or height <= 4:
         return
     try:
         x11 = ctypes.cdll.LoadLibrary("libX11.so.6")
@@ -231,41 +339,190 @@ def _try_make_x11_window_click_through(xid: int) -> None:
             ctypes.c_int,
             ctypes.c_int,
             ctypes.c_int,
-            ctypes.c_void_p,
+            ctypes.POINTER(_XRectangle),
             ctypes.c_int,
             ctypes.c_int,
             ctypes.c_int,
         ]
         dpy = x11.XOpenDisplay(None)
-        if dpy:
-            prev_h = _set_noop_x11_error_handler(x11)
-            x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
-            try:
-                chain = [int(xid)]
-                cur = int(xid)
-                for _ in range(6):
-                    rw = ctypes.c_ulong(0)
-                    pw = ctypes.c_ulong(0)
-                    ch = ctypes.POINTER(ctypes.c_ulong)()
-                    nc = ctypes.c_uint(0)
-                    if not x11.XQueryTree(dpy, cur, ctypes.byref(rw), ctypes.byref(pw), ctypes.byref(ch), ctypes.byref(nc)):
-                        break
-                    if ch:
-                        x11.XFree(ch)
-                    pval = int(pw.value)
-                    if not pval or pval == int(rw.value) or pval in chain:
-                        break
-                    chain.append(pval)
-                    cur = pval
-                for target_xid in chain:
-                    # destKind=2 (ShapeInput), op=0 (ShapeSet), n_rects=0 -> 100% click-through
+        if not dpy:
+            return
+        prev_h = _set_noop_x11_error_handler(x11)
+        x11.XSync.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        try:
+            chain = [int(xid)]
+            cur = int(xid)
+            for _ in range(6):
+                rw = ctypes.c_ulong(0)
+                pw = ctypes.c_ulong(0)
+                ch = ctypes.POINTER(ctypes.c_ulong)()
+                nc = ctypes.c_uint(0)
+                if not x11.XQueryTree(dpy, cur, ctypes.byref(rw), ctypes.byref(pw), ctypes.byref(ch), ctypes.byref(nc)):
+                    break
+                if ch:
+                    x11.XFree(ch)
+                pval = int(pw.value)
+                if not pval or pval == int(rw.value) or pval in chain:
+                    break
+                chain.append(pval)
+                cur = pval
+            r = max(2, min(int(radius), width // 2, height // 2))
+            rects: list[_XRectangle] = []
+            for y in range(height):
+                inset = 0
+                if y < r:
+                    dy = r - y - 0.5
+                    inset = max(0, int(round(r - math.sqrt(max(0.0, r * r - dy * dy)))))
+                elif y >= height - r:
+                    dy = y - (height - r) + 0.5
+                    inset = max(0, int(round(r - math.sqrt(max(0.0, r * r - dy * dy)))))
+                rects.append(_XRectangle(inset, y, max(1, width - 2 * inset), 1))
+            arr = (_XRectangle * len(rects))(*rects)
+            for target_xid in chain:
+                xext.XShapeCombineRectangles(dpy, target_xid, 0, 0, 0, arr, len(rects), 0, 0)
+                if click_through:
                     xext.XShapeCombineRectangles(dpy, target_xid, 2, 0, 0, None, 0, 0, 0)
-                x11.XSync(dpy, 0)
-            finally:
-                x11.XSetErrorHandler(prev_h)
-                x11.XCloseDisplay(dpy)
+            x11.XSync(dpy, 0)
+        finally:
+            x11.XSetErrorHandler(prev_h)
+            x11.XCloseDisplay(dpy)
     except Exception:
         pass
+
+
+_MAX_POSITIONED_INK_LABELS = 12
+INK_PALETTE: dict[str, str] = {
+    "coral": "#FF685C",
+    "amber": "#FFB547",
+    "gold": "#F5C451",
+    "sky": "#38BDF8",
+    "cyan": "#22D3EE",
+    "mint": "#34D399",
+    "emerald": "#10B981",
+    "green": "#22C55E",
+    "rose": "#F472B6",
+    "pink": "#EC4899",
+    "red": "#EF4444",
+    "violet": "#A78BFA",
+    "purple": "#9333EA",
+    "blue": "#3B82F6",
+    "orange": "#FB923C",
+    "yellow": "#FACC15",
+    "white": "#F8FAFC",
+    "ink": "#162235",
+    "black": "#111827",
+    "gray": "#94A3B8",
+    "grey": "#94A3B8",
+    "brown": "#92400E",
+    "crimson": "#DC143C",
+    "maroon": "#800000",
+    "lime": "#84CC16",
+    "magenta": "#FF00FF",
+    "peach": "#FFDAB9",
+    "teal": "#14B8A6",
+    "indigo": "#6366F1",
+    "navy": "#000080",
+    "chocolate": "#D2691E",
+    "tan": "#D2B48C",
+    "beige": "#F5F5DC",
+    "cream": "#FFFDD0",
+    "silver": "#C0C0C0",
+}
+
+
+def _resolve_hex_color(name: str | None, default: str = "#FF685C") -> str:
+    """Resolve an ink color name or `#RRGGBB` hex string safely for Tk widgets."""
+    if not name:
+        return default
+    s = str(name).strip()
+    if s.startswith("#") and len(s) == 7 and all(ch in "0123456789abcdefABCDEF" for ch in s[1:]):
+        return s
+    return INK_PALETTE.get(s.lower(), default)
+
+
+def _tk_pos(x: int, y: int) -> str:
+    # Tk interprets a leading minus as an offset from the right/bottom edge.
+    return f"+{int(x)}+{int(y)}"
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    try:
+        out = float(value)
+        return out if math.isfinite(out) else default
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _parse_ink_command(data: dict[str, Any], screen_w: int, screen_h: int) -> dict[str, Any] | None:
+    """Normalize an `ink.draw` event (`clear`, `caption`, `label`) into a screen-space HUD command."""
+    if not isinstance(data, dict):
+        return None
+    shape = str(data.get("shape", "")).lower()
+    if shape == "clear":
+        return {"op": "clear"}
+    params = data.get("params")
+    if not isinstance(params, dict):
+        params = {}
+    raw_ttl = int(_safe_float(data.get("ttl_ms"), 10_000.0))
+    ttl_s = min(20.0, max(2.0, (raw_ttl if raw_ttl > 0 else 10_000) / 1000.0))
+
+    if shape == "caption":
+        txt = str(params.get("text") or "").strip()
+        return {"op": "caption", "text": txt, "ttl_ms": int(ttl_s * 1000)} if txt else None
+
+    if shape == "label":
+        txt = str(params.get("text") or "").strip()
+        if not txt:
+            return None
+        nx, ny = params.get("nx"), params.get("ny")
+        px, py = params.get("x"), params.get("y")
+        if not ((nx is not None and ny is not None) or (px is not None and py is not None)):
+            return {"op": "caption", "text": txt, "ttl_ms": int(ttl_s * 1000)}
+        sw = max(1, int(screen_w))
+        sh = max(1, int(screen_h))
+        if nx is not None and ny is not None:
+            lx = int(round(max(0.0, min(1.0, _safe_float(nx))) * sw))
+            ly = int(round(max(0.0, min(1.0, _safe_float(ny))) * sh))
+        else:
+            raw_fw = _safe_float(params.get("frame_w"), 0.0)
+            raw_fh = _safe_float(params.get("frame_h"), 0.0)
+            fw = raw_fw if raw_fw > 0 else float(sw)
+            fh = raw_fh if raw_fh > 0 else float(sh)
+            lx = int(round(max(0.0, min(1.0, _safe_float(px) / fw)) * sw))
+            ly = int(round(max(0.0, min(1.0, _safe_float(py) / fh)) * sh))
+        return {
+            "op": "label",
+            "x": lx,
+            "y": ly,
+            "text": txt,
+            "color": _resolve_hex_color(data.get("color")),
+            "bg": bool(params.get("bg", True)),
+            "ttl_s": ttl_s,
+        }
+    return None
+
+
+class _FramePublisher:
+    """Assign frame IDs at publication, not across asynchronous capture."""
+
+    def __init__(self, ws: Any, t0: float) -> None:
+        self._ws = ws
+        self._t0 = t0
+        self._seq = 0
+        self._lock = asyncio.Lock()
+        self.latest: ScreenFrame | None = None
+
+    async def publish(self, frame: ScreenFrame, event_type: str, **data: Any) -> None:
+        # Both the video loop and on-demand responses use this path.
+        # Keep the JPEG and its reference paired while websocket.send yields.
+        async with self._lock:
+            self._seq += 1
+            frame = replace(frame, seq=self._seq)
+            await self._ws.send(
+                MEDIA_HEADER.pack(1, time.monotonic() - self._t0, frame.seq) + frame.jpeg_bytes
+            )
+            self.latest = frame
+            await self._ws.send(json.dumps({"type": event_type, "data": {**data, "seq": frame.seq}}))
 
 
 class MiniSkydiveLinuxClient:
@@ -290,31 +547,49 @@ class MiniSkydiveLinuxClient:
         self.owns_backend = bool(owns_backend)
         saved = _load_saved_linux_settings()
         self.virtual_cursor_enabled = bool(saved.get("virtual_cursor", virtual_cursor))
+        self.display_target: str = str(saved.get("display_target", "auto") or "auto")
+        self.tts_enabled: bool = bool(saved.get("tts_enabled", False))
+        self.tts_player = LocalDesktopTTSPlayer()
         self.session_id: str = ""
         self.ui_queue: queue.Queue[tuple[str, Any]] = queue.Queue()
         self.out_queue: asyncio.Queue[tuple[str, Any]] | None = None
         self.net_loop: asyncio.AbstractEventLoop | None = None
         self._live_state_event: asyncio.Event | None = None
         self.stop_flag = threading.Event()
+        self._quitting = False
+        self._signal_quit = False
+        self._prev_sig_handlers: dict[int, Any] = {}
 
         self.live_on = True
         self.task_active = False
         self.status_label = "Connecting"
-        self.executor = LinuxExecutor(coord_space="pixel")
+        self.executor = LinuxExecutor(coord_space="pixel", display_target=self.display_target)
 
-        self.origin_x, self.origin_y, self.screen_w, self.screen_h = get_linux_primary_bounds()
+        if self.display_target.strip().lower() != "auto" or len(list_linux_displays()) > 1:
+            _init_mon = resolve_linux_display(self.display_target)
+            self.origin_x, self.origin_y, self.screen_w, self.screen_h = (
+                int(_init_mon["left"]),
+                int(_init_mon["top"]),
+                max(1, int(_init_mon["width"])),
+                max(1, int(_init_mon["height"])),
+            )
+        else:
+            self.origin_x, self.origin_y, self.screen_w, self.screen_h = get_linux_primary_bounds()
         self.root = self.tk.Tk()
         self.root.title("MiniSkydive")
+        if callable(getattr(self.root, "protocol", None)):
+            self.root.protocol("WM_DELETE_WINDOW", self._quit_app)
         # IMPORTANT on Ubuntu/GNOME/KDE/Wayland: NEVER use `overrideredirect(True)` on the interactive Floating Bar!
         # Window managers deny keyboard focus & IME input to `overrideredirect` windows, making the text box un-typeable.
         # Instead keep `self.root` WM-managed and strip borders via `_MOTIF_WM_HINTS` (decorations=0) + `-topmost`.
         self.root.attributes("-topmost", True)
         if callable(getattr(self.root, "resizable", None)):
             self.root.resizable(False, False)
-        self.root.configure(bg="#111622")
+        self.root.configure(bg="#0B1120")
         self.dpi_scale = _detect_dpi_scale(self.root)
 
         self._drag_origin = (0, 0)
+        self._tick_after_id: Any = None
         self._build_floating_bar()
         self._layout_floating_bar()
         self.root.update_idletasks()
@@ -329,6 +604,9 @@ class MiniSkydiveLinuxClient:
         self._cursor_pos: tuple[float, float] = (self.screen_w * 0.5, self.screen_h * 0.5)
         self._cursor_target: tuple[float, float] = self._cursor_pos
         self._cursor_visible: bool = False
+        self._ink_gen = 0
+        self._visible_ink_gen = 0
+        self._positioned_label_wins: list[tuple[Any, float]] = []
 
     def _sp(self, px: int) -> int:
         return max(1, int(round(px * self.dpi_scale)))
@@ -338,96 +616,167 @@ class MiniSkydiveLinuxClient:
         req_w = int(getattr(self.bar_frame, "winfo_reqwidth", lambda: 0)() or 0)
         req_h = int(getattr(self.bar_frame, "winfo_reqheight", lambda: 0)() or 0)
         max_w = max(360, self.screen_w - self._sp(32))
-        bar_w = min(max_w, max(self._sp(660), req_w + self._sp(180)))
-        bar_h = max(self._sp(54), req_h + self._sp(8))
+        bar_w = min(max_w, max(self._sp(680), req_w + self._sp(180)))
+        bar_h = max(self._sp(56), req_h + self._sp(8))
         bx = self.origin_x + max(16, (self.screen_w - bar_w) // 2)
         by = self.origin_y + max(32, self.screen_h - bar_h - self._sp(64))
-        self.root.geometry(f"{bar_w}x{bar_h}+{bx}+{by}")
+        self.root.geometry(f"{bar_w}x{bar_h}{_tk_pos(bx, by)}")
+        self.root.update_idletasks()
+        if self.root.winfo_id():
+            _apply_x11_rounded_shape(int(self.root.winfo_id()), bar_w, bar_h, radius=self._sp(16))
+            if callable(getattr(self.root, "after", None)):
+                self.root.after(
+                    130,
+                    lambda: _apply_x11_rounded_shape(int(self.root.winfo_id()), bar_w, bar_h, radius=self._sp(16)),
+                )
 
     def _build_floating_bar(self) -> None:
         tk = self.tk
         sp = self._sp
-        bar = tk.Frame(self.root, bg="#111622", highlightthickness=1, highlightbackground="#2A3548")
+        bar = tk.Frame(self.root, bg="#0B1120", bd=0, highlightthickness=1, highlightbackground="#293856")
         bar.pack(fill="both", expand=True)
         bar.bind("<ButtonPress-1>", self._on_drag_start)
         bar.bind("<B1-Motion>", self._on_drag_move)
         self.bar_frame = bar
 
-        self.dot_lbl = tk.Label(bar, text="●", fg="#34D399", bg="#111622", font=("Sans", 12, "bold"))
-        self.dot_lbl.pack(side="left", padx=(sp(12), sp(4)))
+        accent = tk.Frame(bar, bg="#6366F1", height=max(2, sp(2)), bd=0, highlightthickness=0)
+        accent.pack(side="top", fill="x")
+        accent.bind("<ButtonPress-1>", self._on_drag_start)
+        accent.bind("<B1-Motion>", self._on_drag_move)
+
+        self.status_pill = tk.Frame(bar, bg="#0D2E26", bd=0, highlightthickness=1, highlightbackground="#10B981")
+        self.status_pill.pack(side="left", padx=(sp(14), sp(8)), pady=sp(10))
+        self.status_pill.bind("<ButtonPress-1>", self._on_drag_start)
+        self.status_pill.bind("<B1-Motion>", self._on_drag_move)
+
+        self.dot_lbl = tk.Label(self.status_pill, text="●", fg="#34D399", bg="#0D2E26", font=("Sans", 10, "bold"))
+        self.dot_lbl.pack(side="left", padx=(sp(9), sp(4)), pady=sp(3))
         self.dot_lbl.bind("<ButtonPress-1>", self._on_drag_start)
         self.dot_lbl.bind("<B1-Motion>", self._on_drag_move)
 
-        self.state_lbl = tk.Label(bar, text="LISTENING", fg="#E2E8F0", bg="#111622", font=("Sans", 9, "bold"), width=11, anchor="w")
-        self.state_lbl.pack(side="left", padx=(0, sp(6)))
+        self.state_lbl = tk.Label(self.status_pill, text="LISTENING", fg="#A7F3D0", bg="#0D2E26", font=("Sans", 8, "bold"), width=10, anchor="w")
+        self.state_lbl.pack(side="left", padx=(0, sp(9)), pady=sp(3))
         self.state_lbl.bind("<ButtonPress-1>", self._on_drag_start)
         self.state_lbl.bind("<B1-Motion>", self._on_drag_move)
 
-        # Outside-in right-pack order: [● LISTENING] [entry] [■ Stop] [🎙 Mic ON] [⚙] [✕]
+        # Outside-in right-pack order: [● LISTENING] [❯ entry ↵] [■ Stop] [♪ TTS] [● Mic ON] [⚙] [✕]
         self.clear_btn = tk.Button(
             bar,
             text="✕",
             command=self._quit_app,
-            bg="#1E293B",
+            bg="#182238",
             fg="#FDA4AF",
-            activebackground="#334155",
+            activebackground="#311320",
+            activeforeground="#FFE4E6",
             relief="flat",
+            bd=0,
+            highlightthickness=0,
+            cursor="hand2",
             font=("Sans", 9, "bold"),
-            padx=sp(8),
+            padx=sp(9),
+            pady=sp(4),
         )
-        self.clear_btn.pack(side="right", padx=(sp(4), sp(12)), pady=sp(9))
+        self.clear_btn.pack(side="right", padx=(sp(3), sp(14)), pady=sp(10))
 
         self.settings_btn = tk.Button(
             bar,
             text="⚙",
             command=self._open_settings_dialog,
-            bg="#1E293B",
-            fg="#E2E8F0",
-            activebackground="#334155",
+            bg="#182238",
+            fg="#CBD5E1",
+            activebackground="#263554",
+            activeforeground="#FFFFFF",
             relief="flat",
+            bd=0,
+            highlightthickness=0,
+            cursor="hand2",
             font=("Sans", 10),
-            padx=sp(8),
+            padx=sp(9),
+            pady=sp(4),
         )
-        self.settings_btn.pack(side="right", padx=(sp(4), sp(2)), pady=sp(9))
+        self.settings_btn.pack(side="right", padx=sp(3), pady=sp(10))
 
         self.mic_btn = tk.Button(
             bar,
             text="● Mic ON",
             command=self._toggle_mic,
-            bg="#1D4ED8",
+            bg="#4F46E5",
             fg="#FFFFFF",
-            activebackground="#2563EB",
+            activebackground="#6366F1",
+            activeforeground="#FFFFFF",
             relief="flat",
+            bd=0,
+            highlightthickness=0,
+            cursor="hand2",
+            font=("Sans", 9, "bold"),
+            padx=sp(10),
+            pady=sp(4),
+        )
+        self.mic_btn.pack(side="right", padx=sp(3), pady=sp(10))
+
+        self.tts_btn = tk.Button(
+            bar,
+            text="♪ TTS" if self.tts_enabled else "× TTS",
+            command=self._toggle_tts,
+            bg="#0F2E28" if self.tts_enabled else "#182238",
+            fg="#34D399" if self.tts_enabled else "#94A3B8",
+            activebackground="#164239" if self.tts_enabled else "#263554",
+            activeforeground="#A7F3D0" if self.tts_enabled else "#E2E8F0",
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            cursor="hand2",
             font=("Sans", 9, "bold"),
             padx=sp(9),
+            pady=sp(4),
         )
-        self.mic_btn.pack(side="right", padx=(sp(6), sp(2)), pady=sp(9))
+        self.tts_btn.pack(side="right", padx=sp(3), pady=sp(10))
 
         self.stop_btn = tk.Button(
             bar,
             text="■ Stop",
             command=self._on_stop_clicked,
-            bg="#EF4444",
+            bg="#E11D48",
             fg="#FFFFFF",
-            activebackground="#DC2626",
+            activebackground="#F43F5E",
+            activeforeground="#FFFFFF",
             relief="flat",
+            bd=0,
+            highlightthickness=0,
+            cursor="hand2",
             font=("Sans", 9, "bold"),
-            padx=sp(8),
+            padx=sp(9),
+            pady=sp(4),
         )
 
+        self.entry_wrap = tk.Frame(bar, bg="#141E33", bd=0, highlightthickness=1, highlightbackground="#283959")
+        self.entry_wrap.pack(side="left", fill="x", expand=True, padx=sp(6), pady=sp(9))
+
+        prompt_lbl = tk.Label(self.entry_wrap, text="❯", fg="#818CF8", bg="#141E33", font=("Sans", 9, "bold"))
+        prompt_lbl.pack(side="left", padx=(sp(10), sp(4)))
+
+        keycap_lbl = tk.Label(self.entry_wrap, text="↵", fg="#475569", bg="#141E33", font=("Sans", 9, "bold"))
+        keycap_lbl.pack(side="right", padx=(sp(4), sp(10)))
+
         self.entry = tk.Entry(
-            bar,
-            bg="#1B2335",
+            self.entry_wrap,
+            bg="#141E33",
             fg="#F8FAFC",
-            insertbackground="#38BDF8",
+            insertbackground="#818CF8",
             relief="flat",
+            bd=0,
+            highlightthickness=0,
             font=("Sans", 10),
         )
-        self.entry.pack(side="left", fill="x", expand=True, padx=sp(6), pady=sp(10), ipady=sp(4))
+        self.entry.pack(side="left", fill="x", expand=True, pady=sp(5), ipady=sp(2))
         self.entry.bind("<Button-1>", self._focus_entry)
         self._bind_entry_shortcuts(self.entry)
         self.entry.bind("<Return>", self._on_submit_text)
         self.entry.bind("<Escape>", lambda _e: self._on_stop_clicked())
+        self.entry.bind("<FocusIn>", lambda _e: self.entry_wrap.configure(highlightbackground="#6366F1"))
+        self.entry.bind("<FocusOut>", lambda _e: self.entry_wrap.configure(highlightbackground="#283959"))
+        prompt_lbl.bind("<Button-1>", self._focus_entry)
+        keycap_lbl.bind("<Button-1>", self._on_submit_text)
 
     @staticmethod
     def _bind_entry_shortcuts(ent: Any) -> None:
@@ -478,19 +827,29 @@ class MiniSkydiveLinuxClient:
         cap_win = tk.Toplevel(self.root)
         cap_win.overrideredirect(True)
         cap_win.attributes("-topmost", True)
-        cap_win.configure(bg="#0F172A", highlightthickness=1, highlightbackground="#38BDF8")
+        cap_win.configure(bg="#0D1424", highlightthickness=2, highlightbackground="#6366F1")
+        tk.Label(
+            cap_win,
+            text="● MINISKYDIVE",
+            fg="#818CF8",
+            bg="#0D1424",
+            font=("Sans", 8, "bold"),
+            anchor="w",
+            padx=sp(18),
+        ).pack(fill="x", pady=(sp(8), 0))
         self.caption_lbl = tk.Label(
             cap_win,
             text="",
             fg="#F8FAFC",
-            bg="#0F172A",
+            bg="#0D1424",
             font=("Sans", 11, "bold"),
             wraplength=min(sp(720), max(300, self.screen_w - sp(120))),
-            justify="center",
+            justify="left",
+            anchor="w",
             padx=sp(18),
-            pady=sp(10),
+            pady=sp(8),
         )
-        self.caption_lbl.pack()
+        self.caption_lbl.pack(fill="x")
         cap_win.update_idletasks()
         _try_make_x11_window_click_through(cap_win.winfo_id())
         if callable(getattr(cap_win, "withdraw", None)):
@@ -501,14 +860,14 @@ class MiniSkydiveLinuxClient:
         cur_win = tk.Toplevel(self.root)
         cur_win.overrideredirect(True)
         cur_win.attributes("-topmost", True)
-        cur_win.configure(bg="#0284C7", highlightthickness=1, highlightbackground="#38BDF8")
+        cur_win.configure(bg="#312E81", highlightthickness=1, highlightbackground="#818CF8")
         self.cursor_lbl = tk.Label(
             cur_win,
             text="↖ AI",
             fg="#FFFFFF",
-            bg="#0284C7",
+            bg="#312E81",
             font=("Sans", 8, "bold"),
-            padx=sp(5),
+            padx=sp(6),
             pady=sp(2),
         )
         self.cursor_lbl.pack()
@@ -522,22 +881,38 @@ class MiniSkydiveLinuxClient:
         self._drag_origin = (event.x_root - self.root.winfo_x(), event.y_root - self.root.winfo_y())
 
     def _on_drag_move(self, event: Any) -> None:
-        nx = event.x_root - self._drag_origin[0]
-        ny = event.y_root - self._drag_origin[1]
-        self.root.geometry(f"+{nx}+{ny}")
+        nx = int(event.x_root - self._drag_origin[0])
+        ny = int(event.y_root - self._drag_origin[1])
+        self.root.geometry(_tk_pos(nx, ny))
 
-    def _post_net(self, kind: str, payload: Any) -> None:
-        if self.net_loop and self.out_queue and not self.net_loop.is_closed():
-            self.net_loop.call_soon_threadsafe(self.out_queue.put_nowait, (kind, payload))
+    def _post_net(self, kind: str, payload: Any) -> bool:
+        loop, out_queue = self.net_loop, self.out_queue
+        if loop is None or out_queue is None or loop.is_closed():
+            return False
+        try:
+            # Bind to this connection's queue, never to a future connection.
+            loop.call_soon_threadsafe(out_queue.put_nowait, (kind, payload))
+        except RuntimeError:
+            return False
+        return True
 
     def _on_submit_text(self, _event: Any = None) -> None:
         txt = self.entry.get().strip()
         if not txt:
             return
-        self.entry.delete(0, "end")
-        self._post_net("json", {"type": "input.text.append", "data": {"text": txt}})
+        self.tts_player.stop()
+        if self._post_net("json", {"type": "input.text.append", "data": {"text": txt}}):
+            self.entry.delete(0, "end")
+        else:
+            self._show_caption("Not sent: backend disconnected. Retry after reconnecting.")
 
     def _on_stop_clicked(self) -> None:
+        # Preserve FIFO order for non-ink events. Skip ink up to the last Stop
+        # marker, including events the network thread already queued.
+        self._ink_gen += 1
+        self.ui_queue.put(("ink_stop", self._ink_gen))
+        self.tts_player.stop()
+        self._clear_ink()
         self._hide_caption()
         self._post_net("json", {"type": "computer.input.nack", "data": {"scope": "user"}})
 
@@ -550,32 +925,72 @@ class MiniSkydiveLinuxClient:
             except Exception:
                 pass
 
-    def _apply_status_badge(self, lbl: str) -> None:
+    def _apply_status_badge(self, lbl: str, label: str | None = None) -> None:
         self.status_label = lbl
-        self.state_lbl.configure(text=lbl.upper()[:12])
-        low = lbl.lower()
+        low = (label or lbl).lower()
         is_work = low in ("working", "action", "thinking", "planning", "search", "tool")
         if is_work:
-            dot_col = "#38BDF8"
+            pill_bg, pill_bd, dot_col, txt_col = "#0C2A42", "#0EA5E9", "#38BDF8", "#BAE6FD"
+        elif low == "hearing":
+            pill_bg, pill_bd, dot_col, txt_col = "#1E1B4B", "#818CF8", "#A5B4FC", "#E0E7FF"
         elif low in ("offline", "reconnecting"):
-            dot_col = "#EF4444"
+            pill_bg, pill_bd, dot_col, txt_col = "#311320", "#F43F5E", "#FB7185", "#FECDD3"
         elif low in ("paused", "idle"):
-            dot_col = "#94A3B8"
+            pill_bg, pill_bd, dot_col, txt_col = "#182238", "#334155", "#94A3B8", "#CBD5E1"
         else:
-            dot_col = "#34D399"
-        self.dot_lbl.configure(fg=dot_col)
+            pill_bg, pill_bd, dot_col, txt_col = "#0D2E26", "#10B981", "#34D399", "#A7F3D0"
+        self.status_pill.configure(bg=pill_bg, highlightbackground=pill_bd)
+        self.dot_lbl.configure(fg=dot_col, bg=pill_bg)
+        self.state_lbl.configure(text=lbl.upper()[:12], fg=txt_col, bg=pill_bg)
         if is_work and not self.task_active:
             self.task_active = True
-            self.stop_btn.pack(side="right", before=self.entry, padx=(self._sp(4), self._sp(2)), pady=self._sp(9))
+            self.stop_btn.pack(side="right", before=self.entry_wrap, padx=self._sp(3), pady=self._sp(10))
         elif not is_work and self.task_active:
             self.task_active = False
             self.stop_btn.pack_forget()
+
+    def _apply_tts_btn_style(self) -> None:
+        btn = getattr(self, "tts_btn", None)
+        if btn is None:
+            return
+        btn.configure(
+            text="♪ TTS" if self.tts_enabled else "× TTS",
+            bg="#0F2E28" if self.tts_enabled else "#182238",
+            fg="#34D399" if self.tts_enabled else "#94A3B8",
+            activebackground="#164239" if self.tts_enabled else "#263554",
+            activeforeground="#A7F3D0" if self.tts_enabled else "#E2E8F0",
+        )
+
+    def _toggle_tts(self) -> None:
+        self.tts_enabled = not self.tts_enabled
+        if not self.tts_enabled:
+            self.tts_player.stop()
+            self._post_net("json", {"type": "tts.state", "data": {"speaking": False}})
+        self._apply_tts_btn_style()
+        _save_linux_settings({"tts_enabled": self.tts_enabled})
+        http_base = self._http_base()
+        enabled_val = self.tts_enabled
+
+        def _sync_tts() -> None:
+            try:
+                req = urllib.request.Request(
+                    f"{http_base}/v1/config",
+                    data=json.dumps({"tts": {"enabled": enabled_val}}).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                _NO_PROXY_OPENER.open(req, timeout=2.0).read()
+            except Exception:
+                pass
+
+        threading.Thread(target=_sync_tts, daemon=True).start()
 
     def _apply_live_state(self, on: bool, *, status_hint: str | None = None) -> None:
         self.live_on = bool(on)
         self.mic_btn.configure(
             text="● Mic ON" if self.live_on else "○ Mic OFF",
-            bg="#1D4ED8" if self.live_on else "#334155",
+            bg="#4F46E5" if self.live_on else "#26334D",
+            activebackground="#6366F1" if self.live_on else "#334155",
         )
         if status_hint and not self.task_active:
             self._apply_status_badge(status_hint)
@@ -606,11 +1021,141 @@ class MiniSkydiveLinuxClient:
         except Exception:
             return False
 
+    def _install_signal_handlers(self) -> None:
+        if threading.current_thread() is not threading.main_thread():
+            return
+        for sig_name in ("SIGTERM", "SIGINT"):
+            sig = getattr(signal, sig_name, None)
+            if sig is None:
+                continue
+            try:
+                prev = signal.getsignal(sig)
+
+                def _on_signal(_signum: int, _frame: Any) -> None:
+                    # Async-signal-safe: let the Tk main thread's `_ui_tick` run `_quit_app()`.
+                    self._signal_quit = True
+
+                signal.signal(sig, _on_signal)
+                self._prev_sig_handlers[int(sig)] = prev
+            except (OSError, ValueError):
+                continue
+
+    def _restore_signal_handlers(self) -> None:
+        if not self._prev_sig_handlers or threading.current_thread() is not threading.main_thread():
+            self._prev_sig_handlers.clear()
+            return
+        for sig_num, prev in list(self._prev_sig_handlers.items()):
+            try:
+                signal.signal(sig_num, prev)
+            except (OSError, ValueError):
+                pass
+        self._prev_sig_handlers.clear()
+
     def _quit_app(self) -> None:
+        if getattr(self, "_quitting", False):
+            return
+        self._quitting = True
+        self._restore_signal_handlers()
         self.stop_flag.set()
+        if self._tick_after_id is not None and callable(getattr(self.root, "after_cancel", None)):
+            try:
+                self.root.after_cancel(self._tick_after_id)
+            except Exception:
+                pass
+            self._tick_after_id = None
+        self.tts_player.stop()
         self._wake_live_event()
+        self._clear_ink()
         self._request_owned_backend_shutdown()
-        self.root.destroy()
+        try:
+            exists_fn = getattr(self.root, "winfo_exists", None)
+            if not callable(exists_fn) or exists_fn():
+                self.root.destroy()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _destroy_label_win(win: Any) -> None:
+        try:
+            if callable(getattr(win, "destroy", None)):
+                win.destroy()
+            elif callable(getattr(win, "withdraw", None)):
+                win.withdraw()
+        except Exception:
+            pass
+
+    def _clear_ink(self) -> None:
+        for win, _exp in list(getattr(self, "_positioned_label_wins", [])):
+            self._destroy_label_win(win)
+        if getattr(self, "_positioned_label_wins", None) is not None:
+            self._positioned_label_wins.clear()
+
+    def _show_positioned_label(self, cmd: dict[str, Any], expiry: float) -> None:
+        while len(self._positioned_label_wins) >= _MAX_POSITIONED_INK_LABELS:
+            old_win, _old_exp = self._positioned_label_wins.pop(0)
+            self._destroy_label_win(old_win)
+        tk = self.tk
+        sp = self._sp
+        text = str(cmd.get("text") or "")[:240]
+        lw = None
+        try:
+            lw = tk.Toplevel(self.root)
+            if callable(getattr(lw, "withdraw", None)):
+                lw.withdraw()
+            lw.overrideredirect(True)
+            lw.attributes("-topmost", True)
+            use_bg = bool(cmd.get("bg", True))
+            accent = str(cmd.get("color") or "#FF685C")
+            bg = "#111827" if use_bg else "#0F172A"
+            fg = "#F8FAFC" if use_bg else accent
+            lw.configure(bg=bg, highlightthickness=2, highlightbackground=accent)
+            lbl = tk.Label(
+                lw,
+                text=text,
+                wraplength=min(sp(420), max(160, self.screen_w - sp(32))),
+                justify="left",
+                fg=fg,
+                bg=bg,
+                font=("Sans", 10, "bold"),
+                padx=sp(10),
+                pady=sp(4),
+            )
+            lbl.pack()
+            lw.update_idletasks()
+            lw_w = max(80, int(getattr(lw, "winfo_reqwidth", lambda: 80)() or 80))
+            lw_h = max(40, int(getattr(lw, "winfo_reqheight", lambda: 40)() or 40))
+            max_x = max(8, self.screen_w - lw_w - 8)
+            max_y = max(8, self.screen_h - lw_h - 8)
+            gx = self.origin_x + max(8, min(max_x, int(cmd.get("x", 0))))
+            gy = self.origin_y + max(8, min(max_y, int(cmd.get("y", 0))))
+            lw.geometry(_tk_pos(gx, gy))
+            if callable(getattr(lw, "deiconify", None)):
+                lw.deiconify()
+            xid = lw.winfo_id()
+            if xid and getattr(tk, "__name__", "") == "tkinter":
+                if not _try_make_x11_window_click_through(int(xid)):
+                    raise RuntimeError("Overlay cannot pass through pointer events")
+        except Exception:
+            self._destroy_label_win(lw)
+            self._show_caption(text, int(cmd.get("ttl_s", 10) * 1000))
+            return
+        self._positioned_label_wins.append((lw, expiry))
+
+    def _apply_ink(self, payload: dict[str, Any]) -> None:
+        cmd = _parse_ink_command(payload, self.screen_w, self.screen_h)
+        if cmd is None:
+            return
+        op = cmd["op"]
+        if op == "clear":
+            self._clear_ink()
+            self._hide_caption()
+            return
+        if op == "caption":
+            self._show_caption(cmd["text"], int(cmd.get("ttl_ms") or 7000))
+            return
+        if op == "label":
+            expiry = time.monotonic() + float(cmd.get("ttl_s", 10.0))
+            self._show_positioned_label(cmd, expiry)
 
     def _show_caption(self, text: str, ttl_ms: int = 6500) -> None:
         clean = text.strip()
@@ -623,7 +1168,7 @@ class MiniSkydiveLinuxClient:
         ch = max(36, int(getattr(self.caption_win, "winfo_reqheight", lambda: 44)() or 44))
         cx = self.origin_x + max(16, (self.screen_w - cw) // 2)
         cy = self.origin_y + max(24, self.screen_h - ch - self._sp(136))
-        self.caption_win.geometry(f"{cw}x{ch}+{cx}+{cy}")
+        self.caption_win.geometry(f"{cw}x{ch}{_tk_pos(cx, cy)}")
         if callable(getattr(self.caption_win, "deiconify", None)):
             self.caption_win.deiconify()
         if self.caption_win.winfo_id():
@@ -633,7 +1178,10 @@ class MiniSkydiveLinuxClient:
     def _hide_caption(self) -> None:
         self._caption_expiry = 0.0
         if callable(getattr(self.caption_win, "withdraw", None)):
-            self.caption_win.withdraw()
+            try:
+                self.caption_win.withdraw()
+            except Exception:
+                pass
 
     def _move_virtual_cursor(self, px: int, py: int, verb: str = "move") -> None:
         if not self.virtual_cursor_enabled:
@@ -667,7 +1215,7 @@ class MiniSkydiveLinuxClient:
         # Offset by (+6, +6) so the badge never covers the exact pixel under the pointer
         gx = self.origin_x + int(round(nx)) + 6
         gy = self.origin_y + int(round(ny)) + 6
-        self.cursor_win.geometry(f"+{gx}+{gy}")
+        self.cursor_win.geometry(_tk_pos(gx, gy))
 
     def _push_settings_to_backend(self, payload: dict[str, Any], device_target: str) -> tuple[bool, str]:
         http_base = self._http_base()
@@ -700,6 +1248,7 @@ class MiniSkydiveLinuxClient:
         cfg_data: dict[str, Any] = {}
         dev_data: dict[str, Any] = {}
         backend_reachable = False
+        saved_fallback = _load_saved_linux_settings()
         try:
             with _NO_PROXY_OPENER.open(f"{http_base}/v1/config", timeout=2.0) as r:
                 cfg_data = json.loads(r.read())
@@ -707,41 +1256,130 @@ class MiniSkydiveLinuxClient:
                 dev_data = json.loads(r.read())
             backend_reachable = True
         except Exception:
-            saved_fallback = _load_saved_linux_settings()
             cfg_data = {
                 "url": saved_fallback.get("url", ""),
                 "model": saved_fallback.get("model", ""),
                 "llm": {"dialect": saved_fallback.get("dialect", "deepseek")},
-                "asr": {"mode": saved_fallback.get("asr_mode", "local")},
+                "asr": {
+                    "mode": saved_fallback.get("asr_mode", "local"),
+                    "local_profile": saved_fallback.get("asr_profile", "sensevoice-small"),
+                    "endpoint": saved_fallback.get("asr_endpoint", ""),
+                    "model": saved_fallback.get("asr_model", ""),
+                },
+                "tts": {
+                    "enabled": saved_fallback.get("tts_enabled", self.tts_enabled),
+                    "mode": saved_fallback.get("tts_mode", "native"),
+                    "endpoint": saved_fallback.get("tts_endpoint", ""),
+                    "model": saved_fallback.get("tts_model", ""),
+                    "voice": saved_fallback.get("tts_voice", ""),
+                },
             }
             dev_data = {"configured_target": saved_fallback.get("device_target", "linux")}
 
         win = tk.Toplevel(self.root)
-        win.title("MiniSkydive Settings (Linux)")
-        win.configure(bg="#111622")
+        win.title("MiniSkydive Preferences (Linux)")
+        win.configure(bg="#0B1120")
         win.attributes("-topmost", True)
 
-        def add_field(label_txt: str, initial: str, *, secret: bool = False) -> Any:
-            tk.Label(win, text=label_txt, fg="#94A3B8", bg="#111622", font=("Sans", 9, "bold"), anchor="w").pack(fill="x", padx=sp(18), pady=(sp(10), sp(2)))
-            ent = tk.Entry(win, bg="#1B2335", fg="#F8FAFC", insertbackground="#38BDF8", relief="flat", font=("Sans", 10), show="•" if secret else "")
-            ent.pack(fill="x", padx=sp(18), ipady=sp(4))
+        tk.Frame(win, bg="#6366F1", height=max(2, sp(2)), bd=0, highlightthickness=0).pack(fill="x")
+        hdr = tk.Frame(win, bg="#0B1120", bd=0, highlightthickness=0)
+        hdr.pack(fill="x", padx=sp(18), pady=(sp(12), sp(6)))
+        tk.Label(hdr, text="MiniSkydive Preferences", fg="#F8FAFC", bg="#0B1120", font=("Sans", 12, "bold"), anchor="w").pack(fill="x")
+        tk.Label(
+            hdr,
+            text="Configure Vision / Realtime model, multi-profile ASR, voice output, and active monitor",
+            fg="#64748B",
+            bg="#0B1120",
+            font=("Sans", 8),
+            anchor="w",
+        ).pack(fill="x", pady=(sp(1), 0))
+
+        def make_card(section_title: str) -> Any:
+            card = tk.Frame(win, bg="#121B2E", bd=0, highlightthickness=1, highlightbackground="#23324F")
+            card.pack(fill="x", padx=sp(16), pady=sp(5))
+            tk.Label(card, text=section_title, fg="#818CF8", bg="#121B2E", font=("Sans", 8, "bold"), anchor="w").pack(
+                fill="x", padx=sp(14), pady=(sp(9), sp(4))
+            )
+            return card
+
+        def make_pill_radio(parent: Any, text: str, var: Any, val: str, cmd: Any = None, *, select_bg: str = "#4F46E5") -> Any:
+            kw: dict[str, Any] = {
+                "text": text,
+                "variable": var,
+                "value": val,
+                "indicatoron": 0,
+                "relief": "flat",
+                "bd": 0,
+                "highlightthickness": 0,
+                "bg": "#1B2742",
+                "fg": "#F1F5F9",
+                "selectcolor": select_bg,
+                "activebackground": "#28395E",
+                "activeforeground": "#FFFFFF",
+                "font": ("Sans", 8, "bold"),
+                "padx": sp(10),
+                "pady": sp(4),
+                "cursor": "hand2",
+            }
+            if cmd is not None:
+                kw["command"] = cmd
+            rb = tk.Radiobutton(parent, **kw)
+            rb.pack(side="left", padx=(0, sp(6)))
+            return rb
+
+        def add_field(parent: Any, label_txt: str, initial: str, *, secret: bool = False) -> Any:
+            tk.Label(parent, text=label_txt, fg="#94A3B8", bg="#121B2E", font=("Sans", 8, "bold"), anchor="w").pack(
+                fill="x", pady=(sp(5), sp(2))
+            )
+            wrap = tk.Frame(parent, bg="#0B1120", bd=0, highlightthickness=1, highlightbackground="#283959")
+            wrap.pack(fill="x")
+            ent = tk.Entry(
+                wrap,
+                bg="#0B1120",
+                fg="#F8FAFC",
+                insertbackground="#818CF8",
+                relief="flat",
+                bd=0,
+                highlightthickness=0,
+                font=("Sans", 9),
+                show="•" if secret else "",
+            )
+            ent.pack(fill="x", padx=sp(8), pady=sp(4), ipady=sp(1))
             self._bind_entry_shortcuts(ent)
+            ent.bind("<FocusIn>", lambda _e, w=wrap: w.configure(highlightbackground="#6366F1"))
+            ent.bind("<FocusOut>", lambda _e, w=wrap: w.configure(highlightbackground="#283959"))
             if initial:
                 ent.insert(0, initial)
             return ent
 
+        def _fit_dialog_geometry() -> None:
+            win.update_idletasks()
+            req_w = int(getattr(win, "winfo_reqwidth", lambda: 0)() or 0)
+            req_h = int(getattr(win, "winfo_reqheight", lambda: 0)() or 0)
+            dlg_w = min(max(400, self.screen_w - sp(40)), max(sp(560), req_w + sp(24)))
+            dlg_h = min(max(400, self.screen_h - sp(40)), max(sp(480), req_h + sp(20)))
+            dx = self.origin_x + max(20, (self.screen_w - dlg_w) // 2)
+            dy = self.origin_y + max(20, (self.screen_h - dlg_h) // 2)
+            win.geometry(f"{dlg_w}x{dlg_h}{_tk_pos(dx, dy)}")
+
         llm_sec = cfg_data.get("llm") or {}
         asr_sec = cfg_data.get("asr") or {}
-        dialect_var = tk.StringVar(value=str(llm_sec.get("dialect") or "deepseek"))
-        tk.Label(win, text="Protocol / API Mode", fg="#94A3B8", bg="#111622", font=("Sans", 9, "bold"), anchor="w").pack(fill="x", padx=sp(18), pady=(sp(10), sp(2)))
-        dial_row = tk.Frame(win, bg="#111622")
-        dial_row.pack(fill="x", padx=sp(18))
-        _known_default_urls = {
-            "",
-            "http://127.0.0.1:8000/v1",
+        tts_sec = cfg_data.get("tts") or {}
+
+        c_model = make_card("VISION & REALTIME MODEL")
+        c_model_body = tk.Frame(c_model, bg="#121B2E", bd=0, highlightthickness=0)
+        c_model_body.pack(fill="x", padx=sp(14), pady=(0, sp(10)))
+
+        raw_dialect = str(llm_sec.get("dialect") or "deepseek").strip() or "deepseek"
+        http_dialect_val = raw_dialect if raw_dialect not in ("openai_realtime", "gemini_live") else "deepseek"
+        dialect_var = tk.StringVar(value=raw_dialect)
+        dial_row = tk.Frame(c_model_body, bg="#121B2E", bd=0, highlightthickness=0)
+        dial_row.pack(fill="x", pady=(0, sp(2)))
+        _realtime_default_urls = {
             "wss://api.openai.com/v1/realtime",
             "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
         }
+        _known_default_urls = {"", "http://127.0.0.1:8000/v1"} | _realtime_default_urls
         _known_default_models = {"", "your-vision-model", "gpt-4o-realtime-preview", "gemini-2.0-flash-live-001"}
         url_e: Any = None
         mod_e: Any = None
@@ -767,45 +1405,152 @@ class MiniSkydiveLinuxClient:
                     mod_e.delete(0, "end")
                     mod_e.insert(0, "gemini-2.0-flash-live-001")
             else:
-                if cur_u in _known_default_urls:
+                if cur_u in _realtime_default_urls:
                     url_e.delete(0, "end")
-                    url_e.insert(0, "http://127.0.0.1:8000/v1")
+                if cur_m in {"gpt-4o-realtime-preview", "gemini-2.0-flash-live-001"}:
+                    mod_e.delete(0, "end")
 
-        for lbl_d, val_d in (("HTTP VLM", "deepseek"), ("OpenAI Realtime", "openai_realtime"), ("Gemini Live", "gemini_live")):
-            tk.Radiobutton(dial_row, text=lbl_d, variable=dialect_var, value=val_d, command=_on_dialect_selected, bg="#111622", fg="#F8FAFC", selectcolor="#1E293B").pack(side="left", padx=(0, sp(10)))
+        for lbl_d, val_d in (("HTTP Vision LLM", http_dialect_val), ("OpenAI Realtime", "openai_realtime"), ("Gemini Live", "gemini_live")):
+            make_pill_radio(dial_row, lbl_d, dialect_var, val_d, _on_dialect_selected)
 
-        url_e = add_field("API Base URL / Realtime WS URL", str(llm_sec.get("base_url") or cfg_data.get("url") or "http://127.0.0.1:8000/v1"))
-        mod_e = add_field("Model ID (e.g. VLM, gpt-4o-realtime-preview, gemini-2.0-flash-live)", str(llm_sec.get("model") or cfg_data.get("model") or ""))
-        key_e = add_field("API Key (leave blank to keep existing)", "", secret=True)
+        has_llm_key = bool(cfg_data.get("has_token") or llm_sec.get("has_api_key"))
+        url_e = add_field(c_model_body, "Base URL / Realtime WebSocket URL", str(llm_sec.get("base_url") or cfg_data.get("url") or ""))
+        row_mk = tk.Frame(c_model_body, bg="#121B2E", bd=0, highlightthickness=0)
+        row_mk.pack(fill="x")
+        col_mod = tk.Frame(row_mk, bg="#121B2E", bd=0, highlightthickness=0)
+        col_mod.pack(side="left", fill="x", expand=True, padx=(0, sp(6)))
+        col_key = tk.Frame(row_mk, bg="#121B2E", bd=0, highlightthickness=0)
+        col_key.pack(side="left", fill="x", expand=True, padx=(sp(6), 0))
+        mod_e = add_field(col_mod, "Model ID", str(llm_sec.get("model") or cfg_data.get("model") or ""))
+        key_e = add_field(col_key, "API Key (Saved — enter to replace)" if has_llm_key else "API Key", "", secret=True)
+
+        c_voice = make_card("SPEECH RECOGNITION (ASR) & VOICE OUTPUT (TTS)")
+        c_voice_body = tk.Frame(c_voice, bg="#121B2E", bd=0, highlightthickness=0)
+        c_voice_body.pack(fill="x", padx=sp(14), pady=(0, sp(10)))
 
         asr_mode_var = tk.StringVar(value=str(asr_sec.get("mode") or "local"))
-        tk.Label(win, text="Speech Recognition (ASR)", fg="#94A3B8", bg="#111622", font=("Sans", 9, "bold"), anchor="w").pack(fill="x", padx=sp(18), pady=(sp(10), sp(2)))
-        asr_row = tk.Frame(win, bg="#111622")
-        asr_row.pack(fill="x", padx=sp(18))
-        tk.Radiobutton(asr_row, text="Local SenseVoice", variable=asr_mode_var, value="local", bg="#111622", fg="#F8FAFC", selectcolor="#1E293B").pack(side="left")
-        tk.Radiobutton(asr_row, text="Remote ASR API", variable=asr_mode_var, value="http", bg="#111622", fg="#F8FAFC", selectcolor="#1E293B").pack(side="left", padx=12)
-        asr_key_e = add_field("Remote ASR API Key (optional)", "", secret=True)
+        asr_prof_var = tk.StringVar(value=str(asr_sec.get("local_profile") or "sensevoice-small"))
+        asr_top_row = tk.Frame(c_voice_body, bg="#121B2E", bd=0, highlightthickness=0)
+        asr_top_row.pack(fill="x")
+        tk.Label(asr_top_row, text="ASR Mode", fg="#94A3B8", bg="#121B2E", font=("Sans", 8, "bold"), width=11, anchor="w").pack(side="left")
+
+        asr_sub_wrap = tk.Frame(c_voice_body, bg="#121B2E", bd=0, highlightthickness=0)
+        asr_sub_wrap.pack(fill="x", pady=(sp(5), 0))
+
+        local_asr_frame = tk.Frame(asr_sub_wrap, bg="#121B2E", bd=0, highlightthickness=0)
+        tk.Label(local_asr_frame, text="Local Model", fg="#94A3B8", bg="#121B2E", font=("Sans", 8, "bold"), width=11, anchor="w").pack(side="left")
+        for p_lbl, p_id in (
+            ("SenseVoice (Bundled)", "sensevoice-small"),
+            ("Paraformer-zh (High-Acc)", "paraformer-zh"),
+            ("Whisper-Small (99-Lang)", "whisper-small"),
+        ):
+            make_pill_radio(local_asr_frame, p_lbl, asr_prof_var, p_id, select_bg="#0284C7")
+
+        remote_asr_frame = tk.Frame(asr_sub_wrap, bg="#121B2E", bd=0, highlightthickness=0)
+        asr_url_e = add_field(
+            remote_asr_frame,
+            "Custom ASR Endpoint (/v1/audio/transcriptions)",
+            str(asr_sec.get("endpoint") or saved_fallback.get("asr_endpoint") or ""),
+        )
+        asr_mk_row = tk.Frame(remote_asr_frame, bg="#121B2E", bd=0, highlightthickness=0)
+        asr_mk_row.pack(fill="x")
+        asr_col_m = tk.Frame(asr_mk_row, bg="#121B2E", bd=0, highlightthickness=0)
+        asr_col_m.pack(side="left", fill="x", expand=True, padx=(0, sp(6)))
+        asr_col_k = tk.Frame(asr_mk_row, bg="#121B2E", bd=0, highlightthickness=0)
+        asr_col_k.pack(side="left", fill="x", expand=True, padx=(sp(6), 0))
+        asr_mod_e = add_field(asr_col_m, "ASR Model ID", str(asr_sec.get("model") or saved_fallback.get("asr_model") or ""))
+        has_asr_key = bool(cfg_data.get("asr_has_token") or asr_sec.get("has_api_key"))
+        asr_key_e = add_field(asr_col_k, "ASR API Key (Saved)" if has_asr_key else "ASR API Key (optional)", "", secret=True)
+
+        def _sync_asr_panel(*, resize: bool = True) -> None:
+            if asr_mode_var.get() == "http":
+                local_asr_frame.pack_forget()
+                remote_asr_frame.pack(fill="x")
+            else:
+                remote_asr_frame.pack_forget()
+                local_asr_frame.pack(fill="x")
+            if resize:
+                _fit_dialog_geometry()
+
+        make_pill_radio(asr_top_row, "Local On-Device", asr_mode_var, "local", _sync_asr_panel)
+        make_pill_radio(asr_top_row, "Custom / Remote API", asr_mode_var, "http", _sync_asr_panel)
+        _sync_asr_panel(resize=False)
+
+        tts_var = tk.StringVar(value="1" if tts_sec.get("enabled", self.tts_enabled) else "0")
+        tts_mode_var = tk.StringVar(value=str(tts_sec.get("mode") or saved_fallback.get("tts_mode") or "native"))
+        tts_row = tk.Frame(c_voice_body, bg="#121B2E", bd=0, highlightthickness=0)
+        tts_row.pack(fill="x", pady=(sp(8), 0))
+        tk.Label(tts_row, text="Voice Output", fg="#94A3B8", bg="#121B2E", font=("Sans", 8, "bold"), width=11, anchor="w").pack(side="left")
+
+        tts_http_frame = tk.Frame(c_voice_body, bg="#121B2E", bd=0, highlightthickness=0)
+        tts_url_e = add_field(
+            tts_http_frame,
+            "Custom TTS Endpoint (/v1/audio/speech)",
+            str(tts_sec.get("endpoint") or saved_fallback.get("tts_endpoint") or ""),
+        )
+        tts_mv_row = tk.Frame(tts_http_frame, bg="#121B2E", bd=0, highlightthickness=0)
+        tts_mv_row.pack(fill="x")
+        tts_col_m = tk.Frame(tts_mv_row, bg="#121B2E", bd=0, highlightthickness=0)
+        tts_col_m.pack(side="left", fill="x", expand=True, padx=(0, sp(6)))
+        tts_col_v = tk.Frame(tts_mv_row, bg="#121B2E", bd=0, highlightthickness=0)
+        tts_col_v.pack(side="left", fill="x", expand=True, padx=(sp(6), 0))
+        tts_mod_e = add_field(tts_col_m, "TTS Model", str(tts_sec.get("model") or saved_fallback.get("tts_model") or ""))
+        tts_voice_e = add_field(tts_col_v, "Voice ID", str(tts_sec.get("voice") or saved_fallback.get("tts_voice") or ""))
+
+        def _sync_tts_panel(*, resize: bool = True) -> None:
+            if tts_mode_var.get() == "http":
+                tts_http_frame.pack(fill="x", pady=(sp(4), 0))
+            else:
+                tts_http_frame.pack_forget()
+            if resize:
+                _fit_dialog_geometry()
+
+        make_pill_radio(tts_row, "♪ Speak Replies ON", tts_var, "1", select_bg="#059669")
+        make_pill_radio(tts_row, "Mute", tts_var, "0", select_bg="#334155")
+        tk.Label(tts_row, text="  Engine:", fg="#64748B", bg="#121B2E", font=("Sans", 8, "bold")).pack(side="left", padx=(sp(6), sp(4)))
+        make_pill_radio(tts_row, "System Native", tts_mode_var, "native", _sync_tts_panel, select_bg="#0284C7")
+        make_pill_radio(tts_row, "Custom HTTP", tts_mode_var, "http", _sync_tts_panel, select_bg="#0284C7")
+        _sync_tts_panel(resize=False)
+
+        c_disp = make_card("MULTI-MONITOR & CONTROL TARGET")
+        c_disp_body = tk.Frame(c_disp, bg="#121B2E", bd=0, highlightthickness=0)
+        c_disp_body.pack(fill="x", padx=sp(14), pady=(0, sp(10)))
+
+        disp_var = tk.StringVar(value=str(cfg_data.get("display_target") or self.display_target or "auto"))
+        disp_row = tk.Frame(c_disp_body, bg="#121B2E", bd=0, highlightthickness=0)
+        disp_row.pack(fill="x")
+        tk.Label(disp_row, text="Monitor", fg="#94A3B8", bg="#121B2E", font=("Sans", 8, "bold"), width=11, anchor="w").pack(side="left")
+        make_pill_radio(disp_row, "Auto (Follow Cursor)", disp_var, "auto")
+        for d_info in list_linux_displays()[:4]:
+            d_id = str(d_info["id"])
+            make_pill_radio(disp_row, f"Display {d_info['index']} ({d_info['width']}×{d_info['height']})", disp_var, d_id)
 
         tgt_var = tk.StringVar(value="android" if dev_data.get("configured_target") == "android" else "linux")
-        tk.Label(win, text="Control Target & Virtual Cursor", fg="#94A3B8", bg="#111622", font=("Sans", 9, "bold"), anchor="w").pack(fill="x", padx=sp(18), pady=(sp(10), sp(2)))
-        tgt_row = tk.Frame(win, bg="#111622")
-        tgt_row.pack(fill="x", padx=sp(18))
-        tk.Radiobutton(tgt_row, text="■ Linux Desktop", variable=tgt_var, value="linux", bg="#111622", fg="#F8FAFC", selectcolor="#1E293B").pack(side="left")
-        tk.Radiobutton(tgt_row, text="◆ Android Phone (ADB)", variable=tgt_var, value="android", bg="#111622", fg="#F8FAFC", selectcolor="#1E293B").pack(side="left", padx=12)
-
         vcur_var = tk.StringVar(value="1" if self.virtual_cursor_enabled else "0")
-        vcur_row = tk.Frame(win, bg="#111622")
-        vcur_row.pack(fill="x", padx=sp(18), pady=(sp(6), 0))
-        tk.Radiobutton(vcur_row, text="↖ Virtual AI Cursor ON", variable=vcur_var, value="1", bg="#111622", fg="#38BDF8", selectcolor="#1E293B").pack(side="left")
-        tk.Radiobutton(vcur_row, text="Virtual Cursor OFF", variable=vcur_var, value="0", bg="#111622", fg="#94A3B8", selectcolor="#1E293B").pack(side="left", padx=12)
+        tgt_row = tk.Frame(c_disp_body, bg="#121B2E", bd=0, highlightthickness=0)
+        tgt_row.pack(fill="x", pady=(sp(7), 0))
+        tk.Label(tgt_row, text="Target", fg="#94A3B8", bg="#121B2E", font=("Sans", 8, "bold"), width=11, anchor="w").pack(side="left")
+        make_pill_radio(tgt_row, "■ Linux Desktop", tgt_var, "linux")
+        make_pill_radio(tgt_row, "◆ Android (ADB)", tgt_var, "android")
+        tk.Label(tgt_row, text="  Cursor:", fg="#64748B", bg="#121B2E", font=("Sans", 8, "bold")).pack(side="left", padx=(sp(6), sp(4)))
+        make_pill_radio(tgt_row, "↖ AI Cursor ON", vcur_var, "1", select_bg="#0284C7")
+        make_pill_radio(tgt_row, "OFF", vcur_var, "0", select_bg="#334155")
 
         cap_sec = cfg_data.get("capture") if isinstance(cfg_data.get("capture"), dict) else {}
+        cap_row = tk.Frame(c_disp_body, bg="#121B2E", bd=0, highlightthickness=0)
+        cap_row.pack(fill="x", pady=(sp(4), 0))
+        cap_col_e = tk.Frame(cap_row, bg="#121B2E", bd=0, highlightthickness=0)
+        cap_col_e.pack(side="left", fill="x", expand=True, padx=(0, sp(6)))
+        cap_col_q = tk.Frame(cap_row, bg="#121B2E", bd=0, highlightthickness=0)
+        cap_col_q.pack(side="left", fill="x", expand=True, padx=(sp(6), 0))
         cap_edge_e = add_field(
-            "Capture max edge (640-3840)",
+            cap_col_e,
+            "Capture Max Edge (640–3840)",
             str(cap_sec.get("max_edge") if cap_sec.get("max_edge") is not None else self.max_edge),
         )
         cap_quality_e = add_field(
-            "Capture JPEG quality (30-95)",
+            cap_col_q,
+            "Capture JPEG Quality (30–95)",
             str(cap_sec.get("jpeg_quality") if cap_sec.get("jpeg_quality") is not None else self.jpeg_quality),
         )
 
@@ -813,23 +1558,35 @@ class MiniSkydiveLinuxClient:
             win,
             text="" if backend_reachable else f"⚠ Local runtime is offline ({http_base}). Settings will be saved locally.",
             fg="#FCA5A5",
-            bg="#111622",
+            bg="#0B1120",
             font=("Sans", 8, "bold"),
             anchor="w",
             justify="left",
-            wraplength=sp(460),
+            wraplength=sp(520),
         )
-        status_notice_lbl.pack(fill="x", padx=sp(18), pady=(sp(8), 0))
+        status_notice_lbl.pack(fill="x", padx=sp(18), pady=(sp(4), 0))
 
-        btn_row = tk.Frame(win, bg="#111622")
-        btn_row.pack(fill="x", padx=sp(18), pady=sp(14))
+        btn_row = tk.Frame(win, bg="#0B1120", bd=0, highlightthickness=0)
+        btn_row.pack(fill="x", padx=sp(16), pady=(sp(8), sp(14)))
 
         def save_all() -> None:
             clean_url = _clean_ascii_field(url_e.get())
             clean_model = _clean_ascii_field(mod_e.get())
             clean_key = _clean_ascii_field(key_e.get())
+            clean_asr_url = _clean_ascii_field(asr_url_e.get())
+            clean_asr_model = _clean_ascii_field(asr_mod_e.get())
             clean_asr_key = _clean_ascii_field(asr_key_e.get())
+            clean_tts_url = _clean_ascii_field(tts_url_e.get())
+            clean_tts_model = _clean_ascii_field(tts_mod_e.get())
+            clean_tts_voice = (tts_voice_e.get() or "").strip()
+
             self.virtual_cursor_enabled = vcur_var.get() == "1"
+            self.display_target = disp_var.get() or "auto"
+            self.executor.display_target = self.display_target
+            self.tts_enabled = tts_var.get() == "1"
+            self._apply_tts_btn_style()
+            if not self.tts_enabled:
+                self.tts_player.stop()
             if not self.virtual_cursor_enabled and self._cursor_visible:
                 self._cursor_visible = False
                 if callable(getattr(self.cursor_win, "withdraw", None)):
@@ -845,24 +1602,54 @@ class MiniSkydiveLinuxClient:
             except ValueError:
                 status_notice_lbl.configure(text="⚠ Capture values must be integers: max edge 640-3840, JPEG quality 30-95.")
                 return
+
+            sel_asr_mode = asr_mode_var.get()
+            sel_asr_prof = asr_prof_var.get()
+            sel_tts_mode = tts_mode_var.get()
+
+            asr_payload: dict[str, Any] = {"mode": sel_asr_mode, "local_profile": sel_asr_prof}
+            if clean_asr_url:
+                asr_payload["endpoint"] = clean_asr_url
+            if clean_asr_model:
+                asr_payload["model"] = clean_asr_model
+            if clean_asr_key:
+                asr_payload["api_key"] = clean_asr_key
+
+            tts_payload: dict[str, Any] = {"enabled": self.tts_enabled, "mode": sel_tts_mode}
+            if clean_tts_url:
+                tts_payload["endpoint"] = clean_tts_url
+            if clean_tts_model:
+                tts_payload["model"] = clean_tts_model
+            if clean_tts_voice:
+                tts_payload["voice"] = clean_tts_voice
+
             payload: dict[str, Any] = {
                 "dialect": dialect_var.get(),
                 "url": clean_url,
                 "model": clean_model,
                 "virtual_cursor": self.virtual_cursor_enabled,
-                "asr": {"mode": asr_mode_var.get()},
+                "display_target": self.display_target,
+                "asr": asr_payload,
+                "tts": tts_payload,
             }
             if clean_key:
                 payload["token"] = clean_key
-            if clean_asr_key:
-                payload["asr"]["api_key"] = clean_asr_key
             if cap_payload:
                 payload["capture"] = cap_payload
             persist_rec: dict[str, Any] = {
                 "dialect": dialect_var.get(),
                 "url": clean_url,
                 "model": clean_model,
-                "asr_mode": asr_mode_var.get(),
+                "asr_mode": sel_asr_mode,
+                "asr_profile": sel_asr_prof,
+                "asr_endpoint": clean_asr_url,
+                "asr_model": clean_asr_model,
+                "tts_enabled": self.tts_enabled,
+                "tts_mode": sel_tts_mode,
+                "tts_endpoint": clean_tts_url,
+                "tts_model": clean_tts_model,
+                "tts_voice": clean_tts_voice,
+                "display_target": self.display_target,
                 "device_target": tgt_var.get(),
                 "virtual_cursor": self.virtual_cursor_enabled,
             }
@@ -878,26 +1665,88 @@ class MiniSkydiveLinuxClient:
             ok, err_msg = self._push_settings_to_backend(payload, tgt_var.get())
             if ok:
                 self._sync_runtime_config_from_backend()
+                if sel_asr_mode == "local" and sel_asr_prof != "sensevoice-small":
+                    def _trigger_asr_download() -> None:
+                        try:
+                            req_sel = urllib.request.Request(
+                                f"{http_base}/v1/asr/models/select",
+                                data=json.dumps({"profile": sel_asr_prof, "download_async": True}).encode("utf-8"),
+                                headers={"Content-Type": "application/json"},
+                                method="POST",
+                            )
+                            _NO_PROXY_OPENER.open(req_sel, timeout=2.5).read()
+                        except Exception:
+                            pass
+
+                    threading.Thread(target=_trigger_asr_download, daemon=True).start()
                 win.destroy()
             else:
                 status_notice_lbl.configure(text=f"⚠ {err_msg}")
 
-        tk.Button(btn_row, text="Open Web Mirror", command=lambda: webbrowser.open(f"{http_base}/console"), bg="#1E293B", fg="#E2E8F0", relief="flat", padx=sp(10), pady=sp(5)).pack(side="left")
-        tk.Button(btn_row, text="Save & Apply", command=save_all, bg="#0284C7", fg="#FFFFFF", relief="flat", font=("Sans", 9, "bold"), padx=sp(14), pady=sp(5)).pack(side="right")
-        tk.Button(btn_row, text="Close", command=win.destroy, bg="#1E293B", fg="#CBD5E1", relief="flat", padx=sp(10), pady=sp(5)).pack(side="right", padx=(0, sp(8)))
+        tk.Button(
+            btn_row,
+            text="Open Web Mirror",
+            command=lambda: webbrowser.open(f"{http_base}/console"),
+            bg="#182238",
+            fg="#CBD5E1",
+            activebackground="#263554",
+            activeforeground="#FFFFFF",
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            cursor="hand2",
+            font=("Sans", 8, "bold"),
+            padx=sp(12),
+            pady=sp(6),
+        ).pack(side="left")
+        tk.Button(
+            btn_row,
+            text="Save & Apply",
+            command=save_all,
+            bg="#4F46E5",
+            fg="#FFFFFF",
+            activebackground="#6366F1",
+            activeforeground="#FFFFFF",
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            cursor="hand2",
+            font=("Sans", 9, "bold"),
+            padx=sp(16),
+            pady=sp(6),
+        ).pack(side="right")
+        tk.Button(
+            btn_row,
+            text="Close",
+            command=win.destroy,
+            bg="#182238",
+            fg="#CBD5E1",
+            activebackground="#263554",
+            activeforeground="#FFFFFF",
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            cursor="hand2",
+            font=("Sans", 8, "bold"),
+            padx=sp(12),
+            pady=sp(6),
+        ).pack(side="right", padx=(0, sp(8)))
 
-        win.update_idletasks()
-        req_w = int(getattr(win, "winfo_reqwidth", lambda: 0)() or 0)
-        req_h = int(getattr(win, "winfo_reqheight", lambda: 0)() or 0)
-        dlg_w = min(max(400, self.screen_w - sp(40)), max(sp(540), req_w + sp(24)))
-        dlg_h = min(max(400, self.screen_h - sp(40)), max(sp(480), req_h + sp(20)))
-        dx = self.origin_x + max(20, (self.screen_w - dlg_w) // 2)
-        dy = self.origin_y + max(20, (self.screen_h - dlg_h) // 2)
-        win.geometry(f"{dlg_w}x{dlg_h}+{dx}+{dy}")
+        _fit_dialog_geometry()
         if callable(getattr(win, "lift", None)):
             win.lift()
 
     def _ui_tick(self) -> None:
+        try:
+            self._process_ui_events()
+        finally:
+            if not self.stop_flag.is_set():
+                self._tick_after_id = self.root.after(35, self._ui_tick)
+
+    def _process_ui_events(self) -> None:
+        if getattr(self, "_signal_quit", False):
+            self._quit_app()
+            return
         now = time.monotonic()
         while True:
             try:
@@ -905,7 +1754,8 @@ class MiniSkydiveLinuxClient:
             except queue.Empty:
                 break
             if kind == "status":
-                self._apply_status_badge(str(payload))
+                label, detail = payload if isinstance(payload, tuple) else (str(payload), None)
+                self._apply_status_badge(detail or label, label)
             elif kind == "live_state":
                 if isinstance(payload, dict):
                     self._apply_live_state(bool(payload.get("on", False)), status_hint=payload.get("status_hint"))
@@ -913,16 +1763,32 @@ class MiniSkydiveLinuxClient:
                     self._apply_live_state(bool(payload), status_hint="Listening" if payload else "Paused")
             elif kind == "say":
                 self._show_caption(str(payload), 7000)
-            elif kind == "ink":
-                shape = str(payload.get("shape", "")).lower()
-                if shape == "clear":
-                    self._hide_caption()
-                elif shape in ("caption", "label"):
-                    txt = str((payload.get("params") or {}).get("text", "")).strip()
-                    if txt:
-                        self._show_caption(txt, int(payload.get("ttl_ms") or 7000))
+            elif kind == "ink_stop":
+                self._visible_ink_gen = payload
+            elif kind == "ink" and self._visible_ink_gen == self._ink_gen:
+                self._apply_ink(payload)
             elif kind == "cursor":
                 self._move_virtual_cursor(int(payload[0]), int(payload[1]), str(payload[2]))
+            elif kind == "display_bounds":
+                if payload and len(payload) == 4:
+                    self.origin_x, self.origin_y, self.screen_w, self.screen_h = (
+                        int(payload[0]),
+                        int(payload[1]),
+                        max(1, int(payload[2])),
+                        max(1, int(payload[3])),
+                    )
+            elif kind == "tts_enabled":
+                self.tts_enabled = bool(payload)
+                self._apply_tts_btn_style()
+
+        if getattr(self, "_positioned_label_wins", None):
+            keep_labels: list[tuple[Any, float]] = []
+            for win, exp in self._positioned_label_wins:
+                if now >= exp:
+                    self._destroy_label_win(win)
+                else:
+                    keep_labels.append((win, exp))
+            self._positioned_label_wins = keep_labels
 
         if self._caption_expiry > 0 and now >= self._caption_expiry:
             self._hide_caption()
@@ -931,12 +1797,74 @@ class MiniSkydiveLinuxClient:
             if now >= self._cursor_expiry:
                 self._cursor_visible = False
                 if callable(getattr(self.cursor_win, "withdraw", None)):
-                    self.cursor_win.withdraw()
+                    try:
+                        self.cursor_win.withdraw()
+                    except Exception:
+                        pass
             else:
                 self._render_virtual_cursor_step()
 
-        if not self.stop_flag.is_set():
-            self.root.after(35, self._ui_tick)
+    async def _screen_loop(self, frames: _FramePublisher) -> None:
+        prev_gray: np.ndarray | None = None
+        prev_jpeg_bytes: bytes | None = None
+        last_emit = 0.0
+        last_display = None
+        last_seq = frames._seq
+        while not self.stop_flag.is_set():
+            if not self.live_on and frames.latest is not None:
+                prev_gray = None
+                prev_jpeg_bytes = None
+                assert self._live_state_event is not None
+                self._live_state_event.clear()
+                if not self.live_on and not self.stop_flag.is_set():
+                    try:
+                        await asyncio.wait_for(self._live_state_event.wait(), timeout=0.5)
+                    except TimeoutError:
+                        pass
+                continue
+            await asyncio.sleep(0.26)
+            try:
+                frame = await asyncio.to_thread(
+                    capture_linux_screen,
+                    max_edge=self.max_edge,
+                    jpeg_quality=self.jpeg_quality,
+                    seq=0,
+                    display_target=self.display_target,
+                )
+            except Exception:
+                continue
+            if not self.live_on and frames.latest is not None:
+                continue
+            display = (frame.display_id, frame.display_bounds, frame.width, frame.height)
+            if frames.latest is None or display != last_display or frames._seq != last_seq:
+                prev_gray = None
+                prev_jpeg_bytes = None
+            if frame.display_bounds is not None:
+                self.ui_queue.put(("display_bounds", frame.display_bounds))
+            live_on = self.live_on
+            gray, ratio = _compute_screen_frame_change(
+                frame.jpeg_bytes,
+                prev_jpeg_bytes,
+                prev_gray,
+                live_on=live_on,
+            )
+            now = time.monotonic()
+            if live_on and prev_gray is not None and ratio < 0.005 and (now - last_emit) < 2.0:
+                continue
+            prev_gray = gray
+            prev_jpeg_bytes = frame.jpeg_bytes if gray is not None else None
+            last_emit = now
+            last_display = display
+            await frames.publish(
+                frame,
+                "media.frame.meta",
+                display=int(frame.display_id) if str(frame.display_id or "").isdigit() else 1,
+                display_bounds=list(frame.display_bounds) if frame.display_bounds else [self.origin_x, self.origin_y, self.screen_w, self.screen_h],
+                width=frame.width,
+                height=frame.height,
+                change_ratio=round(ratio, 4),
+            )
+            last_seq = frames._seq
 
     def _hydrate_saved_settings_to_backend(self) -> None:
         saved = _load_saved_linux_settings()
@@ -954,9 +1882,34 @@ class MiniSkydiveLinuxClient:
             cfg_payload["token"] = _clean_ascii_field(str(saved["token"]))
         if "virtual_cursor" in saved:
             cfg_payload["virtual_cursor"] = bool(saved["virtual_cursor"])
+        if saved.get("display_target"):
+            cfg_payload["display_target"] = str(saved["display_target"])
+            self.display_target = str(saved["display_target"])
+            self.executor.display_target = self.display_target
+        tts_sec_h: dict[str, Any] = {}
+        if "tts_enabled" in saved:
+            tts_sec_h["enabled"] = bool(saved["tts_enabled"])
+            self.tts_enabled = bool(saved["tts_enabled"])
+            self.ui_queue.put(("tts_enabled", self.tts_enabled))
+        if saved.get("tts_mode"):
+            tts_sec_h["mode"] = str(saved["tts_mode"])
+        if saved.get("tts_endpoint"):
+            tts_sec_h["endpoint"] = _clean_ascii_field(str(saved["tts_endpoint"]))
+        if saved.get("tts_model"):
+            tts_sec_h["model"] = _clean_ascii_field(str(saved["tts_model"]))
+        if saved.get("tts_voice"):
+            tts_sec_h["voice"] = str(saved["tts_voice"]).strip()
+        if tts_sec_h:
+            cfg_payload["tts"] = tts_sec_h
         asr_sec: dict[str, Any] = {}
         if saved.get("asr_mode"):
             asr_sec["mode"] = str(saved["asr_mode"])
+        if saved.get("asr_profile"):
+            asr_sec["local_profile"] = str(saved["asr_profile"])
+        if saved.get("asr_endpoint"):
+            asr_sec["endpoint"] = _clean_ascii_field(str(saved["asr_endpoint"]))
+        if saved.get("asr_model"):
+            asr_sec["model"] = _clean_ascii_field(str(saved["asr_model"]))
         if saved.get("asr_api_key"):
             asr_sec["api_key"] = _clean_ascii_field(str(saved["asr_api_key"]))
         if asr_sec:
@@ -1001,6 +1954,13 @@ class MiniSkydiveLinuxClient:
             return
         if isinstance(cfg.get("virtual_cursor"), bool):
             self.virtual_cursor_enabled = bool(cfg["virtual_cursor"])
+        tts_cfg = cfg.get("tts")
+        if isinstance(tts_cfg, dict) and isinstance(tts_cfg.get("enabled"), bool):
+            self.tts_enabled = bool(tts_cfg["enabled"])
+        dt_cfg = cfg.get("display_target")
+        if isinstance(dt_cfg, str) and dt_cfg.strip():
+            self.display_target = dt_cfg.strip()
+            self.executor.display_target = self.display_target
         cap = cfg.get("capture")
         if not isinstance(cap, dict):
             return
@@ -1020,9 +1980,7 @@ class MiniSkydiveLinuxClient:
 
         _ensure_loopback_no_proxy()
         self.net_loop = asyncio.get_running_loop()
-        self.out_queue = asyncio.Queue()
         self._live_state_event = asyncio.Event()
-        seq = 0
         t0 = time.monotonic()
 
         while not self.stop_flag.is_set():
@@ -1043,7 +2001,7 @@ class MiniSkydiveLinuxClient:
                                     "modes": ["drive", "dry-run"],
                                     "drive_consent": True,
                                     "live": bool(self.live_on),
-                                    "capabilities": ["fresh_frame", "virtual_cursor"],
+                                    "capabilities": ["fresh_frame", "virtual_cursor", "tts"],
                                     "displays": [
                                         {
                                             "id": 1,
@@ -1062,70 +2020,43 @@ class MiniSkydiveLinuxClient:
                     else:
                         await ws.send(json.dumps({"type": "live.stop", "id": "linux_live_stop", "ts": 0.0, "data": {}}))
 
-                    latest_sent_frame: dict[str, ScreenFrame | None] = {"frame": None}
+                    # Keep pending input scoped to this socket.
+                    out_queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
+                    self.out_queue = out_queue
+                    frames = _FramePublisher(ws, t0)
+
+                    async def _upload_fresh_baseline() -> None:
+                        try:
+                            frame = await asyncio.to_thread(
+                                capture_linux_screen,
+                                max_edge=self.max_edge,
+                                jpeg_quality=self.jpeg_quality,
+                                seq=0,
+                                display_target=self.display_target,
+                            )
+                        except Exception:
+                            return
+                        if frame.display_bounds is not None:
+                            self.ui_queue.put(("display_bounds", frame.display_bounds))
+                        await frames.publish(
+                            frame,
+                            "media.frame.meta",
+                            display=int(frame.display_id) if str(frame.display_id or "").isdigit() else 1,
+                            display_bounds=list(frame.display_bounds) if frame.display_bounds else [self.origin_x, self.origin_y, self.screen_w, self.screen_h],
+                            width=frame.width,
+                            height=frame.height,
+                            change_ratio=0.0,
+                        )
 
                     async def sender_loop() -> None:
-                        assert self.out_queue is not None
                         while not self.stop_flag.is_set():
-                            kind, payload = await self.out_queue.get()
+                            kind, payload = await out_queue.get()
                             if kind == "json":
+                                if isinstance(payload, dict) and payload.get("type") == "input.text.append":
+                                    await _upload_fresh_baseline()
                                 await ws.send(json.dumps(payload))
                             elif kind == "bytes":
                                 await ws.send(payload)
-
-                    async def screen_loop() -> None:
-                        nonlocal seq
-                        prev_gray: np.ndarray | None = None
-                        last_emit = 0.0
-                        while not self.stop_flag.is_set():
-                            if not self.live_on and latest_sent_frame["frame"] is not None:
-                                prev_gray = None
-                                assert self._live_state_event is not None
-                                self._live_state_event.clear()
-                                if not self.live_on and not self.stop_flag.is_set():
-                                    try:
-                                        await asyncio.wait_for(self._live_state_event.wait(), timeout=0.5)
-                                    except TimeoutError:
-                                        pass
-                                continue
-                            await asyncio.sleep(0.26)
-                            try:
-                                frame = await asyncio.to_thread(
-                                    capture_linux_screen,
-                                    max_edge=self.max_edge,
-                                    jpeg_quality=self.jpeg_quality,
-                                    seq=seq + 1,
-                                )
-                            except Exception:
-                                continue
-                            with Image.open(io.BytesIO(frame.jpeg_bytes)) as im:
-                                gray = np.asarray(im.convert("L").resize((64, 36)), dtype=np.int16)
-                            now = time.monotonic()
-                            if not self.live_on:
-                                ratio = 0.0
-                            else:
-                                ratio = _compute_masked_screen_diff(prev_gray, gray)
-                                if prev_gray is not None and ratio < 0.005 and (now - last_emit) < 2.0:
-                                    continue
-                            prev_gray = gray
-                            last_emit = now
-                            seq += 1
-                            latest_sent_frame["frame"] = frame
-                            await ws.send(MEDIA_HEADER.pack(1, now - t0, seq) + frame.jpeg_bytes)
-                            await ws.send(
-                                json.dumps(
-                                    {
-                                        "type": "media.frame.meta",
-                                        "data": {
-                                            "seq": seq,
-                                            "display": 1,
-                                            "width": frame.width,
-                                            "height": frame.height,
-                                            "change_ratio": round(ratio, 4),
-                                        },
-                                    }
-                                )
-                            )
 
                     async def mic_loop() -> None:
                         try:
@@ -1164,7 +2095,7 @@ class MiniSkydiveLinuxClient:
                             def cb(indata: Any, _frames: int, _time_info: Any, _status: Any) -> None:
                                 if self.live_on and not self.stop_flag.is_set():
                                     try:
-                                        loop.call_soon_threadsafe(audio_q.put_nowait, bytes(indata))
+                                        loop.call_soon_threadsafe(enqueue_audio_chunk, audio_q, bytes(indata))
                                     except Exception:
                                         pass
 
@@ -1202,7 +2133,7 @@ class MiniSkydiveLinuxClient:
 
                     tasks = [
                         asyncio.create_task(sender_loop()),
-                        asyncio.create_task(screen_loop()),
+                        asyncio.create_task(self._screen_loop(frames)),
                         asyncio.create_task(mic_loop()),
                     ]
                     try:
@@ -1221,10 +2152,11 @@ class MiniSkydiveLinuxClient:
                                     self._live_state_event.set()
                                 self.ui_queue.put(("live_state", {"on": on_val, "status_hint": "Listening" if on_val else "Paused"}))
                             elif etype == "computer.label.updated":
-                                lbl = d.get("detail") or d.get("label") or ("Listening" if self.live_on else "Paused")
+                                label = str(d.get("label") or ("Listening" if self.live_on else "Paused"))
+                                lbl = d.get("detail") or label
                                 if not self.live_on and str(lbl).lower() in ("idle", "listening"):
-                                    lbl = "Paused"
-                                self.ui_queue.put(("status", lbl))
+                                    label = lbl = "Paused"
+                                self.ui_queue.put(("status", (label, str(lbl))))
                             elif etype == "live.activity":
                                 if d.get("active"):
                                     self.ui_queue.put(("status", "Hearing"))
@@ -1236,6 +2168,36 @@ class MiniSkydiveLinuxClient:
                                 self.ui_queue.put(("ink", d))
                             elif etype == "say":
                                 self.ui_queue.put(("say", d.get("text", "")))
+                            elif etype == "tts.speak":
+                                mode_t = str(d.get("mode") or "native")
+                                txt_t = str(d.get("text") or "").strip()
+                                rate_t = float(d.get("rate") or 1.0)
+                                voice_t = str(d.get("voice") or "")
+                                b64_t = str(d.get("audio_base64") or "")
+                                mime_t = str(d.get("mime_type") or "audio/wav")
+
+                                def _notify_tts_done() -> None:
+                                    self._post_net("json", {"type": "tts.state", "data": {"speaking": False}})
+
+                                started_tts = False
+                                if mode_t == "http" and b64_t:
+                                    import base64 as _b64
+
+                                    started_tts = self.tts_player.play_audio_bytes(_b64.b64decode(b64_t), mime_type=mime_t, on_done=_notify_tts_done)
+                                elif txt_t:
+                                    started_tts = self.tts_player.speak_native(txt_t, rate=rate_t, voice=voice_t, on_done=_notify_tts_done)
+                                if started_tts:
+                                    self._post_net("json", {"type": "tts.state", "data": {"speaking": True}})
+                            elif etype == "tts.stop":
+                                self.tts_player.stop()
+                                self._post_net("json", {"type": "tts.state", "data": {"speaking": False}})
+                            elif etype == "display.target.updated":
+                                dt_val = str(d.get("display_target") or "auto").strip() or "auto"
+                                self.display_target = dt_val
+                                self.executor.display_target = dt_val
+                                frames.latest = None
+                                if self._live_state_event is not None:
+                                    self._live_state_event.set()
                             elif etype == "cursor.move":
                                 nx_val = d.get("nx")
                                 ny_val = d.get("ny")
@@ -1250,19 +2212,22 @@ class MiniSkydiveLinuxClient:
                             elif etype == "media.frame.request":
                                 req_id = d.get("request_id", "")
                                 try:
-                                    seq += 1
                                     fresh = await asyncio.to_thread(
                                         capture_linux_screen,
                                         max_edge=self.max_edge,
                                         jpeg_quality=self.jpeg_quality,
-                                        seq=seq,
+                                        seq=0,
+                                        display_target=self.display_target,
                                     )
-                                    latest_sent_frame["frame"] = fresh
-                                    await ws.send(MEDIA_HEADER.pack(1, time.monotonic() - t0, seq) + fresh.jpeg_bytes)
-                                    await ws.send(
-                                        json.dumps(
-                                            {"type": "media.frame.result", "data": {"request_id": req_id, "ok": True, "seq": seq}}
-                                        )
+                                    if fresh.display_bounds is not None:
+                                        self.ui_queue.put(("display_bounds", fresh.display_bounds))
+                                    await frames.publish(
+                                        fresh,
+                                        "media.frame.result",
+                                        request_id=req_id,
+                                        ok=True,
+                                        display=int(fresh.display_id) if str(fresh.display_id or "").isdigit() else 1,
+                                        display_bounds=list(fresh.display_bounds) if fresh.display_bounds else None,
                                     )
                                 except Exception:
                                     await ws.send(
@@ -1283,30 +2248,41 @@ class MiniSkydiveLinuxClient:
                                     t_exec0 = time.perf_counter()
                                     if parsed is not None:
                                         tgt = item.get("target")
-                                        f_ref = latest_sent_frame["frame"]
+                                        f_ref = frames.latest
                                         if tgt and f_ref and f_ref.width > 0:
                                             rx = int(float(tgt.get("x", 0)) / f_ref.width * self.screen_w)
                                             ry = int(float(tgt.get("y", 0)) / f_ref.height * self.screen_h)
                                             self.ui_queue.put(("cursor", (rx, ry, parsed.verb)))
-                                        res = await self.executor.execute(parsed, latest_sent_frame["frame"])
+                                        res = await self.executor.execute(parsed, frames.latest)
                                         ok, err = res.ok, res.error
                                     exec_ms = round((time.perf_counter() - t_exec0) * 1000.0, 1)
                                     results.append({"cmd_id": cid, "ok": ok, "error": err, "exec_ms": exec_ms, "at": time.time()})
                                 await ws.send(json.dumps({"type": "computer.command.results", "data": {"results": results}}))
                     finally:
+                        self.out_queue = None
                         for t in tasks:
                             t.cancel()
                         await asyncio.gather(*tasks, return_exceptions=True)
             except Exception:
-                self.ui_queue.put(("status", "Offline"))
+                pass
+            finally:
+                self.out_queue = None
+            if not self.stop_flag.is_set():
+                self.ui_queue.put(("status", "Reconnecting"))
                 await asyncio.sleep(1.5)
 
     def run(self) -> None:
+        self._install_signal_handlers()
         net_thread = threading.Thread(target=lambda: asyncio.run(self._network_main()), daemon=True)
         net_thread.start()
-        self.root.after(35, self._ui_tick)
-        self.root.mainloop()
-        self.stop_flag.set()
+        self._tick_after_id = self.root.after(35, self._ui_tick)
+        try:
+            self.root.mainloop()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            self._quit_app()
+            self._restore_signal_handlers()
 
 
 class _HeadlessLinuxTkStub:
@@ -1316,10 +2292,13 @@ class _HeadlessLinuxTkStub:
         def __init__(self, *_a: Any, **_kw: Any) -> None:
             self._text = str(_kw.get("text", ""))
             self.config_kwargs: dict[str, Any] = dict(_kw)
+            self.protocols: dict[str, Any] = {}
 
         def pack(self, *_a: Any, **_kw: Any) -> None: pass
         def pack_forget(self) -> None: pass
         def bind(self, *_a: Any, **_kw: Any) -> None: pass
+        def protocol(self, name: str, fn: Any) -> None:
+            self.protocols[name] = fn
         def configure(self, **_kw: Any) -> None:
             self.config_kwargs.update(_kw)
             if "text" in _kw:
@@ -1342,6 +2321,7 @@ class _HeadlessLinuxTkStub:
                 self._text = str(_a[1])
         def get(self) -> str: return self._text
         def delete(self, *_a: Any) -> None: self._text = ""
+        def destroy(self) -> None: pass
 
     class StringVar:
         def __init__(self, value: str = "") -> None: self._v = value
@@ -1352,19 +2332,41 @@ class _HeadlessLinuxTkStub:
         def __init__(self) -> None:
             super().__init__()
             self._stopped = False
+            self._timers: set[threading.Timer] = set()
+            self._timer_lock = threading.Lock()
 
-        def after(self, ms: int, fn: Any) -> None:
-            if not self._stopped:
-                t = threading.Timer(ms / 1000.0, fn)
-                t.daemon = True
-                t.start()
+        def after(self, ms: int, fn: Any) -> threading.Timer | None:
+            def fire() -> None:
+                with self._timer_lock:
+                    if timer not in self._timers:
+                        return
+                    self._timers.remove(timer)
+                fn()
+
+            with self._timer_lock:
+                if self._stopped:
+                    return None
+                timer = threading.Timer(ms / 1000.0, fire)
+                timer.daemon = True
+                self._timers.add(timer)
+                timer.start()
+                return timer
+
+        def after_cancel(self, timer: threading.Timer) -> None:
+            with self._timer_lock:
+                self._timers.discard(timer)
+                timer.cancel()
 
         def mainloop(self) -> None:
             while not self._stopped:
                 time.sleep(0.2)
 
         def destroy(self) -> None:
-            self._stopped = True
+            with self._timer_lock:
+                self._stopped = True
+                for timer in self._timers:
+                    timer.cancel()
+                self._timers.clear()
 
     Toplevel = Frame = Label = Entry = Button = Radiobutton = Canvas = _Widget
 

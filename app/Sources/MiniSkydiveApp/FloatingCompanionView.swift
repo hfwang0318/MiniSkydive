@@ -76,6 +76,7 @@ struct FloatingCompanionView: View {
     var openSettings: () -> Void
     var openHistory: () -> Void
     var onSizeChange: (CGSize) -> Void
+    var onMove: (CGPoint) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.colorScheme) private var colorScheme
@@ -355,6 +356,9 @@ struct FloatingCompanionView: View {
         let hasText = !vm.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
         return HStack(spacing: 10) {
+            FloatingBarDragHandle(onMove: onMove)
+                .frame(width: 24, height: 40)
+
             // Left: Live Voice & Vision toggle pill with animated sine waveform
             Button {
                 if vm.liveEnabled {
@@ -395,13 +399,13 @@ struct FloatingCompanionView: View {
                 .clipShape(Capsule())
             }
             .buttonStyle(.plain)
-            .help(vm.liveEnabled ? "Click to pause 24/7 voice & vision (⌃Space)" : "Click to start 24/7 voice & vision (⌃Space)")
+            .help("\(vm.liveEnabled ? String(localized: "Pause") : String(localized: "Resume")) \(String(localized: "voice and screen watching")) (\(vm.shortcut(for: .toggleVoice).displayName))")
 
             // Center: Direct inline prompt input. The placeholder is our own overlay so its
             // color stays identical whether the field is focused or not.
             ZStack(alignment: .leading) {
                 if vm.draftText.isEmpty {
-                    Text(info.busy ? "Ask MiniSkydive…" : "Ask MiniSkydive, or just speak…")
+                    Text(info.busy ? String(localized: "Ask MiniSkydive…") : String(localized: "Ask MiniSkydive, or just speak…"))
                         .font(.system(size: 13.5, weight: .regular))
                         .foregroundStyle(Color.primary.opacity(0.92))
                         .shadow(color: glassTextShadow, radius: 1.5, y: 0.5)
@@ -456,23 +460,41 @@ struct FloatingCompanionView: View {
             // Right: Compact drawer toggles
             HStack(spacing: 4) {
                 barIconButton(
+                    vm.ttsEnabled ? "speaker.wave.2.fill" : "speaker.slash",
+                    active: vm.ttsEnabled,
+                    help: vm.ttsEnabled
+                        ? String(localized: "Voice Output (TTS) ON — click to mute")
+                        : String(localized: "Voice Output (TTS) OFF — click to speak replies")
+                ) {
+                    vm.toggleTTS()
+                }
+                barIconButton(
                     "paintbrush.pointed",
                     active: drawer == .ink || vm.overlay.model.drawModeActive || vm.overlay.model.hasActiveInk,
-                    help: "Screen ink and captions (⌥D to draw)"
+                    help: "\(String(localized: "Screen ink and captions")) (\(vm.shortcut(for: .toggleDraw).displayName))"
                 ) {
                     drawer = (drawer == .ink) ? .none : .ink
                 }
-                barIconButton("key.horizontal", active: drawer == .api, help: "API URL, Model & Token") {
+                barIconButton("key.horizontal", active: drawer == .api, help: String(localized: "API URL, Model & Token")) {
                     drawer = (drawer == .api) ? .none : .api
                     if drawer == .api {
                         Task { await vm.syncConfigFromBackend() }
                     }
                 }
-                barIconButton("list.bullet.rectangle", active: drawer == .activity, help: "Active & Recent Runs") {
+                barIconButton("list.bullet.rectangle", active: drawer == .activity, help: String(localized: "Active & Recent Runs")) {
                     drawer = (drawer == .activity) ? .none : .activity
                 }
-                barIconButton("gearshape", active: false, help: "Settings", action: openSettings)
+                barIconButton("gearshape", active: false, help: String(localized: "Settings (⌘,)"), action: openSettings)
+                barIconButton("xmark", active: false, help: String(localized: "Quit MiniSkydive (⌘Q)")) {
+                    NSApp.terminate(nil)
+                }
             }
+        }
+        .contextMenu {
+            Button("Settings & API… (⌘,)") { openSettings() }
+            Button("Task History…") { openHistory() }
+            Divider()
+            Button("Quit MiniSkydive (⌘Q)") { NSApp.terminate(nil) }
         }
         .padding(.horizontal, 9)
         .frame(width: barWidth, height: FloatingCompanionLayout.expandedBarHeight)
@@ -521,15 +543,15 @@ struct FloatingCompanionView: View {
 
         let msg: String = {
             if micNotDetermined && !needScreen {
-                return "Microphone access required for live voice control."
+                return String(localized: "Microphone access required for live voice control.")
             } else if needScreen {
-                return "Screen Recording required — enable MiniSkydive in System Settings (after an update, remove with '-' & re-add), then Relaunch."
+                return String(localized: "Screen Recording required — enable MiniSkydive in System Settings (after an update, remove with '-' & re-add), then Relaunch.")
             } else if onlySilent {
-                return "No audio detected from the active microphone — check Sound Input or click Retry."
+                return String(localized: "No audio detected from the active microphone — check Sound Input or click Retry.")
             } else if onlyAccessibility {
-                return "Accessibility required for desktop control — enable MiniSkydive in System Settings → Accessibility."
+                return String(localized: "Accessibility required for desktop control — enable MiniSkydive in System Settings → Accessibility.")
             } else {
-                return "Microphone access denied — enable MiniSkydive in System Settings → Microphone, then Relaunch."
+                return String(localized: "Microphone access denied — enable MiniSkydive in System Settings → Microphone, then Relaunch.")
             }
         }()
 
@@ -601,7 +623,7 @@ struct FloatingCompanionView: View {
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Circle().fill(accent).frame(width: 6, height: 6)
-                Text(b.isTranscript ? "LIVE VOICE" : "MINISKYDIVE")
+                Text(b.isTranscript ? String(localized: "LIVE VOICE") : "MINISKYDIVE")
                     .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                     .foregroundStyle(accent)
                 Spacer()
@@ -642,7 +664,7 @@ struct FloatingCompanionView: View {
     private var inkDrawerCard: some View {
         VStack(spacing: 10) {
             HStack(spacing: 12) {
-                Toggle("Draw on Screen (⌥D)", isOn: Binding(
+                Toggle("Draw on Screen (\(vm.shortcut(for: .toggleDraw).displayName))", isOn: Binding(
                     get: { vm.overlay.model.drawModeActive },
                     set: { vm.overlay.setDrawMode($0) }
                 ))
@@ -711,9 +733,9 @@ struct FloatingCompanionView: View {
                     .foregroundStyle(MSDesign.indigo)
                 Spacer()
                 if let banner = vm.configBanner {
-                    Text(banner)
+                    Text(banner.message)
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(banner.hasPrefix("Saved") ? MSDesign.emerald : MSDesign.rose)
+                        .foregroundStyle(banner.succeeded ? MSDesign.emerald : MSDesign.rose)
                 }
                 Button { drawer = .none } label: {
                     Image(systemName: "xmark")
@@ -742,7 +764,7 @@ struct FloatingCompanionView: View {
                 GridRow {
                     Text("LLM Key").font(.system(size: 11, weight: .medium)).foregroundStyle(Color.primary.opacity(0.82))
                     HStack(spacing: 6) {
-                        SecureField(vm.hasSavedLLMToken ? "Saved (enter to replace)" : "sk-...", text: $vm.llmTokenInput)
+                        SecureField(vm.hasSavedLLMToken ? String(localized: "Saved (enter to replace)") : "sk-...", text: $vm.llmTokenInput)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 11.5, design: .monospaced))
                             .focused($focusedField, equals: .llmKey)
@@ -777,26 +799,31 @@ struct FloatingCompanionView: View {
             }
 
             if vm.asrMode == "local" {
-                HStack(spacing: 6) {
-                    Image(systemName: "waveform.circle.fill")
-                        .font(.system(size: 12))
-                        .foregroundStyle(MSDesign.emerald)
-                    Text("On-device speech recognition")
-                        .font(.system(size: 11))
-                        .foregroundStyle(Color.primary.opacity(0.82))
+                HStack(spacing: 8) {
+                    Text("Model").font(.system(size: 11, weight: .medium)).foregroundStyle(Color.primary.opacity(0.82))
+                    Picker("", selection: Binding(
+                        get: { vm.asrLocalProfile },
+                        set: { vm.selectLocalASRProfile($0) }
+                    )) {
+                        Text("SenseVoice-Small (Default)").tag("sensevoice-small")
+                        Text("Paraformer-zh-en (High-Acc)").tag("paraformer-zh")
+                        Text("Whisper-Small (Multilingual)").tag("whisper-small")
+                    }
+                    .labelsHidden()
+                    .controlSize(.small)
                 }
             } else {
                 Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 6) {
                     GridRow {
                         Text("ASR URL").font(.system(size: 11, weight: .medium)).foregroundStyle(Color.primary.opacity(0.82))
-                        TextField("https://api.siliconflow.cn/v1/audio/transcriptions", text: $vm.asrEndpoint)
+                        TextField("https://api.example.com/v1/audio/transcriptions", text: $vm.asrEndpoint)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 11.5, design: .monospaced))
                             .focused($focusedField, equals: .asrURL)
                     }
                     GridRow {
                         Text("ASR Model").font(.system(size: 11, weight: .medium)).foregroundStyle(Color.primary.opacity(0.82))
-                        TextField("FunAudioLLM/SenseVoiceSmall", text: $vm.asrModel)
+                        TextField("Model ID", text: $vm.asrModel)
                             .textFieldStyle(.roundedBorder)
                             .font(.system(size: 11.5, design: .monospaced))
                             .focused($focusedField, equals: .asrModel)
@@ -804,7 +831,7 @@ struct FloatingCompanionView: View {
                     GridRow {
                         Text("ASR Key").font(.system(size: 11, weight: .medium)).foregroundStyle(Color.primary.opacity(0.82))
                         HStack(spacing: 6) {
-                            SecureField(vm.hasSavedASRToken ? "Saved (enter to replace)" : "sk-...", text: $vm.asrTokenInput)
+                            SecureField(vm.hasSavedASRToken ? String(localized: "Saved (enter to replace)") : "sk-...", text: $vm.asrTokenInput)
                                 .textFieldStyle(.roundedBorder)
                                 .font(.system(size: 11.5, design: .monospaced))
                                 .focused($focusedField, equals: .asrKey)
@@ -825,8 +852,11 @@ struct FloatingCompanionView: View {
             HStack {
                 Button("All Settings...") { drawer = .none; openSettings() }
                     .font(.system(size: 11.5)).foregroundStyle(Color.primary.opacity(0.82)).buttonStyle(.plain)
+                Text("·").foregroundStyle(.tertiary)
+                Button("Quit (⌘Q)") { NSApp.terminate(nil) }
+                    .font(.system(size: 11.5, weight: .medium)).foregroundStyle(MSDesign.rose).buttonStyle(.plain)
                 Spacer()
-                Button(vm.isSavingConfig ? "Applying…" : "Save & Apply") {
+                Button(vm.isSavingConfig ? String(localized: "Applying…") : String(localized: "Save & Apply")) {
                     vm.applyConfig()
                 }
                 .buttonStyle(MSPrimaryButtonStyle())
@@ -843,7 +873,7 @@ struct FloatingCompanionView: View {
     private var activityDrawerCard: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack {
-                Text(vm.activeTask != nil ? "ACTIVE TASK" : "RECENT RUNS")
+                Text(vm.activeTask != nil ? String(localized: "ACTIVE TASK") : String(localized: "RECENT RUNS"))
                     .font(.system(size: 10, weight: .bold, design: .monospaced))
                     .foregroundStyle(MSDesign.indigo)
                 Spacer()
@@ -912,7 +942,7 @@ struct FloatingCompanionView: View {
             }
 
             HStack(spacing: 12) {
-                Text("⌃Space Voice · ⌥Space Show/Hide Bar · Esc×2 Pause")
+                Text("\(vm.shortcut(for: .toggleVoice).displayName) Voice · \(vm.shortcut(for: .toggleBar).displayName) Show/Hide Bar · Esc×2 Pause")
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(Color.primary.opacity(0.82))
                 Spacer()

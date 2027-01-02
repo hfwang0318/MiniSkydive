@@ -28,10 +28,22 @@ from starlette.routing import Route, WebSocketRoute
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from ..actions.android_executor import list_android_devices
-from ..actions.executor import check_platform_permissions, normalize_device_target
+from ..actions.executor import (
+    check_platform_permissions,
+    list_platform_displays,
+    normalize_device_target,
+    set_default_display_target,
+)
 from ..agent.runtime import SkyDiveRuntime
+from ..audio.asr import (
+    REMOTE_ASR_PRESETS,
+    ensure_local_asr_profile_model,
+    is_local_asr_profile_installed,
+    list_asr_model_profiles,
+    normalize_local_asr_profile,
+)
 from ..config import AppConfig, sanitize_ascii_field
-from ..context.history_store import HistoryStore
+from ..context.history_store import HistoryStore, frame_retention_from_config
 from ..llm.realtime_bridge import resolve_realtime_provider
 from .console_ui import CONSOLE_HTML
 from .security import LocalOriginGuard
@@ -80,7 +92,11 @@ class SessionManager:
                 llm=session_llm,
                 asr=self.base.asr,
                 executor=self.base.executor if self.base._custom_executor else None,
-                history=HistoryStore(cfg.context.runs_dir, session_id=sid),
+                history=HistoryStore(
+                    cfg.context.runs_dir,
+                    session_id=sid,
+                    frame_retention=frame_retention_from_config(cfg.context),
+                ),
                 frame_provider=self.base._frame_provider,
             )
             self._sessions[sid] = rt
@@ -164,7 +180,9 @@ def _is_loopback_request(req: Request) -> bool:
 
 def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None = None) -> Starlette:
     rt = runtime or SkyDiveRuntime(cfg)
+    set_default_display_target(rt.cfg.agent.display_target)
     sessions = SessionManager(rt)
+    asr_selection_id = 0
 
     @asynccontextmanager
     async def lifespan(_app: Starlette):
@@ -185,6 +203,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         target = sessions.get(_extract_session_id(req))
         data = target.status()
         data["active_sessions"] = sessions.active_count()
+        data["pid"] = os.getpid()
         return JSONResponse(data)
 
     async def get_config(_req: Request) -> JSONResponse:
@@ -195,6 +214,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 "has_token": bool(rt.cfg.llm.api_key()),
                 "asr_has_token": bool(rt.cfg.asr.api_key()),
                 "virtual_cursor": bool(rt.cfg.agent.virtual_cursor),
+                "display_target": rt.cfg.agent.display_target,
                 "realtime_provider": resolve_realtime_provider(rt.cfg.llm),
                 "llm": {
                     "dialect": rt.cfg.llm.dialect,
@@ -205,18 +225,31 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 },
                 "asr": {
                     "mode": rt.cfg.asr.mode,
+                    "local_profile": normalize_local_asr_profile(rt.cfg.asr.local_profile),
+                    "active_engine": getattr(rt.asr, "name", ""),
                     "endpoint": rt.cfg.asr.endpoint,
                     "model": rt.cfg.asr.model,
                     "has_api_key": bool(rt.cfg.asr.api_key()),
                 },
+                "tts": {
+                    "enabled": bool(rt.cfg.tts.enabled),
+                    "mode": rt.cfg.tts.mode,
+                    "endpoint": rt.cfg.tts.endpoint,
+                    "model": rt.cfg.tts.model,
+                    "voice": rt.cfg.tts.voice,
+                    "rate": float(rt.cfg.tts.rate),
+                    "has_api_key": bool(rt.cfg.tts.api_key()),
+                },
                 "capture": {
                     "max_edge": int(rt.cfg.agent.watch_max_edge),
                     "jpeg_quality": int(rt.cfg.agent.jpeg_quality),
+                    "display_target": rt.cfg.agent.display_target,
                 },
             }
         )
 
     async def update_config(req: Request) -> JSONResponse:
+        nonlocal asr_selection_id
         body = await req.json()
         llm_in = dict(body.get("llm")) if isinstance(body.get("llm"), dict) else {}
         asr_in = dict(body.get("asr")) if isinstance(body.get("asr"), dict) else {}
@@ -239,6 +272,8 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             llm_in["api_key"] = llm_in["token"]
         for src_k, dst_k in (
             ("asr_mode", "mode"),
+            ("asr_profile", "local_profile"),
+            ("local_profile", "local_profile"),
             ("asr_url", "endpoint"),
             ("asr_endpoint", "endpoint"),
             ("asr_model", "model"),
@@ -252,6 +287,27 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         if "api_key" not in asr_in and isinstance(asr_in.get("token"), str):
             asr_in["api_key"] = asr_in["token"]
 
+        tts_in = dict(body.get("tts")) if isinstance(body.get("tts"), dict) else {}
+        if "enabled" not in tts_in and isinstance(body.get("tts_enabled"), bool):
+            tts_in["enabled"] = body["tts_enabled"]
+        for src_k, dst_k in (
+            ("tts_mode", "mode"),
+            ("tts_url", "endpoint"),
+            ("tts_endpoint", "endpoint"),
+            ("tts_model", "model"),
+            ("tts_voice", "voice"),
+            ("tts_token", "api_key"),
+            ("tts_api_key", "api_key"),
+        ):
+            if dst_k not in tts_in and isinstance(body.get(src_k), str):
+                tts_in[dst_k] = body[src_k]
+        if "endpoint" not in tts_in and isinstance(tts_in.get("url"), str):
+            tts_in["endpoint"] = tts_in["url"]
+        if "api_key" not in tts_in and isinstance(tts_in.get("token"), str):
+            tts_in["api_key"] = tts_in["token"]
+        if "rate" not in tts_in and body.get("tts_rate") is not None:
+            tts_in["rate"] = body["tts_rate"]
+
         vcur_in = body.get("virtual_cursor")
         if vcur_in is None and isinstance(body.get("agent"), dict):
             vcur_in = body["agent"].get("virtual_cursor")
@@ -261,11 +317,26 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             cap_in["max_edge"] = body.get("watch_max_edge")
         if "jpeg_quality" not in cap_in and body.get("jpeg_quality") is not None:
             cap_in["jpeg_quality"] = body.get("jpeg_quality")
+        disp_in = body.get("display_target")
+        if disp_in is None:
+            disp_in = cap_in.get("display_target")
+        if disp_in is None and isinstance(body.get("agent"), dict):
+            disp_in = body["agent"].get("display_target")
 
         all_rts = [rt, *sessions._sessions.values(), *(s.runtime for s in sessions._app_sessions.values())]
+        asr_mode = asr_in["mode"].strip() if isinstance(asr_in.get("mode"), str) else ""
+        profile = asr_in["local_profile"].strip() if isinstance(asr_in.get("local_profile"), str) else ""
+        if asr_mode or profile:
+            asr_selection_id += 1
         for r in all_rts:
             if isinstance(vcur_in, bool):
                 r.cfg.agent.virtual_cursor = vcur_in
+            if isinstance(disp_in, (str, int)) and str(disp_in).strip():
+                val_dt = str(disp_in).strip()
+                set_default_display_target(val_dt)
+                r.cfg.agent.display_target = val_dt
+                if not r._custom_executor:
+                    r.executor = r._build_default_executor()
             if cap_in.get("max_edge") is not None:
                 try:
                     r.cfg.agent.watch_max_edge = max(640, min(3840, int(cap_in["max_edge"])))
@@ -290,8 +361,10 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 val = _clean_ascii_field(llm_in["api_key"])
                 r.cfg.llm.api_key_value = val
                 r.cfg.llm.api_key_cleared = val == ""
-            if isinstance(asr_in.get("mode"), str) and asr_in["mode"].strip():
-                r.cfg.asr.mode = asr_in["mode"].strip()
+            if asr_mode:
+                r.cfg.asr.mode = asr_mode
+            if profile:
+                r.cfg.asr.local_profile = normalize_local_asr_profile(profile)
             if isinstance(asr_in.get("endpoint"), str) and asr_in["endpoint"].strip():
                 r.cfg.asr.endpoint = asr_in["endpoint"].strip()
             if isinstance(asr_in.get("model"), str) and asr_in["model"].strip():
@@ -300,6 +373,25 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 val = asr_in["api_key"].strip()
                 r.cfg.asr.api_key_value = val
                 r.cfg.asr.api_key_cleared = val == ""
+            if isinstance(tts_in.get("enabled"), bool):
+                r.cfg.tts.enabled = tts_in["enabled"]
+            if isinstance(tts_in.get("mode"), str) and tts_in["mode"].strip().lower() in ("native", "http"):
+                r.cfg.tts.mode = tts_in["mode"].strip().lower()
+            if isinstance(tts_in.get("endpoint"), str) and _clean_ascii_field(tts_in["endpoint"]):
+                r.cfg.tts.endpoint = _clean_ascii_field(tts_in["endpoint"])
+            if isinstance(tts_in.get("model"), str) and _clean_ascii_field(tts_in["model"]):
+                r.cfg.tts.model = _clean_ascii_field(tts_in["model"])
+            if isinstance(tts_in.get("voice"), str) and tts_in["voice"].strip():
+                r.cfg.tts.voice = tts_in["voice"].strip()
+            if tts_in.get("rate") is not None:
+                try:
+                    r.cfg.tts.rate = round(max(0.5, min(2.0, float(tts_in["rate"]))), 2)
+                except (TypeError, ValueError):
+                    pass
+            if isinstance(tts_in.get("api_key"), str):
+                val = _clean_ascii_field(tts_in["api_key"])
+                r.cfg.tts.api_key_value = val
+                r.cfg.tts.api_key_cleared = val == ""
         for sess in list(sessions._app_sessions.values()):
             await sess.notify_config_updated()
         if rt.cfg.asr.mode.strip().lower() == "local" and hasattr(rt.asr, "prewarm"):
@@ -409,11 +501,29 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             raw = await req.body()
             if raw:
                 body = json.loads(raw)
-        except Exception:
-            body = {}
-        target = sessions.get(_extract_session_id(req, body))
-        await target.stop_current(reason="api_stop")
-        return JSONResponse({"ok": True, "session_id": target.session_id, "status": target.status()})
+        except ValueError:
+            return JSONResponse({"ok": False, "error": "invalid_json"}, status_code=400)
+        if not isinstance(body, dict) or ("session_id" in body and not isinstance(body["session_id"], str)):
+            return JSONResponse({"ok": False, "error": "invalid_session"}, status_code=400)
+
+        # Stop must never create a new runtime or mistake a shared history ID for the app ID.
+        raw_sid = _extract_session_id(req, body)
+        sid = _sanitize_session_id(raw_sid)
+        if sid is None and raw_sid not in (None, "default"):
+            return JSONResponse({"ok": False, "error": "invalid_session"}, status_code=400)
+        sid = sid or rt.session_id
+        target = rt if sid == rt.session_id else sessions._sessions.get(sid)
+        app_session = sessions._app_sessions.get(sid)
+        if app_session is not None:
+            if target is not None:
+                return JSONResponse({"ok": False, "error": "ambiguous_session"}, status_code=409)
+            await app_session.stop_from_client()
+            target = app_session.runtime
+        elif target is not None:
+            await target.stop_current(reason="api_stop")
+        else:
+            return JSONResponse({"ok": False, "error": "unknown_session"}, status_code=404)
+        return JSONResponse({"ok": True, "session_id": sid, "status": {**target.status(), "session_id": sid}})
 
     async def stream_ws(ws: WebSocket) -> None:
         await ws.accept()
@@ -487,14 +597,19 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
     async def get_device(req: Request) -> JSONResponse:
         cfg_a = rt.cfg.agent
         resolved = normalize_device_target(cfg_a.device_target)
-        want_adb = (resolved == "android") or (req.query_params.get("scan_adb") in ("1", "true", "yes"))
-        adb_devs = await asyncio.to_thread(list_android_devices, cfg_a.adb_path) if want_adb else []
         perms = await asyncio.to_thread(
             check_platform_permissions,
             target=resolved,
             adb_serial=cfg_a.adb_serial,
             adb_path=cfg_a.adb_path,
         )
+        if resolved == "android":
+            # Report the same device snapshot that determined readiness.
+            adb_devs = perms["devices"]
+        elif req.query_params.get("scan_adb") in ("1", "true", "yes"):
+            adb_devs = await asyncio.to_thread(list_android_devices, cfg_a.adb_path)
+        else:
+            adb_devs = []
         return JSONResponse({
             "configured_target": cfg_a.device_target,
             "resolved_target": resolved,
@@ -532,27 +647,32 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
 
     async def device_screenshot(_req: Request) -> Response:
         # Serve live JPEG from the active device target (Phone via ADB, Windows, or macOS)
+        linux_client_owns_capture = False
         for sess in list(sessions._app_sessions.values()):
             if sess._resolved_target() != "android" and sess.latest_app_frame is not None:
                 return Response(sess.latest_app_frame.jpeg_bytes, media_type="image/jpeg")
-        try:
-            frame = await asyncio.to_thread(
-                rt._capture_native_screen,
-                max_edge=max(640, rt.cfg.agent.watch_max_edge),
-                jpeg_quality=58,
-                seq=0,
-            )
-            return Response(frame.jpeg_bytes, media_type="image/jpeg")
-        except Exception:
-            if rt.latest_frame is not None:
-                return Response(rt.latest_frame.jpeg_bytes, media_type="image/jpeg")
-            from PIL import Image
-            import io
+            if sess._client_owns_linux_capture():
+                linux_client_owns_capture = True
+        if not linux_client_owns_capture:
+            try:
+                frame = await asyncio.to_thread(
+                    rt._capture_native_screen,
+                    max_edge=max(640, rt.cfg.agent.watch_max_edge),
+                    jpeg_quality=58,
+                    seq=0,
+                )
+                return Response(frame.jpeg_bytes, media_type="image/jpeg")
+            except Exception:
+                pass
+        if rt.latest_frame is not None:
+            return Response(rt.latest_frame.jpeg_bytes, media_type="image/jpeg")
+        from PIL import Image
+        import io
 
-            im = Image.new("RGB", (640, 400), (18, 24, 38))
-            buf = io.BytesIO()
-            im.save(buf, format="JPEG", quality=60)
-            return Response(buf.getvalue(), media_type="image/jpeg")
+        im = Image.new("RGB", (640, 400), (18, 24, 38))
+        buf = io.BytesIO()
+        im.save(buf, format="JPEG", quality=60)
+        return Response(buf.getvalue(), media_type="image/jpeg")
 
     async def shutdown_server(req: Request) -> JSONResponse:
         if not _is_loopback_request(req):
@@ -591,6 +711,106 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             asyncio.get_running_loop().call_later(0.08, _terminate)
         return JSONResponse({"ok": True, "shutting_down": True})
 
+    async def get_displays(_req: Request) -> JSONResponse:
+        cfg_a = rt.cfg.agent
+        resolved = normalize_device_target(cfg_a.device_target)
+        displays = await asyncio.to_thread(list_platform_displays, target=resolved)
+        return JSONResponse(
+            {
+                "display_target": cfg_a.display_target,
+                "device_target": resolved,
+                "displays": displays,
+            }
+        )
+
+    async def set_displays(req: Request) -> JSONResponse:
+        try:
+            body = await req.json()
+        except Exception:
+            body = {}
+        raw_dt = body.get("display_target")
+        if isinstance(raw_dt, (str, int)) and str(raw_dt).strip():
+            val = str(raw_dt).strip()
+            set_default_display_target(val)
+            all_rts = [rt, *sessions._sessions.values(), *(s.runtime for s in sessions._app_sessions.values())]
+            for r in all_rts:
+                r.cfg.agent.display_target = val
+                if not r._custom_executor:
+                    r.executor = r._build_default_executor()
+            for sess in list(sessions._app_sessions.values()):
+                sess._local_watch_prev_gray = None
+                await sess.notify_config_updated()
+        return await get_displays(req)
+
+    async def get_asr_models(_req: Request) -> JSONResponse:
+        info = await asyncio.to_thread(list_asr_model_profiles, rt.cfg.asr)
+        return JSONResponse(info)
+
+    async def select_asr_model(req: Request) -> JSONResponse:
+        nonlocal asr_selection_id
+        try:
+            body = await req.json()
+        except Exception:
+            body = {}
+        all_rts = [rt, *sessions._sessions.values(), *(s.runtime for s in sessions._app_sessions.values())]
+
+        if isinstance(body.get("preset"), str) and body["preset"].strip():
+            preset_id = body["preset"].strip().lower()
+            matched = next((p for p in REMOTE_ASR_PRESETS if p["id"] == preset_id), None)
+            if matched is None:
+                return JSONResponse({"ok": False, "error": f"unknown preset: {preset_id}"}, status_code=400)
+            asr_selection_id += 1
+            for r in all_rts:
+                r.cfg.asr.mode = "http"
+                r.cfg.asr.endpoint = matched["endpoint"]
+                r.cfg.asr.model = matched["model"]
+            info = await asyncio.to_thread(list_asr_model_profiles, rt.cfg.asr)
+            return JSONResponse({"ok": True, **info})
+
+        raw_prof = str(body.get("profile") or body.get("local_profile") or "").strip()
+        if not raw_prof:
+            return JSONResponse({"ok": False, "error": "missing profile or preset"}, status_code=400)
+        prof_id = normalize_local_asr_profile(raw_prof)
+        download_async = bool(body.get("download_async", True))
+        asr_selection_id += 1
+        selection = asr_selection_id
+
+        def _activate_if_current() -> bool:
+            # Finish caching older downloads without undoing a newer selection.
+            if selection != asr_selection_id:
+                return False
+            for r in [rt, *sessions._sessions.values(), *(s.runtime for s in sessions._app_sessions.values())]:
+                r.cfg.asr.mode = "local"
+                r.cfg.asr.local_profile = prof_id
+            return True
+
+        async def _download_and_activate() -> None:
+            try:
+                await asyncio.to_thread(ensure_local_asr_profile_model, prof_id, configured=rt.cfg.asr.local_model_dir)
+                if _activate_if_current() and hasattr(rt.asr, "prewarm"):
+                    await _safe_prewarm(rt.asr)
+            except Exception as exc:
+                print(f"[ASR] Profile '{prof_id}' download/load error: {exc}", flush=True)
+
+        if download_async:
+            if is_local_asr_profile_installed(prof_id, configured=rt.cfg.asr.local_model_dir):
+                _activate_if_current()
+            asyncio.create_task(_download_and_activate())
+            info = await asyncio.to_thread(list_asr_model_profiles, rt.cfg.asr)
+            return JSONResponse({"ok": True, "requested_profile": prof_id, **info})
+        else:
+            await asyncio.to_thread(ensure_local_asr_profile_model, prof_id, configured=rt.cfg.asr.local_model_dir)
+            if _activate_if_current() and hasattr(rt.asr, "prewarm"):
+                asyncio.create_task(_safe_prewarm(rt.asr))
+
+        info = await asyncio.to_thread(list_asr_model_profiles, rt.cfg.asr)
+        return JSONResponse({"ok": True, "requested_profile": prof_id, **info})
+
+    async def stop_tts(_req: Request) -> JSONResponse:
+        for sess in list(sessions._app_sessions.values()):
+            await sess.interrupt_tts("api_tts_stop")
+        return JSONResponse({"ok": True})
+
     app = Starlette(
         routes=[
             Route("/console", console_page, methods=["GET"]),
@@ -600,6 +820,11 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             Route("/v1/device", get_device, methods=["GET"]),
             Route("/v1/device", set_device, methods=["POST"]),
             Route("/v1/device/screenshot.jpg", device_screenshot, methods=["GET"]),
+            Route("/v1/displays", get_displays, methods=["GET"]),
+            Route("/v1/displays", set_displays, methods=["POST"]),
+            Route("/v1/asr/models", get_asr_models, methods=["GET"]),
+            Route("/v1/asr/models/select", select_asr_model, methods=["POST"]),
+            Route("/v1/tts/stop", stop_tts, methods=["POST"]),
             Route("/v1/config", get_config, methods=["GET"]),
             Route("/v1/config", update_config, methods=["POST"]),
             Route("/v1/sessions", list_sessions, methods=["GET"]),

@@ -153,19 +153,50 @@ public final class OverlayController {
     }
 
     private func syncScreenGeometry() {
-        guard let panel = canvasPanel, let scr = NSScreen.main ?? NSScreen.screens.first else { return }
+        let currentId = (screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+        let targetScreen = NSScreen.screens.first(where: {
+            let sid = ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+            return sid != nil && sid == currentId
+        }) ?? NSScreen.main ?? NSScreen.screens.first
+        guard let panel = canvasPanel, let scr = targetScreen else { return }
         self.screen = scr
         if panel.frame != scr.frame {
             panel.setFrame(scr.frame, display: true)
         }
     }
 
+    /// Move the Metal ink / virtual cursor / click ripple overlay onto a specific `CGDirectDisplayID` (multi-monitor support).
+    public func moveToDisplay(_ displayId: CGDirectDisplayID) {
+        guard let target = NSScreen.screens.first(where: {
+            let num = ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+            return num == displayId
+        }) else { return }
+        if canvasPanel == nil {
+            install(on: target)
+            return
+        }
+        guard let panel = canvasPanel, screen !== target || panel.frame != target.frame else { return }
+        self.screen = target
+        panel.setFrame(target.frame, display: true)
+    }
+
+    /// Ensure the overlay panel covers the display containing `globalTopLeft` (Quartz global top-left coordinates).
+    private func ensureScreenForQuartzPoint(_ globalTopLeft: CGPoint) {
+        var did: CGDirectDisplayID = 0
+        var count: UInt32 = 0
+        if CGGetDisplaysWithPoint(globalTopLeft, 1, &did, &count) == .success, count > 0 {
+            moveToDisplay(did)
+        }
+    }
+
     /// Animate a crisp expanding cyan ring at a global Quartz display point (top-left origin) on GUI click.
     public func showClickRipple(atDisplayPoint globalTopLeft: CGPoint) {
+        ensureScreenForQuartzPoint(globalTopLeft)
         guard let root = rootView, let rootLayer = root.layer, let scr = screen else { return }
-        let localX = globalTopLeft.x - scr.frame.minX
-        // Convert top-left Quartz Y into AppKit view bottom-left Y
-        let localY = scr.frame.height - (globalTopLeft.y - scr.frame.minY)
+        let qBounds = Self.quartzBounds(for: scr)
+        let localX = globalTopLeft.x - qBounds.minX
+        // Convert top-left Quartz Y within this display into AppKit view bottom-left Y
+        let localY = qBounds.height - (globalTopLeft.y - qBounds.minY)
         guard localX >= -20, localY >= -20, localX <= scr.frame.width + 20, localY <= scr.frame.height + 20 else { return }
 
         let radius: CGFloat = 16
@@ -226,11 +257,20 @@ public final class OverlayController {
         CATransaction.commit()
     }
 
+    private static func quartzBounds(for scr: NSScreen) -> CGRect {
+        if let num = (scr.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value {
+            return CGDisplayBounds(CGDirectDisplayID(num))
+        }
+        return scr.frame
+    }
+
     /// Smoothly glide a non-intrusive glowing AI virtual cursor arrow + badge across the click-through overlay.
     public func showVirtualCursor(atDisplayPoint globalTopLeft: CGPoint, verb: String = "move") {
+        ensureScreenForQuartzPoint(globalTopLeft)
         guard virtualCursorEnabled, let root = rootView, let rootLayer = root.layer, let scr = screen else { return }
-        let localX = globalTopLeft.x - scr.frame.minX
-        let localY = scr.frame.height - (globalTopLeft.y - scr.frame.minY)
+        let qBounds = Self.quartzBounds(for: scr)
+        let localX = globalTopLeft.x - qBounds.minX
+        let localY = qBounds.height - (globalTopLeft.y - qBounds.minY)
         guard localX >= -30, localY >= -30, localX <= scr.frame.width + 30, localY <= scr.frame.height + 30 else { return }
 
         let targetPt = CGPoint(x: localX, y: localY)
